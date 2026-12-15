@@ -1,0 +1,24 @@
+# Everything is ignored but the sources named here. vllm/ and the wt-* folders are repositories of their own.
+/*
+!/.gitignore
+!/v0/
+/v0/.*
+!/ril/
+/ril/*
+!/ril/*.py
+!/ril/*.sh
+!/ril/*.jinja
+!/ril/workload/
+!/pear_run/
+/pear_run/*
+!/pear_run/*.py
+!/pear_run/pear/
+!/kit/
+/kit/*
+!/kit/*.sh
+!/kit/*.py
+!/kit/constraints.txt
+!/kit/megakernel/
+__pycache__/
+*.pyc
+*.log
