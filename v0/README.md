@@ -29,5 +29,5 @@ prefilled while the action runs (`ril/ril_replay.py --frame-format delta --prewa
 
 - One session at a time (`--max-num-seqs 1`); further requests wait.
 - The chat template passes text through, so a request carries the whole prompt with its `<|im_start|>` markers.
-- One GPU hang in prefill was seen once in about 30 server runs, before the last fix, and is not explained. The slower setup
+- One GPU hang in prefill was seen once in about 40 server runs, before the last fix, and is not explained. The slower setup
   without the megakernel (126 ms) is `pf_mtp6` in `ril/modal_ril.py`.

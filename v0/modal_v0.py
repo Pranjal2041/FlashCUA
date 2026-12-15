@@ -93,8 +93,9 @@ class Server:
 @app.function(**B300, timeout=int(float(os.environ.get("HOURS", "2")) * 3600) + 1200)
 def server(key: str, hours: float):
     """Serve over a public HTTPS tunnel, every path but /health behind the key; yields progress."""
+    # (all interfaces: the tunnel does not come in over loopback)
     yield {"say": "B300 up, loading the model (~4 min)"}
-    s = Server("/tmp/v0", ["--port", "8000", "--middleware", "key_guard.KeyGuard"], {"V0_KEY": key}, ["http://127.0.0.1:8000/health"])
+    s = Server("/tmp/v0", ["--host", "0.0.0.0", "--port", "8000", "--middleware", "key_guard.KeyGuard"], {"V0_KEY": key}, ["http://127.0.0.1:8000/health"])
     with modal.forward(8000) as tunnel:
         yield {"url": tunnel.url, "start_s": s.start_s}
         end = time.time() + hours * 3600
