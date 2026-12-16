@@ -3,6 +3,14 @@
 !/.gitignore
 !/v0/
 /v0/.*
+!/v1/
+/v1/.*
+!/q4/
+/q4/*
+!/q4/*.py
+!/q4/*.sh
+!/q4/kern/
+/q4/kern/old/
 !/ril/
 /ril/*
 !/ril/*.py
