@@ -1,0 +1,402 @@
+"""One live session: frames, sentences and actions between the app and the engine.
+
+V runs on every frame the moment it arrives. P starts when there is a new frame and the previous action is written; A is sent as it is written.
+A sentence goes in whole: with the next frame after an action, or, if it comes while P runs, right after that frame (P's answer is dropped).
+"""
+import asyncio
+import dataclasses
+import re
+import threading
+import time
+import zlib
+from pathlib import Path
+
+import torch
+
+import wire
+
+now = lambda: time.perf_counter() * 1e3
+TIME = "Each screenshot says how long after your last action it was taken. Things on a computer take time to show: menus and windows open, apps start, pages load, typed text appears, animations run, and how long that takes varies. If a screenshot does not show the effect of your last action yet, it most likely came too soon, not that the action failed: wait with «noop!», which brings the next screenshot, and do not repeat the action. Only when the screen has had time to change and still shows no effect, try again or try something else."
+UNTIMED = "Act at once on what is visible now. When the next step needs the screen to change first, use «noop!»; the next screenshot follows immediately."
+GRID = "Coordinates must be in 0..999, mapped to pixels by x*width/999 and y*height/999, with 999 selecting the last physical pixel."
+PIXELS = "Coordinates are the pixels of the screenshot, X in 0..{W} from the left and Y in 0..{H} from the top."
+PLAIN = "After each screenshot answer with exactly one RIL program between « and » and nothing else. Think in a few words about what to do, not about where: positions are written directly into the program, never worked out or mentioned in your thoughts."
+WORDS = "After each screenshot first write one short sentence, at most twelve words: whether the newest screenshot shows the effect of your last action, and what comes next. Then exactly one RIL program between « and ». No Markdown."
+
+
+FULL = 56000            # tokens of context at which it is shortened (the engine takes 65,536)
+KEEP = (6, 22)          # screenshots in the context: at 22 all but 6 are collapsed (rarely and cheaply: 6 of 16 screenshots are read again)
+
+
+NOTHING = " Your last answer had no program in « », so nothing was carried out. If you have finished: «done!»."
+OPEN, CLOSE = "「『《〈", "」』》〉"
+EVENTS = ("click", "right", "middle", "double", "triple", "move", "drag", "scroll", "key", "type", "answer", "pause", "noop", "done", "fail")
+
+
+LOOK = ("noop", "pause", "wait")
+
+
+def closing(answer):
+    """An answer in which no program was found: "done", if it says so at its end; "sentence", if it only speaks; "" if there is something like a command in it, or nothing at all."""
+    if "«" in answer or not answer.strip(): return ""
+    if re.search(r"\bdone!\W*$", answer): return "done"
+    return "" if re.search(r"[A-Za-z_]{2,}![\w\"'(+-]|\b(" + "|".join(EVENTS + LOOK) + r")!", answer) else "sentence"
+
+
+def program(answer, over, one=False):
+    """-> the answer with its programs in « », and whether it ends here. The same program in other brackets is still one, and so is a line that begins with an event; what is inside
+    strings stays as it is. One answer, one program: what follows the first is for the next screenshot. A program ends where it wants to wait or look, and after something that is no event: what follows was meant for a later screen, or builds on what was not done.
+    Called again and again while the answer grows: what it has returned once never changes, so what cannot be judged yet is held back."""
+    def event(rest):                                                                    # does an event begin here? None: cannot be told yet
+        m = re.match(r"[ \t]*([a-z]*)(!?)", rest); name = m[1]
+        if m[2]: return name in EVENTS
+        return None if not over and m.end() == len(rest) and any(e.startswith(name) for e in EVENTS) else False
+    out, inside, quoted, line, k, forgot, slashed, marks = [], "", False, True, 0, False, False, 0                               # inside: "" no, "«" in brackets, "-" a line without any
+    begins = first = last = False                                                       # an event begins here; it is the program's first; it is the last one that counts
+    while k < len(answer):
+        ch = answer[k]
+        if inside and not quoted and begins:
+            m = re.match(r"\s*([A-Za-z_]*)(!?)", answer[k:]); whole = m[2] or k + m.end() < len(answer)
+            if not whole and not over: break
+            begins = False
+            if inside == "<" and not first and not (m[2] and m[1] in EVENTS + LOOK): out.append("»"); return "".join(out), True      # (the > was its end)
+            if m[1] in LOOK and whole: out.append("noop!»" if first else "»"); return "".join(out), True
+            if not first: out.append(">")
+            first, last = False, bool(m[1]) and whole and not (m[2] and m[1] in EVENTS)
+            out.append(answer[k:k + m.end()]); k += m.end(); continue
+        if not inside:
+            if ch == "«": inside = "«"; begins = first = True
+            elif ch in OPEN or (line and not ch.isspace()):
+                mark = re.match(r"(?:[^\w\s\"«]{1,3}[ \t]*)?", answer[k:])[0] if line else ch; e = event(answer[k + len(mark):])      # any other mark in front of an event, at the beginning of a line, stands for «
+                if e is None: break
+                if e: inside = "«" if ch in OPEN else "<" if mark else "-"; begins = first = True; out.append("«"); k += len(mark); continue
+            line = ch == "\n" or (line and ch.isspace())
+        elif quoted:
+            if ch == "\\":
+                if k + 1 == len(answer) and not over: break
+                if slashed and answer[k + 1:k + 2] == '"': out.append('"'); quoted = slashed = False; k += 2; continue
+                out.append(answer[k:k + 2]); k += 2; continue
+            if ch == "«": marks += 1; out.append("\\u00ab"); k += 1; continue               # quotation marks of the text itself, « so » or »so«: passed on in RIL's own way of writing them
+            if ch == "»":
+                if not marks and k + 1 == len(answer) and not over: break
+                if marks or answer[k + 1:k + 2] not in ("", ">", "\n", "«", "<"): marks = max(0, marks - 1); out.append("\\u00bb"); k += 1; continue
+                out.append('"»'); return "".join(out), True                               # else the closing quote was forgotten (one typed text in ten, once)
+            if ch == ">":                                                               # the same before the next event: type!"text>key!return
+                e = event(answer[k + 1:])
+                if e is None: break
+                if e: out.append('"'); quoted, forgot = False, True; continue
+            quoted = ch != '"'
+        elif ch == "\\" and (k + 1 == len(answer) or answer[k + 1] == '"'):                # type!\"text\" - quotes all the same
+            if k + 1 == len(answer):
+                if not over: break
+                k += 1; continue
+            out.append('"'); quoted = slashed = True; marks = 0; k += 2; continue
+        elif ch == '"':
+            if forgot and answer[k - 1] not in "!,": k += 1; continue                     # (there it is, too late)
+            quoted = True; marks = 0
+        elif ch == "!" and (answer[k - 1].isdigit() or answer[k - 1] in '")'): k += 1; continue        # click!10,20! - a stray one after the values; it never means anything there
+        elif ch == ">":
+            if last or one: out.append("»"); return "".join(out), True                  # one: only one event at a time (the user's rule, 2026-12-17)
+            begins = True; k += 1; continue                                             # (the > is written once it is known that the next event counts)
+        elif ch == "»" or ch in CLOSE:
+            out.append("»"); return "".join(out), True
+        elif inside in ("-", "<") and ch == "\n" or inside == "<" and ch in "<]}`›": out.append("»"); return "".join(out), True
+        out.append(ch); k += 1
+    return "".join(out) + (('"' if quoted else "") + "»" if over and inside and not first else ""), False      # (never left open: the app would wait for the rest and say nothing)
+
+
+class Frames:
+    """Received frames as the engine's image items, without the image processor: every frame is the first one's item with other pixels."""
+
+    def __init__(self, engine):
+        from vllm.multimodal.media import image as mi
+        self.engine, self.mi, self.items = engine, mi, {}
+
+    def template(self, w, h):
+        """The processed form of a w x h screenshot: its item, and its tokens between <|vision_start|> and <|vision_end|>."""
+        if (w, h) not in self.items:
+            raw = self.mi._frame_buffer(w * h * 3); r = self.engine.renderer; t = r.get_tokenizer(); img = self.mi._RawRGBImage.lazy(w, h, raw)
+            ids = t.encode("<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)
+            out = r._process_multimodal(ids, {"image": [img]}, {"image": [f"template-{w}x{h}"]}, None, skip_mm_cache=True)
+            p = out["mm_placeholders"]["image"][0]; self.items[w, h] = (out["mm_kwargs"]["image"][0], list(out["prompt_token_ids"][p.offset:p.offset + p.length]), p)
+        return self.items[w, h]
+
+    def item(self, w, h, raw):
+        item, _, _ = self.template(w, h); px = torch.frombuffer(raw, dtype=torch.uint8).view(item["pixel_values"].data.shape)
+        return type(item)({k: dataclasses.replace(e, data=px) if k == "pixel_values" else e for k, e in item.items()})
+
+
+@dataclasses.dataclass
+class Frame:
+    n: int; t: float; w: int; h: int; acted: int; ident: str; item: object; at: float; view: int = 0; pointer: tuple = None; sent: bool = False
+
+
+@dataclasses.dataclass
+class Turn:
+    frame: Frame | None; say: str; reply: list; stamp: str = ""
+
+
+class Context:
+    """The conversation as tokens, in the model's own format. `cut`: turns before it show their screenshot as collapsed."""
+
+    def __init__(self, frames):
+        self.fr = frames; t = self.tok = frames.engine.renderer.get_tokenizer(); self.enc = lambda s: t.encode(s, add_special_tokens=False); self.end = self.enc("<|im_end|>")[0]; self.turns, self.cut = [], 0
+
+    def start(self, system, words=False, format="qwen4", role="tool", effort="off"):
+        e = self.enc; self.format = format; self.lead = "" if words or effort != "off" else "«"; self.effort = effort; self.nl = e("\n"); first = "<|im_start|>user\n"; GONE = "This screenshot has been collapsed."
+        if format == "qwen4":                                                                # tokenizer-compat/chat_template.jinja of Qwen4, reasoning_effort="off"
+            then = f"<|im_start|>{role}\n"; self.sep = role == "tool"; self.head = e(f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n<|im_start|>system\n{system}<|im_end|>\n"); self.after = ""
+            self.tail = e("<|im_start|>assistant\n<think>" + ("</think>" if effort == "off" else "") + self.lead)
+        else:                                                                                # the RIL-trained Qwen3.8-27B
+            then = first = "<|im_start|>user\n<tool_response>\n"; self.sep = False; self.head = e(f"<|im_start|>system\n{system}<|im_end|>\n"); self.after = "\n</tool_response>"
+            self.tail = e("<|im_start|>assistant\n<think>\n\n</think>\n\n" + self.lead)
+        self.open = {True: e(first + "<|vision_start|>"), False: e(then + "<|vision_start|>")}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e("<|vision_end|>" + self.after)
+
+    def shown(self, cut): return sum(x.frame is not None for x in self.turns[cut:])
+
+    def length(self): return len(self.head) + sum(len(x.reply) + 60 + (self.fr.template(x.frame.w, x.frame.h)[2].length if x.frame is not None and i >= self.cut else 0) for i, x in enumerate(self.turns))
+
+    def words_of(self, first, frame, say, stamp):
+        """what follows the screenshot in its message, up to the end of what the model is given"""
+        a = (f"\n{say}" if self.format == "qwen4" else f"\nUser: {say}") if say else ""; b = f"\n{stamp}" if stamp else ""
+        if self.sep and not first and frame is not None: return f"{b}\n<|im_end|>\n" + (f"<|im_start|>user\n{say}<|im_end|>\n" if say else "")      # a tool's message, then the user's own
+        return f"{b}{a}<|im_end|>\n"
+
+    def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True):
+        """-> tokens, [(offset, frame)], where the last screenshot ends: the first `upto` turns and, if `tail`, the turn that is to be answered"""
+        ids, at, seen = list(self.head), [], 0
+        def turn(i, f, say, stamp, shown):
+            nonlocal seen
+            if f is None: ids.extend(self.enc("<|im_start|>user"))
+            elif shown: ids.extend(self.open[i == 0]); at.append((len(ids), f)); ids.extend(self.fr.template(f.w, f.h)[1]); ids.extend(self.close); seen = len(ids)
+            else: ids.extend(self.gone[i == 0])
+            ids.extend(self.enc(self.words_of(i == 0, f, say, stamp))); ids.extend(self.tail)
+        for i, x in enumerate(self.turns[:upto]): turn(i, x.frame, x.say, x.stamp, i >= cut); ids.extend(x.reply); ids.extend(self.nl)
+        if tail: turn(upto, frame, say, stamp, True)
+        return ids, at, seen
+
+
+class Session:
+    def __init__(self, engine, link, frames, o):
+        self.engine, self.link, self.frames, self.o, self.loop = engine, link, frames, o, asyncio.get_running_loop()
+        self.ctx = Context(frames)
+        self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
+        self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
+        self.base = (0, 0.0); self.errors = {}
+        self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
+        self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
+        self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
+
+    def _settings(self):
+        o = self.o; self.one = bool(o.get("one", True)); self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
+        s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, **o.get("sampling", {})}     # (the model card's, for thinking)
+        t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
+        s = s.replace("{FORM}", WORDS if self.words else PLAIN).replace("{TIME}", TIME if self.timing else UNTIMED).replace("{MACHINE}", o.get("machine", "a Mac"))
+        # Qwen4 reads a screen in 1280x720 pixels, whatever it is told: told 1920x1080 it is off by 2/3 on both axes, told 1000x1000 it converts and guesses. It counts in
+        # blocks of 32, so its 720 are really 736 (measured: 1.022). It is told the size it knows; the app converts with the real one.
+        W, H = o.get("units", [1280, 720]); self.units = (W - 1, (735 if H == 720 else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))
+        s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); self.ctx.start(s, self.words, o.get("format", "qwen4"), o.get("role", "tool"), o.get("effort", "low" if o.get("format", "qwen4") == "qwen4" else "off"))
+
+    # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
+    def _receive(self):
+        try:
+            while not self.closed:
+                m = self.link.recv(200)
+                if m is None: continue
+                t = now(); kind, b = m
+                if kind == wire.FRAME: self._pixels(t, b)
+                elif kind == wire.SAY: self.loop.call_soon_threadsafe(self._say, t, *wire.parse_say(b))
+                elif kind == wire.CTRL: self.loop.call_soon_threadsafe(self._ctrl, t, b)
+                elif kind == wire.AUDIO:
+                    self.early.append((t, b)); h = self.o.get("audio")               # (kept until the speech process is attached)
+                    if h:
+                        for x in self.early: h(*x)
+                        self.early.clear()
+                    elif len(self.early) > 1000: self.early.pop(0)
+        except ConnectionError: pass
+        except Exception as e:
+            import traceback; traceback.print_exc()
+        self.closed = True
+        try: self.loop.call_soon_threadsafe(self.wake.set)
+        except RuntimeError: pass
+
+    def _pixels(self, t, b):
+        n, t_cap, base, w, h, acted, px, py, body = wire.parse_frame(b); mi = self.frames.mi; key = f"{self.name}-{n}"
+        whole = bytes(body[:4]) == b"KEY1" or bytes(body[:4]) == b"H265" and body[4] and base == wire.NONE
+        if self.lost and not whole: return                                          # a fresh picture is on its way; nothing is done on a doubtful one
+        try:
+            if bytes(body[:4]) == b"H265":                                          # a large change
+                if self.film is None or body[4]: self.film = wire.Film()
+                raw = mi._frame_buffer(w * h * 3); self.film.apply(body, self.pix if not whole and self.pix is not None and len(self.pix) == w * h * 3 else None, w, h, raw)
+            elif whole: raw = mi._frame_buffer(w * h * 3); raw[:] = zlib.decompress(body[4:])
+            elif len(body) == 0: raw = self.pix                                     # nothing changed
+            else: raw = mi._apply_frame_delta(f"{self.name}-{base}", w, h, bytes(body))
+            if base not in (wire.NONE, self.have): raise wire.OutOfStep(f"frame {n} builds on {base}, here is {self.have}")
+        except (wire.OutOfStep, ValueError, zlib.error) as e:
+            print(f"picture {n}: {e}; asking for a fresh one", flush=True); self.lost = True; self.film = None; self.resyncs += 1; self.link.send(wire.LOG, wire.ctrl(resync=n, why=str(e))); return
+        self.lost, self.have = False, n
+        mi._store_raw_frame(key, w, h, raw); self.pix = raw
+        self.view += len(body) > 0
+        if len(body) > 20000: self.link.send(wire.LOG, wire.ctrl(seen=[n, t, now()]))
+        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py)); self.loop.call_soon_threadsafe(self._frame, f, raw)
+
+    def _frame(self, f, raw):
+        # V on every frame. One GPU queue still: while P or A runs it waits for their end, where it costs the action nothing and the next P starts at the same moment.
+        self.latest = f; self.held = (f, raw)
+        if f.acted >= self.need and self.base[0] != self.need: self.base = (self.need, f.t)
+        if not self.busy or self.o.get("v_along"): self.loop.call_soon(self._see)                               # (after everything that has arrived: of several frames only the newest counts)
+        self.wake.set()
+
+    def _see(self):
+        if self.held is None: return
+        from vllm import rt_frame_hints as hints
+        f, raw = self.held; self.held = None; grid = f.item["image_grid_thw"].data.view(-1).tolist(); f.v = now(); hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
+
+    def _say(self, t, t_mac, text): self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
+
+    def heard(self, m):
+        """a sentence from ears.py"""
+        self.link.send(wire.LOG, wire.ctrl(heard=m["sentence"], last=m["last"], end=m["end"])); self.log.append(dict(m, got=now())); self._say(now(), m["end"], m["sentence"])
+
+    def _ctrl(self, t, b):
+        import json
+        m = json.loads(b)
+        if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True
+        if "after_action" in m: self.after = bool(m["after_action"])
+        if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
+        if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
+        if "options" in m: self.o.update(m["options"]); self._settings()
+        if "settle_ms" in m: self.settle = float(m["settle_ms"])
+        self.wake.set()
+
+    # ---- the loop
+    def fresh(self, f):
+        """Is there a frame to act on: one not used yet, and taken after the last action was carried out?"""
+        return f is not None and f.n > self.used and (not self.after or f.acted >= self.need or now() - self.need_at > 1500)
+
+    async def run(self):
+        while not self.closed:
+            f, t = self.latest, now(); fresh = self.fresh(f)
+            if self.o.get("prime", True) and self.resting and not self.said and f is not None and f.n > self.primed and not self.held: await self.prime(f); continue
+            if f is None or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
+                self.wake.clear()
+                try: await asyncio.wait_for(self.wake.wait(), max(.001, (self.hold - t) / 1e3) if t < self.hold and fresh and not self.resting else .5)
+                except asyncio.TimeoutError: pass
+                continue
+            self.busy = True
+            try: await self.turn(f if fresh else None)
+            finally: self.busy = False; self._see()
+            await self.prepare()
+
+    def stamp(self, f):
+        """When the screenshot was taken, counted from the moment the last action had been carried out on the Mac."""
+        if f is None: return ""
+        at = f"The pointer is at {f.pointer[0] * self.units[0] // 999},{f.pointer[1] * self.units[1] // 999}." if f.pointer else ""
+        if not self.timing or not self.need: return at
+        if f.acted < self.need: return f"Taken before your last action was carried out. {at}".strip()
+        if self.base[0] != self.need: self.base = (self.need, f.t)
+        e = self.errors.get(self.need)
+        return f"Taken {(f.t - self.base[1]) / 1e3 + .05:.1f} s after your last action." + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
+
+    async def prime(self, f):
+        """Nothing to do: P runs on every frame all the same, so that a sentence finds the newest screen already read and only has to be added to it."""
+        self.primed = f.n; c = self.ctx; self.busy = True
+        try:
+            ids, at, seen = c.prompt(len(c.turns), c.cut, f)
+            async for _ in self._request(ids[:seen], at, 1): pass
+        finally: self.busy = False; self._see()
+
+    def _request(self, ids, at, max_tokens):
+        from vllm.inputs.engine import mm_input
+        from vllm.multimodal.inputs import MultiModalKwargsItems
+        from vllm.sampling_params import RequestOutputKind, SamplingParams
+        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=True)
+        if at:
+            items = [None if f.sent else f.item for _, f in at]; pl = [dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=o) for o, f in at]
+            p = mm_input(ids, MultiModalKwargsItems({"image": items}), {"image": [f.ident for _, f in at]}, {"image": pl})
+        else:
+            from vllm.inputs.engine import tokens_input
+            p = tokens_input(ids)
+        for _, f in at:
+            if f.sent and not self.o.get("dump"): f.item = None                             # (the engine has it: the pixels need not be kept for as long as the conversation)
+            f.sent = True
+        return self.engine.generate(p, sp, f"{self.name}-{self.nreq}")
+
+    def _send(self):
+        self.link.send(wire.TOKENS, wire.tokens([(n, f, fin, t.encode()) for n, f, fin, t in self.acts[-3:]]))
+
+    async def turn(self, f):
+        c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False; redo = 0
+        if f is not None: self.used = f.n
+        n_img = c.shown(c.cut)
+        if n_img >= KEEP[1]: c.cut = self._cut(); self.next = None                      # (prepared below, so the prefix is already in the cache)
+        if c.length() > FULL:                                                           # many small turns: the oldest go, except what the user said
+            c.cut = self._cut(); self.next = None; k = 0
+            while c.length() > FULL // 2 and k < len(c.turns) - KEEP[0]:
+                if c.turns[k].say: k += 1
+                else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut))
+        while True:
+            t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
+            async for out in gen:
+                if not t_first:
+                    if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
+                    t_first = now(); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
+                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program(c.lead + text if c.effort == "off" else text.partition("</think>")[2], out.finished, self.one)
+                act[2] = out.finished; self._send()
+                if self.stopped or ends: break
+            await gen.aclose()
+            if not again: break
+            redo += 1
+        # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
+        # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
+        kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
+        if kind == "done" or self.prose == 2: act[3] = act[3].rstrip() + "\n«done!»"; self.prose = 0
+        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition("</think>")[0] if c.effort != "off" else ""
+        if not toks or toks[-1] != c.end: toks.append(c.end)
+        answer = text.partition("</think>")[2] if c.effort != "off" else c.lead + text
+        if act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
+        if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
+        idle = body == "noop!»"
+        if not idle: self.need, self.need_at = self.n, t_end
+        if not idle or say: c.turns.append(Turn(f, say, toks, stamp))                          # a "nothing to do" leaves no trace: the next prompt goes on from the last real turn
+        if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
+        self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
+        rec = dict(n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=len(toks), prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        if self.o.get("dump"): rec = dict(rec, **self._dump(ids, f))
+        self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
+
+    def _dump(self, ids, f):
+        """For looking into it: the prompt as text and the newest screenshot as the model gets them."""
+        import base64, io
+        from PIL import Image
+        pad = self.ctx.enc("<|image_pad|>")[0]; out, k = [], 0
+        for i in ids:
+            if i != pad or not out or out[-1] != pad: out.append(i)
+        d = dict(asked=self.ctx.tok.decode(out))
+        if f is not None: b = io.BytesIO(); px = f.item["pixel_values"].data; Image.frombytes("RGB", (f.w, f.h), px.cpu().numpy().tobytes()).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
+        return d
+
+    # ---- the context after the next collapse, built ahead in the idle part of a tick, one screenshot at a time
+    def _cut(self):
+        """the turn from which on 8 screenshots are left"""
+        c, k = self.ctx, 0
+        for i in range(len(c.turns) - 1, -1, -1):
+            k += c.turns[i].frame is not None
+            if k == KEEP[0]: return i
+        return c.cut
+
+    async def prepare(self):
+        c = self.ctx; shown = c.shown(c.cut); left = KEEP[1] - shown                     # (turns until the collapse)
+        if shown <= KEEP[1] - KEEP[0] or self.said: return
+        if self.fresh(self.latest) and left > 1: return                # a frame is waiting: later, unless there is no later
+        # where the cut will be then
+        k, cut = 0, c.cut
+        while cut < len(c.turns) and k < KEEP[1] - KEEP[0]: k += c.turns[cut].frame is not None; cut += 1
+        if self.next is None or self.next[0] != cut: self.next = (cut, cut)
+        done = self.next[1]
+        if done >= len(c.turns): return
+        upto = done + 1; ids, at, _ = c.prompt(upto, cut, tail=False); t = now()
+        async for _ in self._request(ids, at, 1): pass
+        self.next = (cut, upto); self.log.append(dict(prepared=upto, cut=cut, at=t, ms=now() - t))
+        if left <= 1 and upto < len(c.turns): await self.prepare()

@@ -30,3 +30,23 @@
 __pycache__/
 *.pyc
 *.log
+# live v1: the real-time server and the Mac client (git tag live-v1)
+!/live/
+/live/*
+!/live/*.py
+!/live/*.sh
+!/live/*.md
+!/live/prompt.txt
+!/live/vllm.patch
+!/live/VLLM_BASE
+!/live/mac/
+/live/mac/.build/
+/live/mac/Live.app/
+!/live/net/
+/live/net/target/
+!/live/real/
+!/asr/
+/asr/*
+!/asr/x2/
+/asr/x2/*
+!/asr/x2/*.py
