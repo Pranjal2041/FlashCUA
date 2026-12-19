@@ -109,6 +109,7 @@ async def main(run, argv):
                 import traceback; traceback.print_exc(); s.closed = True
             beat.cancel(); over.cancel()
             if ears: ears.cancel()
+            if s.dumping: await asyncio.gather(*s.dumping, return_exceptions=True)
             (run / f"session{k:05d}.json").write_text(json.dumps(s.log)); print(f"session {k} over: {len(s.log)} entries", flush=True); await asyncio.sleep(.5); link.close()
 
 

@@ -80,6 +80,6 @@ final class Session {
         while true { lock.lock(); let next = acts[order]; lock.unlock(); guard let a = next, a.final else { break }; let k = order; order += 1; hands.run(.event("noop", [], [])) { done in self.lock.lock(); self.acted = k; var r = self.acts.removeValue(forKey: k)?.rec ?? a.rec; r["done"] = done; self.log.append(["act": r]); self.lock.unlock() } }
     }
     func stop() { hands.drop(); ctrl(["stop": true]); note(["stopped": Clock.ms()]) }
-    func close() { closed = true; timer?.cancel(); eyes.rate = { 1e9 }; usleep(100_000); gate.shut { ln_close(link) } }
+    func close() { hands.drop(); closed = true; timer?.cancel(); eyes.rate = { 1e9 }; usleep(100_000); gate.shut { ln_close(link) } }
     func snapshot() -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return log }
 }

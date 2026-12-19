@@ -24,13 +24,14 @@ PLAIN = "After each screenshot answer with exactly one RIL program between « an
 WORDS = "After each screenshot first write one short sentence, at most twelve words: whether the newest screenshot shows the effect of your last action, and what comes next. Then exactly one RIL program between « and ». No Markdown."
 
 
-FULL = 56000            # tokens of context at which it is shortened (the engine takes 65,536)
-KEEP = (6, 22)          # screenshots in the context: at 22 all but 6 are collapsed (rarely and cheaply: 6 of 16 screenshots are read again)
+FULL = 115000           # tokens of context at which it is shortened (the engine takes 131,072)
+DUMP_TOK = {}
+KEEP = (120, 240)       # screenshots in the context: at 240 all but 120 are collapsed (before FULL: that cut is prepared ahead, FULL's is not). Only the newest is full size; the ones before it are small (options "small", 220 tokens at 640x352)
 
 
 NOTHING = " Your last answer had no program in « », so nothing was carried out. If you have finished: «done!»."
 OPEN, CLOSE = "「『《〈", "」』》〉"
-EVENTS = ("click", "right", "middle", "double", "triple", "move", "drag", "scroll", "key", "type", "answer", "pause", "noop", "done", "fail")
+EVENTS = ("click", "right", "middle", "double", "triple", "move", "drag", "scroll", "key", "keydown", "keyup", "mousedown", "mouseup", "type", "answer", "pause", "noop", "done", "fail")
 
 
 LOOK = ("noop", "pause", "wait")
@@ -133,7 +134,7 @@ class Frame:
 
 @dataclasses.dataclass
 class Turn:
-    frame: Frame | None; say: str; reply: list; stamp: str = ""
+    frame: Frame | None; say: str; reply: list; stamp: str = ""; small: Frame | None = None
 
 
 class Context:
@@ -150,11 +151,11 @@ class Context:
         else:                                                                                # the RIL-trained Qwen3.8-27B
             then = first = "<|im_start|>user\n<tool_response>\n"; self.sep = False; self.head = e(f"<|im_start|>system\n{system}<|im_end|>\n"); self.after = "\n</tool_response>"
             self.tail = e("<|im_start|>assistant\n<think>\n\n</think>\n\n" + self.lead)
-        self.open = {True: e(first + "<|vision_start|>"), False: e(then + "<|vision_start|>")}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e("<|vision_end|>" + self.after)
+        self.full_from = 0; self.words_cache = {}; self.open = {True: e(first + "<|vision_start|>"), False: e(then + "<|vision_start|>")}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e("<|vision_end|>" + self.after)
 
     def shown(self, cut): return sum(x.frame is not None for x in self.turns[cut:])
 
-    def length(self): return len(self.head) + sum(len(x.reply) + 60 + (self.fr.template(x.frame.w, x.frame.h)[2].length if x.frame is not None and i >= self.cut else 0) for i, x in enumerate(self.turns))
+    def length(self): return len(self.head) + sum(len(x.reply) + 60 + (self.fr.template(p.w, p.h)[2].length if (p := self.pic(i)) is not None and i >= self.cut else 0) for i, x in enumerate(self.turns))
 
     def words_of(self, first, frame, say, stamp):
         """what follows the screenshot in its message, up to the end of what the model is given"""
@@ -162,7 +163,11 @@ class Context:
         if self.sep and not first and frame is not None: return f"{b}\n<|im_end|>\n" + (f"<|im_start|>user\n{say}<|im_end|>\n" if say else "")      # a tool's message, then the user's own
         return f"{b}{a}<|im_end|>\n"
 
-    def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True):
+    def pic(self, i, small_all=False):
+        """the screenshot of turn i as the history shows it: small before `full_from` (they are made small 8 at a time), full after"""
+        x = self.turns[i]; return x.small if x.small is not None and (small_all or i < self.full_from) else x.frame
+
+    def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True, small_all=False):
         """-> tokens, [(offset, frame)], where the last screenshot ends: the first `upto` turns and, if `tail`, the turn that is to be answered"""
         ids, at, seen = list(self.head), [], 0
         def turn(i, f, say, stamp, shown):
@@ -170,8 +175,10 @@ class Context:
             if f is None: ids.extend(self.enc("<|im_start|>user"))
             elif shown: ids.extend(self.open[i == 0]); at.append((len(ids), f)); ids.extend(self.fr.template(f.w, f.h)[1]); ids.extend(self.close); seen = len(ids)
             else: ids.extend(self.gone[i == 0])
-            ids.extend(self.enc(self.words_of(i == 0, f, say, stamp))); ids.extend(self.tail)
-        for i, x in enumerate(self.turns[:upto]): turn(i, x.frame, x.say, x.stamp, i >= cut); ids.extend(x.reply); ids.extend(self.nl)
+            k = (i == 0, f is None, say, stamp); w = self.words_cache.get(k)
+            if w is None: w = self.words_cache[k] = self.enc(self.words_of(i == 0, f, say, stamp))       # (a history of hundreds of turns: each tokenized once)
+            ids.extend(w); ids.extend(self.tail)
+        for i, x in enumerate(self.turns[:upto]): turn(i, self.pic(i, small_all), x.say, x.stamp, i >= cut); ids.extend(x.reply); ids.extend(self.nl)
         if tail: turn(upto, frame, say, stamp, True)
         return ids, at, seen
 
@@ -182,13 +189,17 @@ class Session:
         self.ctx = Context(frames)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
-        self.base = (0, 0.0); self.errors = {}
+        self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.pad = self.ctx.enc("<|image_pad|>")[0]
+        if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
+        self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
     def _settings(self):
-        o = self.o; self.one = bool(o.get("one", True)); self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
+        o = self.o; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 256])) or None
+        if self.small: self.frames.template(*self.small)                                     # (made here, so that the thread that shrinks only reads it)
+        self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
         s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, **o.get("sampling", {})}     # (the model card's, for thinking)
         t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
         s = s.replace("{FORM}", WORDS if self.words else PLAIN).replace("{TIME}", TIME if self.timing else UNTIMED).replace("{MACHINE}", o.get("machine", "a Mac"))
@@ -262,7 +273,7 @@ class Session:
         import json
         m = json.loads(b)
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
-        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True
+        if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []     # (the Mac lets go of everything held)
         if "after_action" in m: self.after = bool(m["after_action"])
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
@@ -297,7 +308,8 @@ class Session:
         if f.acted < self.need: return f"Taken before your last action was carried out. {at}".strip()
         if self.base[0] != self.need: self.base = (self.need, f.t)
         e = self.errors.get(self.need)
-        return f"Taken {(f.t - self.base[1]) / 1e3 + .05:.1f} s after your last action." + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
+        held = f" Held down: {', '.join(self.pressed)}." if self.pressed else ""
+        return f"Taken {(f.t - self.base[1]) / 1e3 + .05:.2f} s after your last action.{held}" + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
 
     async def prime(self, f):
         """Nothing to do: P runs on every frame all the same, so that a sentence finds the newest screen already read and only has to be added to it."""
@@ -329,19 +341,24 @@ class Session:
     async def turn(self, f):
         c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False; redo = 0
         if f is not None: self.used = f.n
-        n_img = c.shown(c.cut)
-        if n_img >= KEEP[1]: c.cut = self._cut(); self.next = None                      # (prepared below, so the prefix is already in the cache)
-        if c.length() > FULL:                                                           # many small turns: the oldest go, except what the user said
+        small = self.loop.run_in_executor(None, self._shrink, f, f.item["pixel_values"].data) if f is not None and self.small and f.item is not None else None     # (made while the turn runs)
+        n_img = c.shown(c.cut); full = sum(c.turns[i].small is not None for i in range(c.full_from, len(c.turns)))
+        if full >= self.full_keep:                                                      # the full screenshots in the history become small, all at once
+            c.full_from = len(c.turns)
+            if n_img >= self.keep[1]: c.cut = self._cut(); self.next = None                  # (prepared in the gaps, so the prefix is already in the cache)
+        if c.length() > self.full:                                                           # many small turns: the oldest go, except what the user said
             c.cut = self._cut(); self.next = None; k = 0
-            while c.length() > FULL // 2 and k < len(c.turns) - KEEP[0]:
+            while c.length() > self.full // 2 and k < len(c.turns) - self.keep[0]:
                 if c.turns[k].say: k += 1
-                else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut))
+                else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut)); c.full_from = max(0, c.full_from - (k < c.full_from))
+        t_turn = now()
+        if self.o.get("ahead", True) and c.full_from == len(c.turns): await self.ahead()
         while True:
             t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
             async for out in gen:
                 if not t_first:
                     if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
-                    t_first = now(); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
+                    t_first = now(); cached = getattr(out, "num_cached_tokens", None); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
                 o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program(c.lead + text if c.effort == "off" else text.partition("</think>")[2], out.finished, self.one)
                 act[2] = out.finished; self._send()
                 if self.stopped or ends: break
@@ -358,45 +375,62 @@ class Session:
         if act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"
+        for m in re.finditer(r"(?:^|[>«])\s*(keydown|keyup|mousedown|mouseup|done|fail)!([^>»]*)", "«" + body):    # what is held down from now on
+            keys = [k.strip().strip('"').lower() for k in m[2].split(",") if k.strip()]
+            if m[1] == "keydown": self.pressed += [k for k in keys if k not in self.pressed]
+            elif m[1] == "keyup": self.pressed = [k for k in self.pressed if k == "the mouse button" or (keys and k not in keys)]
+            elif m[1] == "mousedown": self.pressed = [k for k in self.pressed if k != "the mouse button"] + ["the mouse button"]
+            elif m[1] == "mouseup": self.pressed = [k for k in self.pressed if k != "the mouse button"]
+            else: self.pressed = []
         if not idle: self.need, self.need_at = self.n, t_end
-        if not idle or say: c.turns.append(Turn(f, say, toks, stamp))                          # a "nothing to do" leaves no trace: the next prompt goes on from the last real turn
+        if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
-        rec = dict(n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=len(toks), prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
-        if self.o.get("dump"): rec = dict(rec, **self._dump(ids, f))
+        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=len(toks), prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        if self.o.get("dump"): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
+
+    def _shrink(self, f, px):
+        """The screenshot as it stays in the history: small. (a thread of its own, while the turn runs)"""
+        from PIL import Image
+        W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), px.cpu().numpy().tobytes()).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
+        return dataclasses.replace(f, w=W, h=H, ident=f.ident + "-s", item=self.frames.item(W, H, bytearray(im.tobytes())), sent=False)
 
     def _dump(self, ids, f):
         """For looking into it: the prompt as text and the newest screenshot as the model gets them."""
         import base64, io
         from PIL import Image
-        pad = self.ctx.enc("<|image_pad|>")[0]; out, k = [], 0
-        for i in ids:
-            if i != pad or not out or out[-1] != pad: out.append(i)
-        d = dict(asked=self.ctx.tok.decode(out))
+        import numpy as np
+        pad = self.pad; a = np.asarray(ids); keep = np.ones(len(a), bool); keep[1:] = ~((a[1:] == pad) & (a[:-1] == pad))
+        d = dict(asked=DUMP_TOK[id(self.ctx.tok)].decode(a[keep].tolist()))
         if f is not None: b = io.BytesIO(); px = f.item["pixel_values"].data; Image.frombytes("RGB", (f.w, f.h), px.cpu().numpy().tobytes()).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
         return d
 
     # ---- the context after the next collapse, built ahead in the idle part of a tick, one screenshot at a time
     def _cut(self):
-        """the turn from which on 8 screenshots are left"""
-        c, k = self.ctx, 0
-        for i in range(len(c.turns) - 1, -1, -1):
-            k += c.turns[i].frame is not None
-            if k == KEEP[0]: return i
-        return c.cut
+        """where the next collapse puts the cut: self.keep[1] - self.keep[0] screenshots on from the present one (the same as prepare() builds ahead)"""
+        c, k, cut = self.ctx, 0, self.ctx.cut
+        while cut < len(c.turns) and k < self.keep[1] - self.keep[0]: k += c.turns[cut].frame is not None; cut += 1
+        return cut
+
+    async def ahead(self):
+        """The history up to where the newest screenshot goes, read as a request of its own: the linear-attention layers keep their state only where a
+        prefill ends, and the next turn changes the context right there (its screenshot before is made small). So the next turn reads only what is new."""
+        c = self.ctx
+        if not c.turns or self.ahead_done == (len(c.turns), c.cut): return
+        ids, at, _ = c.prompt(len(c.turns), c.cut, tail=False); self.ahead_done = (len(c.turns), c.cut)
+        async for _ in self._request(ids, at, 1): pass
 
     async def prepare(self):
-        c = self.ctx; shown = c.shown(c.cut); left = KEEP[1] - shown                     # (turns until the collapse)
-        if shown <= KEEP[1] - KEEP[0] or self.said: return
-        if self.fresh(self.latest) and left > 1: return                # a frame is waiting: later, unless there is no later
+        c = self.ctx; shown = c.shown(c.cut); left = self.keep[1] - shown                     # (turns until the collapse)
+        if shown <= self.keep[1] - self.keep[0] or self.said: return
+        if self.fresh(self.latest): return                              # a frame is waiting: later (what is not ready at the cut, the turn reads itself)
         # where the cut will be then
         k, cut = 0, c.cut
-        while cut < len(c.turns) and k < KEEP[1] - KEEP[0]: k += c.turns[cut].frame is not None; cut += 1
+        while cut < len(c.turns) and k < self.keep[1] - self.keep[0]: k += c.turns[cut].frame is not None; cut += 1
         if self.next is None or self.next[0] != cut: self.next = (cut, cut)
         done = self.next[1]
         if done >= len(c.turns): return
-        upto = done + 1; ids, at, _ = c.prompt(upto, cut, tail=False); t = now()
+        upto = min(len(c.turns), done + 4); ids, at, _ = c.prompt(upto, cut, tail=False, small_all=True); t = now()       # (4 turns at a time, in the gaps: about as quick as one)
         async for _ in self._request(ids, at, 1): pass
         self.next = (cut, upto); self.log.append(dict(prepared=upto, cut=cut, at=t, ms=now() - t))
-        if left <= 1 and upto < len(c.turns): await self.prepare()

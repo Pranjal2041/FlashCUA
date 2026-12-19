@@ -10,11 +10,13 @@ final class Hands {
     static let mark: Int64 = 0x4C495645       // on every event of ours, so that the stop key only reacts to the user's
     private let q = DispatchQueue(label: "hands", qos: .userInteractive), src = CGEventSource(stateID: .hidSystemState)
     private var at = CGPoint.zero, epoch = 0
+    /// What keydown! and mousedown! hold down until keyup! and mouseup! (only touched on q). Dropping lets go of all of it.
+    private var heldKeys: [(String, CGKeyCode)] = [], heldFlags: CGEventFlags = [], mouseHeld = false, repeating: DispatchSourceTimer?
     private let lock = NSLock()
     init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false) { self.area = area; self.pid = pid; self.dry = dry; at = CGEvent(source: nil)?.location ?? .zero; src?.localEventsSuppressionInterval = 0 }
 
     /// Drops everything that has not been carried out yet.
-    func drop() { lock.lock(); epoch += 1; lock.unlock() }
+    func drop() { lock.lock(); epoch += 1; lock.unlock(); q.async { self.letGo() } }
     func run(_ s: Step, done: @escaping (Double) -> Void) {
         lock.lock(); let e = epoch; lock.unlock()
         q.async { self.lock.lock(); let ok = e == self.epoch; self.lock.unlock(); if ok { if !self.dry { self.perform(s) }; done(Clock.ms()) } }
@@ -43,13 +45,16 @@ final class Hands {
         case "drag": return numbers(4...4, "X1,Y1,X2,Y2")
         case "scroll": return a.count == 1 || a.count == 3 ? numbers(1...3, "N or N,X,Y") : "scroll takes N or N,X,Y"
         case "key": return a.isEmpty ? "key needs the name of a key" : a.first { modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil }.map { "there is no key \($0)" }
+        case "keydown": return a.isEmpty ? "keydown needs the name of a key" : a.first { modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil }.map { "there is no key \($0)" }
+        case "keyup": return a.first { modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil }.map { "there is no key \($0)" }
+        case "mousedown", "mouseup": return a.isEmpty ? nil : numbers(2...2, "X,Y")
         case "type", "answer", "pause", "noop", "done", "fail": return nil
         default: return "there is no event \(n)"
         }
     }
     func perform(_ s: Step) {
         guard case .event(let name, let a, let held) = s else { if case .text(let t) = s { type(t) }; return }
-        let f = flags(held)
+        let f = flags(held).union(heldFlags)
         if !held.isEmpty, name != "key" { hold(f) { act(name, a, f) } } else { act(name, a, f) }
     }
     private func act(_ name: String, _ a: [String], _ f: CGEventFlags) {
@@ -59,7 +64,12 @@ final class Hands {
         case "middle": click(point(a, 0), .center, 1, f)
         case "double": click(point(a, 0), .left, 2, f)
         case "triple": click(point(a, 0), .left, 3, f)
-        case "move": if let p = point(a, 0) { at = p; mouse(.mouseMoved, .left, 0, f) }
+        case "move": if let p = point(a, 0) { if mouseHeld { glide(p, f) } else { at = p; mouse(.mouseMoved, .left, 0, f) } }
+        case "mousedown": if let p = point(a, 0) { at = p; mouse(.mouseMoved, .left, 0, f); gap(1) }; mouse(.leftMouseDown, .left, 1, f); mouseHeld = true
+        case "mouseup": if let p = point(a, 0) { glide(p, f) }; mouse(.leftMouseUp, .left, 1, f); mouseHeld = false
+        case "keydown": keyDown(a)
+        case "keyup": keyUp(a)
+        case "done", "fail": letGo()
         case "drag":
             guard let p = point(a, 0), let to = point(a, 2) else { return }
             at = p; mouse(.mouseMoved, .left, 0, f); gap(2); mouse(.leftMouseDown, .left, 1, f); gap(10)
@@ -70,7 +80,7 @@ final class Hands {
             if let p = point(a, 1) { at = p; mouse(.mouseMoved, .left, 0, f); gap(1) }
             let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1, wheel1: Int32(min(max(n * 3, -300), 300)), wheel2: 0, wheel3: 0); e?.location = at; e?.flags = f; post(e)
         case "key": press(a)
-        default: break                        // noop, pause, done, fail, answer: nothing for the hands
+        default: break                        // noop, pause, answer: nothing for the hands
         }
     }
     private func type(_ t: String) {
@@ -81,18 +91,49 @@ final class Hands {
                 for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: down); e?.flags = []; if down { e?.keyboardSetUnicodeString(stringLength: c.count, unicodeString: c) }; post(e) }; gap(1) }
         }
     }
+    /// While the button is held: the pointer goes there in steps, as a drag.
+    private func glide(_ p: CGPoint, _ f: CGEventFlags) { let s = at; for k in 1...10 { at = CGPoint(x: s.x + (p.x - s.x) * Double(k) / 10, y: s.y + (p.y - s.y) * Double(k) / 10); mouse(.leftMouseDragged, .left, 1, f); gap(4) } }
+    private func keyCode(_ x: String) -> CGKeyCode? { Hands.codes[x.lowercased()] ?? Hands.character(x)?.0 }
+    private func modifierDown(_ m: CGEventFlags, _ down: Bool) {
+        guard let k = Hands.modifierKeys.first(where: { $0.0 == m })?.1 else { return }; if down { heldFlags.insert(m) } else { heldFlags.remove(m) }
+        let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: down); e?.type = .flagsChanged; e?.flags = heldFlags; post(e)
+    }
+    private func keyDown(_ a: [String]) {
+        for x in a {
+            if let m = Hands.modifiers[x.lowercased()] { if !heldFlags.contains(m) { modifierDown(m, true) }; continue }
+            guard let c = keyCode(x), !heldKeys.contains(where: { $0.1 == c }) else { continue }
+            let e = CGEvent(keyboardEventSource: src, virtualKey: c, keyDown: true); e?.flags = heldFlags; post(e); heldKeys.append((x.lowercased(), c))
+        }
+        autorepeat()
+    }
+    private func keyUp(_ a: [String]) {
+        let all = a.isEmpty, codes = a.compactMap { Hands.modifiers[$0.lowercased()] == nil ? keyCode($0) : nil }, mods = a.compactMap { Hands.modifiers[$0.lowercased()] }
+        for (_, c) in heldKeys.reversed() where all || codes.contains(c) { let e = CGEvent(keyboardEventSource: src, virtualKey: c, keyDown: false); e?.flags = heldFlags; post(e) }
+        heldKeys.removeAll { all || codes.contains($0.1) }
+        for (m, _) in Hands.modifierKeys.reversed() where heldFlags.contains(m) && (all || mods.contains(m)) { modifierDown(m, false) }
+        autorepeat()
+    }
+    /// As a real keyboard: the key pressed last repeats while it is held, after a short delay.
+    private func autorepeat() {
+        repeating?.cancel(); repeating = nil; guard let c = heldKeys.last?.1 else { return }
+        let t = DispatchSource.makeTimerSource(queue: q); t.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(33))
+        t.setEventHandler { [weak self] in guard let self else { return }; let e = CGEvent(keyboardEventSource: self.src, virtualKey: c, keyDown: true); e?.flags = self.heldFlags; e?.setIntegerValueField(.keyboardEventAutorepeat, value: 1); self.post(e) }
+        t.resume(); repeating = t
+    }
+    /// Lets go of every key and button still held (on q).
+    private func letGo() { keyUp([]); if mouseHeld { mouse(.leftMouseUp, .left, 1, heldFlags); mouseHeld = false } }
     private func tap(_ k: CGKeyCode, _ f: CGEventFlags) { hold(f) { for down in [true, false] { let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: down); e?.flags = f; post(e); if down { gap(4) } } } }
     private static let modifierKeys: [(CGEventFlags, CGKeyCode)] = [(.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56), (.maskCommand, 55), (.maskSecondaryFn, 63)]
     /// Modifiers go down before and up after, as keys of their own. With flags on the other key alone macOS goes on believing that they are held, for everything the user does next.
     private func hold(_ f: CGEventFlags, _ body: () -> Void) {
-        let m = Hands.modifierKeys.filter { f.contains($0.0) }; var now: CGEventFlags = []
+        let m = Hands.modifierKeys.filter { f.contains($0.0) && !heldFlags.contains($0.0) }; var now = heldFlags
         for (g, k) in m { now.insert(g); let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true); e?.type = .flagsChanged; e?.flags = now; post(e) }
         if !m.isEmpty { gap(1) }; body()
         for (g, k) in m.reversed() { now.remove(g); let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false); e?.type = .flagsChanged; e?.flags = now; post(e) }
     }
     private func flags(_ k: [String]) -> CGEventFlags { var f: CGEventFlags = []; for x in k { if let m = Hands.modifiers[x.lowercased()] { f.insert(m) } }; return f }
     private func press(_ k: [String]) {
-        let f = flags(k); let plain = k.filter { Hands.modifiers[$0.lowercased()] == nil }
+        let f = flags(k).union(heldFlags); let plain = k.filter { Hands.modifiers[$0.lowercased()] == nil }
         for x in plain { if let c = Hands.codes[x.lowercased()] { tap(c, f) } else if let (c, shift) = Hands.character(x) { tap(c, shift ? f.union(.maskShift) : f) } else { type(x) } }
     }
     static let modifiers: [String: CGEventFlags] = ["ctrl": .maskControl, "control": .maskControl, "control_l": .maskControl, "shift": .maskShift, "shift_l": .maskShift, "alt": .maskAlternate, "alt_l": .maskAlternate, "option": .maskAlternate, "cmd": .maskCommand, "command": .maskCommand, "super": .maskCommand, "super_l": .maskCommand, "win": .maskCommand, "meta": .maskCommand, "fn": .maskSecondaryFn]

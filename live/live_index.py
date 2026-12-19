@@ -2,7 +2,7 @@
 import html, json, sys, time
 from pathlib import Path
 site = Path(__file__).parent / "../site/live"; runs = Path(__file__).parent / ".run"; rows = []
-for p in sorted(site.glob("session_*.html"), reverse=True):
+for p in sorted(site.glob("session_*.html"), key=lambda p: p.stat().st_mtime, reverse=True):     # newest first by time made (names are only HHMMSS, and wrap at midnight)
     try: L = json.loads((runs / (p.stem + ".json")).read_text())
     except Exception: L = []
     T = [e for e in L if isinstance(e, dict) and "text" in e and "p" in e]; said = " / ".join(e["say"] for e in T if e.get("say"))

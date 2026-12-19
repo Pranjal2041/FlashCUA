@@ -30,10 +30,11 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
     if v1.CACHE.exists(): subprocess.run(f"mkdir -p /root/.cache && tar -xzf {v1.CACHE} -C /root/.cache", shell=True)
     subprocess.run("cp -r /live /tmp/live", shell=True, check=True)
     a = list(v1.ARGS)
+    for flag, v in (("--max-model-len", os.environ.get("MAXLEN", "131072")), ("--limit-mm-per-prompt", '{"image":1024}')): a[a.index(flag) + 1] = v     # every turn stays, its screenshot small
     for flag in ("--chat-template", "--chat-template-content-format"): i = a.index(flag); del a[i:i + 2]        # (no HTTP, no templates)
     log = open(run / "server.log", "w"); p = subprocess.Popen([v1.PY, "/tmp/live/server.py", str(run), "--model", v1.serving_dir(), *a], env=e, stdout=log, stderr=subprocess.STDOUT); tail = lambda n: "\n".join(x[:300] for x in (run / "server.log").read_text(errors="replace").splitlines()[-n:])
     with modal.forward(9000, unencrypted=True) as t:
-        yield dict(relay="%s:%d" % t.tcp_socket); t0 = time.time(); verdict = None
+        yield dict(relay="%s:%d" % t.tcp_socket, gpu=v1.GPU); t0 = time.time(); verdict = None
         while verdict is None and time.time() - t0 < 120: verdict = box.get(f"{run_id}/{k}"); time.sleep(.1)
         if not verdict: p.kill(); return
         (run / "go").touch(); subprocess.run(f"uv pip install -q --python {v1.PY} av==19.1.0", shell=True); seen, sent, ver = False, 0, None
@@ -75,15 +76,15 @@ def tell_mac(relay):
 
 @app.local_entrypoint()
 def serve(n: int = 4, hours: float = 1.0, idle: float = 20.0):
-    run_id = os.environ["RUN_ID"]; d = HERE / ".run"; d.mkdir(exist_ok=True); P = os.environ.get("PROBE", f"{ROOT}/.target/release/livenet").split(); t0 = time.time(); at, q = {}, {}
+    run_id = os.environ["RUN_ID"]; d = HERE / ".run"; d.mkdir(exist_ok=True); P = os.environ.get("PROBE", f"{ROOT}/.target/release/livenet").split(); t0 = time.time(); at, q, gpu = {}, {}, {}
     say = lambda s: print(f"[{time.time() - t0:5.0f} s] {s}", flush=True)
-    box[f"{run_id}/options"] = {"sizes": json.loads(os.environ.get("SIZES", "[[1920, 1088]]")), "env": {"VLLM_RT_V_STREAM": os.environ.get("V_STREAM", "0"), "VLLM_RT_TENSOR_DELTA_CHECK": os.environ.get("CHECK", "0"), **({"VLLM_RT_PROFILE_DIR": "/tmp/prof"} if os.environ.get("PROFILE") else {})}}
+    box[f"{run_id}/options"] = {"sizes": json.loads(os.environ.get("SIZES", "[[1280, 736], [1920, 1088]]")), "env": {"VLLM_RT_V_STREAM": os.environ.get("V_STREAM", "0"), "VLLM_RT_TENSOR_DELTA_CHECK": os.environ.get("CHECK", "0"), **({"VLLM_RT_PROFILE_DIR": "/tmp/prof"} if os.environ.get("PROFILE") else {})}}
     def one(k):
-        for m in server.remote_gen(run_id, k, hours, idle): q.setdefault(k, []).append(m); at.setdefault(k, m.get("relay"))
+        for m in server.remote_gen(run_id, k, hours, idle): q.setdefault(k, []).append(m); at.setdefault(k, m.get("relay")); m.get("gpu") and gpu.setdefault(k, m["gpu"])
         q[k].append(dict(over=True))
     ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in range(n)]; [t.start() for t in ts]
-    while len(at) < n and time.time() - t0 < 90: time.sleep(.1)
-    say(f"{len(at)} of {n} B300s up"); o = subprocess.run([*P, "probe", *at.values()], capture_output=True, text=True, timeout=60); ms = {}
+    while (len(at) < n and time.time() - t0 < 90) or (not at and time.time() - t0 < 900): time.sleep(.1)     # when GPUs are scarce: up to 15 minutes for the first
+    say(f"{len(at)} of {n} up: " + ", ".join(sorted(gpu.values()))); o = subprocess.run([*P, "probe", *at.values()], capture_output=True, text=True, timeout=60); ms = {}
     for l in o.stdout.splitlines():
         h, _, v = l.partition(" ")
         try: ms[next(k for k, a in at.items() if a == h)] = float(v)
@@ -91,7 +92,7 @@ def serve(n: int = 4, hours: float = 1.0, idle: float = 20.0):
     if not ms:
         for k in range(n): box[f"{run_id}/{k}"] = False
         raise SystemExit("no direct path to any of them\n" + o.stderr[-1000:])
-    best = min(ms, key=ms.get); say("round trips " + ", ".join(f"{v:.1f}" for v in sorted(ms.values())) + f" ms; keeping {ms[best]:.1f} ms, loading the model there")
+    best = min(ms, key=ms.get); say("round trips " + ", ".join(f"{v:.1f}" for v in sorted(ms.values())) + f" ms; keeping {ms[best]:.1f} ms ({gpu.get(best, '?')}), loading the model there")
     for k in range(n): box[f"{run_id}/{k}"] = k == best
     i = 0
     while True:

@@ -42,6 +42,13 @@ ENV = {
 }
 RUN = {"HF_HUB_OFFLINE": "1", "VLLM_ENGINE_READY_TIMEOUT_S": "1500", "Q4K_DIR": "/kern", "Q4K_LIB": "/opt/q4k/libq4k.so", "PYTHONPATH": "/v1"}
 
+# GPU=B300 or B200 (another chip version of the kernels: sm_103a against sm_100a); by default either, whichever Modal gives first; in the container, the GPU it is on
+GPU = os.environ.get("GPU", "any")
+if not modal.is_local():
+    try: GPU = "B200" if "B200" in subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=20).stdout else "B300"
+    except Exception: pass
+ARCHS = {"B300": ["103a"], "B200": ["100a"], "any": ["103a", "100a"]}[GPU]
+
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("curl", "git", "build-essential", "procps", "ca-certificates", "libnuma1")
@@ -57,7 +64,7 @@ if modal.is_local():
     SRC, ROOT = Path(os.environ["V1_SRC"]), Path(os.environ["V1_ROOT"])
     image = (
         image.add_local_dir(str(SRC / "q4/kern"), "/kern", copy=True)
-        .run_commands(f"mkdir -p /opt/q4k && {PATHS} nvcc -O3 -std=c++20 --shared -Xcompiler -fPIC -gencode arch=compute_103a,code=sm_103a -cudart shared -I/kern "
+        .run_commands(f"mkdir -p /opt/q4k && {PATHS} nvcc -O3 -std=c++20 --shared -Xcompiler -fPIC {" ".join(f"-gencode arch=compute_{a},code=sm_{a}" for a in ARCHS)} -cudart shared -I/kern "
                       f"'-DQ4K_TS=C({TOKENS})' /kern/mk.cu -o /opt/q4k/libq4k.so")
         .add_local_dir(str(SRC / "vllm_patch/vllm"), f"{SITE}/vllm", copy=True)
         .add_local_dir(str(SRC / "ril"), "/ril")
@@ -65,8 +72,8 @@ if modal.is_local():
     )
 app = modal.App("rt-v1", image=image)
 models = modal.Volume.from_name("rt-vllm-models")
-B300 = dict(gpu="B300", cpu=16, memory=196608, volumes={"/models": models}, max_containers=1)
-CACHE = Path("/models/v1_kernel_cache.tar.gz")         # kernels vLLM and FlashInfer compile on the first start
+B300 = dict(gpu=["B300", "B200"] if GPU == "any" else GPU, cpu=16, memory=196608, volumes={"/models": models}, max_containers=1)
+CACHE = Path("/models/v1_kernel_cache.tar.gz" if GPU == "B300" else f"/models/v1_kernel_cache_{GPU}.tar.gz")         # kernels vLLM and FlashInfer compile on the first start
 
 
 def serving_dir() -> str:

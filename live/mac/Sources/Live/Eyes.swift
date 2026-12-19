@@ -5,7 +5,7 @@ import ScreenCaptureKit
 
 /// The newest picture of a display (without our own windows) or of one window, and what changed in it since the last one sent.
 final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
-    nonisolated(unsafe) static var w = 1920, h = 1088                // the size of the pictures sent; --size / defaults "size" WxH, multiples of 32
+    nonisolated(unsafe) static var w = 1280, h = 736                 // the size of the pictures sent, the whole screen squeezed to it; --size / defaults "size" WxH, multiples of 32
     static let tile = 32
     static func use(_ s: String?) { let x = (s ?? "").split(separator: "x").compactMap { Int($0) }; if x.count == 2, x[0] % 32 == 0, x[1] % 32 == 0 { w = x[0]; h = x[1] } }
     private var stream: SCStream?, newest: CVPixelBuffer?, shownAt = 0.0

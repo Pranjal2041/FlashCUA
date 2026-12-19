@@ -31,7 +31,7 @@ def facts(r):
 def main(only: str = "", options: str = "{}", name: str = "default", limit: float = 45.0, variants: str = "", rounds: int = 1):
     """`variants`: a JSON file {name: options}. The desktops start side by side; the sessions come one after the other (the server has one), variants and tasks in turn."""
     import sys
-    sys.path[:0] = [str(HERE), str(L)]; src = (HERE / "desk.py").read_text(); tasks = [l.split('"')[1] for l in src[src.index("TASKS = {"):src.index("def run(")].splitlines() if l.startswith('    "')]; tasks = [t for t in tasks if not only or t in only.split(",")]
+    sys.path[:0] = [str(HERE), str(L)]; src = (HERE / "desk.py").read_text(); tasks = [l.split('"')[1] for l in src[src.index("TASKS = {"):src.index("def run(")].splitlines() if l.startswith('    "')]; tasks = [t for t in tasks if not only or t in only.split(",")]; tasks = [t for t in tasks if not only or t in only.split(",")]
     relay, key = (L / ".run/endpoint").read_text().strip(), (L / ".run/key").read_text().strip(); V = json.loads(Path(variants).read_text()) if variants else {name: json.loads(options)}; R = {v: [] for v in V}
     with modal.Queue.ephemeral() as turn:
         turn.put("go"); calls = [(k, v, t, one.spawn(t, relay, key, {"machine": "a Linux desktop (XFCE)", **V[v]}, limit, turn)) for k in range(rounds) for t in tasks for v in V]

@@ -22,7 +22,7 @@ def drawn(e):
     import base64, io
     import numpy as np
     from PIL import Image
-    a = np.asarray(Image.open(io.BytesIO(base64.b64decode(e["jpg"]))).convert("RGB")).astype(int); h, w, _ = a.shape; top = a[: h // 6, : w // 2]
+    a = np.asarray(Image.open(io.BytesIO(base64.b64decode(e["jpg"]))).convert("RGB")).astype(int); h, w, _ = a.shape; top = a[: h // 6]
     m = (top[..., 0] > 170) & (top[..., 1] < 100) & (top[..., 2] > 170); ys, xs = m.nonzero()
     if len(xs) < 20: return None
     y = int(np.median(ys)); x0, x1 = xs.min(), xs.max(); cw = (x1 - x0 + 1) / 26; v = 0
