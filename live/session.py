@@ -111,13 +111,13 @@ class Frames:
 
     def __init__(self, engine):
         from vllm.multimodal.media import image as mi
-        self.engine, self.mi, self.items = engine, mi, {}
+        self.engine, self.mi, self.items = engine, mi, {}; self.glimmer = "<|patch|>" in engine.renderer.get_tokenizer().get_vocab()     # Muse Glimmer 1.5: its own format and defaults
 
     def template(self, w, h):
         """The processed form of a w x h screenshot: its item, and its tokens between <|vision_start|> and <|vision_end|>."""
         if (w, h) not in self.items:
             raw = self.mi._frame_buffer(w * h * 3); r = self.engine.renderer; t = r.get_tokenizer(); img = self.mi._RawRGBImage.lazy(w, h, raw)
-            ids = t.encode("<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)
+            ids = t.encode("<|patch|>" if self.glimmer else "<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)     # (Muse Glimmer's own brackets the image)
             out = r._process_multimodal(ids, {"image": [img]}, {"image": [f"template-{w}x{h}"]}, None, skip_mm_cache=True)
             p = out["mm_placeholders"]["image"][0]; self.items[w, h] = (out["mm_kwargs"]["image"][0], list(out["prompt_token_ids"][p.offset:p.offset + p.length]), p)
         return self.items[w, h]
@@ -141,17 +141,21 @@ class Context:
     """The conversation as tokens, in the model's own format. `cut`: turns before it show their screenshot as collapsed."""
 
     def __init__(self, frames):
-        self.fr = frames; t = self.tok = frames.engine.renderer.get_tokenizer(); self.enc = lambda s: t.encode(s, add_special_tokens=False); self.end = self.enc("<|im_end|>")[0]; self.turns, self.cut = [], 0
+        self.fr = frames; t = self.tok = frames.engine.renderer.get_tokenizer(); self.enc = lambda s: t.encode(s, add_special_tokens=False); self.turns, self.cut = [], 0
 
     def start(self, system, words=False, format="qwen4", role="tool", effort="off"):
         e = self.enc; self.format = format; self.lead = "" if words or effort != "off" else "«"; self.effort = effort; self.nl = e("\n"); first = "<|im_start|>user\n"; GONE = "This screenshot has been collapsed."
-        if format == "qwen4":                                                                # tokenizer-compat/chat_template.jinja of Qwen4, reasoning_effort="off"
+        self.end, self.eom, self.user, self.mark, self.pad, vs, ve = e("<|im_end|>")[0], "<|im_end|>\n", "<|im_start|>user", "</think>", e("<|image_pad|>")[0], "<|vision_start|>", "<|vision_end|>"
+        if format == "glimmer":                                                              # Muse Glimmer 1.5's chat_template.jinja: it thinks in a message to "self" and answers in one to "user"
+            then = first = self.user = "<|start|>user<|message|>"; self.sep = False; self.after = vs = ve = ""; self.end, self.eom, self.mark, self.pad, self.nl = e("<|eot|>")[0], "<|eot|>", "to=user", e("<|patch|>")[0], []
+            self.head = e(self.tok.apply_chat_template([{"role": "system", "content": system}], tokenize=False, reasoning_effort=effort)); self.tail = e("<|start|>assistant")
+        elif format == "qwen4":                                                                # tokenizer-compat/chat_template.jinja of Qwen4, reasoning_effort="off"
             then = f"<|im_start|>{role}\n"; self.sep = role == "tool"; self.head = e(f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n<|im_start|>system\n{system}<|im_end|>\n"); self.after = ""
             self.tail = e("<|im_start|>assistant\n<think>" + ("</think>" if effort == "off" else "") + self.lead)
         else:                                                                                # the RIL-trained Qwen3.8-27B
             then = first = "<|im_start|>user\n<tool_response>\n"; self.sep = False; self.head = e(f"<|im_start|>system\n{system}<|im_end|>\n"); self.after = "\n</tool_response>"
             self.tail = e("<|im_start|>assistant\n<think>\n\n</think>\n\n" + self.lead)
-        self.full_from = 0; self.words_cache = {}; self.open = {True: e(first + "<|vision_start|>"), False: e(then + "<|vision_start|>")}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e("<|vision_end|>" + self.after)
+        self.full_from = 0; self.words_cache = {}; self.open = {True: e(first + vs), False: e(then + vs)}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e(ve + self.after)
 
     def shown(self, cut): return sum(x.frame is not None for x in self.turns[cut:])
 
@@ -159,9 +163,9 @@ class Context:
 
     def words_of(self, first, frame, say, stamp):
         """what follows the screenshot in its message, up to the end of what the model is given"""
-        a = (f"\n{say}" if self.format == "qwen4" else f"\nUser: {say}") if say else ""; b = f"\n{stamp}" if stamp else ""
+        a = (f"\n{say}" if self.format in ("qwen4", "glimmer") else f"\nUser: {say}") if say else ""; b = f"\n{stamp}" if stamp else ""
         if self.sep and not first and frame is not None: return f"{b}\n<|im_end|>\n" + (f"<|im_start|>user\n{say}<|im_end|>\n" if say else "")      # a tool's message, then the user's own
-        return f"{b}{a}<|im_end|>\n"
+        return f"{b}{a}{self.eom}"
 
     def pic(self, i, small_all=False):
         """the screenshot of turn i as the history shows it: small before `full_from` (they are made small 8 at a time), full after"""
@@ -172,7 +176,7 @@ class Context:
         ids, at, seen = list(self.head), [], 0
         def turn(i, f, say, stamp, shown):
             nonlocal seen
-            if f is None: ids.extend(self.enc("<|im_start|>user"))
+            if f is None: ids.extend(self.enc(self.user))
             elif shown: ids.extend(self.open[i == 0]); at.append((len(ids), f)); ids.extend(self.fr.template(f.w, f.h)[1]); ids.extend(self.close); seen = len(ids)
             else: ids.extend(self.gone[i == 0])
             k = (i == 0, f is None, say, stamp); w = self.words_cache.get(k)
@@ -189,7 +193,7 @@ class Session:
         self.ctx = Context(frames)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
-        self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.pad = self.ctx.enc("<|image_pad|>")[0]
+        self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
@@ -197,16 +201,16 @@ class Session:
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
     def _settings(self):
-        o = self.o; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 256])) or None
+        o, G = self.o, self.frames.glimmer; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 308] if G else [448, 256])) or None
         if self.small: self.frames.template(*self.small)                                     # (made here, so that the thread that shrinks only reads it)
         self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
-        s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, **o.get("sampling", {})}     # (the model card's, for thinking)
+        s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {"temperature": 1.0, "top_p": 0.95, "top_k": 64 if G else 20, **o.get("sampling", {})}     # (the model card's, for thinking)
         t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
         s = s.replace("{FORM}", WORDS if self.words else PLAIN).replace("{TIME}", TIME if self.timing else UNTIMED).replace("{MACHINE}", o.get("machine", "a Mac"))
         # Qwen4 reads a screen in 1280x720 pixels, whatever it is told: told 1920x1080 it is off by 2/3 on both axes, told 1000x1000 it converts and guesses. It counts in
         # blocks of 32, so its 720 are really 736 (measured: 1.022). It is told the size it knows; the app converts with the real one.
-        W, H = o.get("units", [1280, 720]); self.units = (W - 1, (735 if H == 720 else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))
-        s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); self.ctx.start(s, self.words, o.get("format", "qwen4"), o.get("role", "tool"), o.get("effort", "low" if o.get("format", "qwen4") == "qwen4" else "off"))
+        W, H = o.get("units", [1000, 1000] if G else [1280, 720]); self.units = (W - 1, (735 if H == 720 else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))
+        s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); f = o.get("format", "glimmer" if G else "qwen4"); self.ctx.start(s, self.words, f, o.get("role", "tool"), o.get("effort", "low" if f in ("qwen4", "glimmer") else "off"))
 
     # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
     def _receive(self):
@@ -331,7 +335,7 @@ class Session:
             from vllm.inputs.engine import tokens_input
             p = tokens_input(ids)
         for _, f in at:
-            if f.sent and not self.o.get("dump"): f.item = None                             # (the engine has it: the pixels need not be kept for as long as the conversation)
+            if f.sent and not self.o.get("dump", True): f.item = None                             # (the engine has it: the pixels need not be kept for as long as the conversation)
             f.sent = True
         return self.engine.generate(p, sp, f"{self.name}-{self.nreq}")
 
@@ -359,7 +363,7 @@ class Session:
                 if not t_first:
                     if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
                     t_first = now(); cached = getattr(out, "num_cached_tokens", None); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
-                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program(c.lead + text if c.effort == "off" else text.partition("</think>")[2], out.finished, self.one)
+                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program(c.lead + text if c.effort == "off" else text.partition(c.mark)[2], out.finished, self.one)
                 act[2] = out.finished; self._send()
                 if self.stopped or ends: break
             await gen.aclose()
@@ -369,10 +373,12 @@ class Session:
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
         if kind == "done" or self.prose == 2: act[3] = act[3].rstrip() + "\n«done!»"; self.prose = 0
-        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition("</think>")[0] if c.effort != "off" else ""
+        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
         if not toks or toks[-1] != c.end: toks.append(c.end)
-        answer = text.partition("</think>")[2] if c.effort != "off" else c.lead + text
-        if act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
+        made = len(toks)                                                                     # (what it wrote; the history may keep less)
+        answer = text.partition(c.mark)[2] if c.effort != "off" else c.lead + text
+        if c.format == "glimmer": toks = c.enc(" to=user<|message|>" + act[3]) + [c.end]       # (its template keeps only the answer of an earlier turn)
+        elif act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"
         for m in re.finditer(r"(?:^|[>«])\s*(keydown|keyup|mousedown|mouseup|done|fail)!([^>»]*)", "«" + body):    # what is held down from now on
@@ -386,8 +392,8 @@ class Session:
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
-        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=len(toks), prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
-        if self.o.get("dump"): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
+        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
 
     def _shrink(self, f, px):
@@ -401,7 +407,7 @@ class Session:
         import base64, io
         from PIL import Image
         import numpy as np
-        pad = self.pad; a = np.asarray(ids); keep = np.ones(len(a), bool); keep[1:] = ~((a[1:] == pad) & (a[:-1] == pad))
+        pad = self.ctx.pad; a = np.asarray(ids); keep = np.ones(len(a), bool); keep[1:] = ~((a[1:] == pad) & (a[:-1] == pad))
         d = dict(asked=DUMP_TOK[id(self.ctx.tok)].decode(a[keep].tolist()))
         if f is not None: b = io.BytesIO(); px = f.item["pixel_values"].data; Image.frombytes("RGB", (f.w, f.h), px.cpu().numpy().tobytes()).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
         return d

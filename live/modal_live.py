@@ -13,10 +13,17 @@ HERE = Path(__file__).parent
 if modal.is_local():
     ROOT = HERE.parent
     os.environ["V1_SRC"], os.environ["V1_ROOT"] = str(ROOT / "live/.build/src"), str(ROOT)
-sys.path.insert(0, str(HERE / "../v1") if modal.is_local() else "/v1")
-import modal_v1 as v1                                             # the same image, checkpoint and settings; vLLM with the changes of branch `live`
+GLIMMER = os.environ.get("LIVE_MODEL") == "glimmer" if modal.is_local() else Path("/glive/live_g.py").exists()     # LIVE_MODEL=glimmer: Muse Glimmer 1.5
+if GLIMMER:
+    sys.path.insert(0, str(HERE / "../glimmer") if modal.is_local() else "/glive")
+    import live_g as v1                                           # modal_g.py's image (wt-glimmer, our kernels) and its fastest settings
+else:
+    sys.path.insert(0, str(HERE / "../v1") if modal.is_local() else "/v1")
+    import modal_v1 as v1                                         # the same image, checkpoint and settings; vLLM with the changes of branch `live`
 
 image = v1.image
+if modal.is_local() and GLIMMER:
+    image = image.add_local_file(str(HERE / "../glimmer/modal_g.py"), "/glive/modal_g.py").add_local_file(str(HERE / "../glimmer/live_g.py"), "/glive/live_g.py")
 if modal.is_local():
     image = image.add_local_dir(str(HERE), "/live", ignore=["net/**", ".build/**", "mac/**", "out/**", "__pycache__/**", ".run/**"]).add_local_file(str(ROOT / ".target/release/liblivenet.so"), "/livenet.so").add_local_dir(str(ROOT / "asr/x2"), "/asr/x2", ignore=["repo/**", "ref/**", "__pycache__/**"])
 app = modal.App("rt-live", image=image)
@@ -28,10 +35,12 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
     run = Path("/tmp/liverun"); run.mkdir(parents=True); e = {**os.environ, **v1.RUN, **v1.ENV, "CUDA_HOME": v1.CUDA, "LIBRARY_PATH": f"{v1.CUDA}/lib", "PATH": f"{v1.V}/bin:{v1.CUDA}/bin:" + os.environ["PATH"], "LIVENET": "/livenet.so", "PYTHONUNBUFFERED": "1", "ASR_DIR": "/asr/x2"}
     opts = box.get(f"{run_id}/options", {}); e.update(opts.pop("env", {})); Path(e.get("VLLM_RT_PROFILE_DIR", "/tmp/none")).mkdir(parents=True, exist_ok=True); (run / "options.json").write_text(json.dumps(opts))
     if v1.CACHE.exists(): subprocess.run(f"mkdir -p /root/.cache && tar -xzf {v1.CACHE} -C /root/.cache", shell=True)
+    if hasattr(v1, "setup"): v1.setup()
     subprocess.run("cp -r /live /tmp/live", shell=True, check=True)
     a = list(v1.ARGS)
     for flag, v in (("--max-model-len", os.environ.get("MAXLEN", "131072")), ("--limit-mm-per-prompt", '{"image":1024}')): a[a.index(flag) + 1] = v     # every turn stays, its screenshot small
-    for flag in ("--chat-template", "--chat-template-content-format"): i = a.index(flag); del a[i:i + 2]        # (no HTTP, no templates)
+    for flag in ("--chat-template", "--chat-template-content-format"):                                       # (no HTTP, no templates)
+        if flag in a: i = a.index(flag); del a[i:i + 2]
     log = open(run / "server.log", "w"); p = subprocess.Popen([v1.PY, "/tmp/live/server.py", str(run), "--model", v1.serving_dir(), *a], env=e, stdout=log, stderr=subprocess.STDOUT); tail = lambda n: "\n".join(x[:300] for x in (run / "server.log").read_text(errors="replace").splitlines()[-n:])
     with modal.forward(9000, unencrypted=True) as t:
         yield dict(relay="%s:%d" % t.tcp_socket, gpu=v1.GPU); t0 = time.time(); verdict = None
@@ -78,7 +87,7 @@ def tell_mac(relay):
 def serve(n: int = 4, hours: float = 1.0, idle: float = 20.0):
     run_id = os.environ["RUN_ID"]; d = HERE / ".run"; d.mkdir(exist_ok=True); P = os.environ.get("PROBE", f"{ROOT}/.target/release/livenet").split(); t0 = time.time(); at, q, gpu = {}, {}, {}
     say = lambda s: print(f"[{time.time() - t0:5.0f} s] {s}", flush=True)
-    box[f"{run_id}/options"] = {"sizes": json.loads(os.environ.get("SIZES", "[[1280, 736], [1920, 1088]]")), "env": {"VLLM_RT_V_STREAM": os.environ.get("V_STREAM", "0"), "VLLM_RT_TENSOR_DELTA_CHECK": os.environ.get("CHECK", "0"), **({"VLLM_RT_PROFILE_DIR": "/tmp/prof"} if os.environ.get("PROFILE") else {})}}
+    box[f"{run_id}/options"] = {"sizes": json.loads(os.environ.get("SIZES", "[[1344, 896]]" if GLIMMER else "[[1280, 736], [1920, 1088]]")), "env": {"VLLM_RT_V_STREAM": os.environ.get("V_STREAM", "0"), "VLLM_RT_TENSOR_DELTA_CHECK": os.environ.get("CHECK", "0"), **({"VLLM_RT_PROFILE_DIR": "/tmp/prof"} if os.environ.get("PROFILE") else {})}}
     def one(k):
         for m in server.remote_gen(run_id, k, hours, idle): q.setdefault(k, []).append(m); at.setdefault(k, m.get("relay")); m.get("gpu") and gpu.setdefault(k, m["gpu"])
         q[k].append(dict(over=True))

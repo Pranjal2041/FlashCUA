@@ -50,3 +50,10 @@ __pycache__/
 !/asr/x2/
 /asr/x2/*
 !/asr/x2/*.py
+# Muse Glimmer 1.5 on a B300: the server, its kernels, and the vLLM changes (wt-glimmer, branch glimmer) as a patch on VLLM_BASE
+!/glimmer/
+/glimmer/*
+!/glimmer/*.py
+!/glimmer/vllm.patch
+!/glimmer/VLLM_BASE
+!/glimmer/kern/
