@@ -47,6 +47,19 @@ case "lag":                                                   // how long after 
 
 case "feel": MainActor.assumeIsolated { Feel.run() }
 
+case "pill": MainActor.assumeIsolated { Preview.run() }
+case "pilltest": MainActor.assumeIsolated { Preview.live() }
+
+case "overlay":                                               // the overlay alone, with dry hands (no events, no server): live overlay '«click!500,500»' '«note!300,200,"Hi"»' ...  one program every --every s
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared; app.setActivationPolicy(.accessory); let area = CGDisplayBounds(CGMainDisplayID()), progs = args.filter { $0.hasPrefix("«") }, every = num("every", 0.8)
+        let hands = Hands(area: { area }, dry: true); hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } }
+        Overlay.shared.cover(area); Overlay.shared.working(!args.contains("--calm"))
+        for (i, p) in progs.enumerated() { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 + Double(i) * every) { var r = RilReader(); for x in r.feed(Substring(p)) { hands.run(x) { _ in } } } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 + Double(progs.count) * every + num("hold", 3)) { exit(0) }
+        app.run()
+    }
+
 case "modifiers":                                             // does macOS believe a modifier is still held after our shortcuts?  (posts only F19, which nothing uses)
     func held() -> String { String(CGEventSource.flagsState(.hidSystemState).rawValue & 0xFF0000, radix: 16) }
     let hands = Hands(area: { .zero }); print("before:", held()); for k in [["cmd"], ["cmd", "shift"], ["ctrl", "alt", "cmd"], ["shift"]] { hands.perform(.event("key", k + ["f19"], [])); usleep(30_000); print("after \(k.joined(separator: "+"))+F19:", held()) }

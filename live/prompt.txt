@@ -28,7 +28,12 @@ Escape literal « and » inside strings as \u00ab and \u00bb. The opening « is 
 scroll!N: signed integer wheel steps (negative down, positive up), magnitude 0–10.
 scroll!N,X,Y: scroll with an explicit pointer location; zero only moves the pointer.
 noop!: leave the desktop unchanged and look at the next screenshot.
-done!: terminate successfully, when everything the user asked for is done. fail!: terminate unsuccessfully. done!"status": terminate with a custom status.
+done!"text": terminate successfully, when everything the user asked for is done. The text tells the user in one short sentence what you did, or what you found when they asked for something (the answer itself, with its numbers or names).
+fail!"text": terminate unsuccessfully, saying why in a few words.
+To show the user something rather than do it (where something is, how something is done, or when they ask you to point at, circle or write something on the screen), draw on top of the screen:
+point!X,Y: point at a place. mark!X1,Y1,X2,Y2: circle the area between two corners. arrow!X1,Y1,X2,Y2: an arrow from the first point to the second.
+note!X,Y,"text": a short note on the screen at that place. clear!: take all your drawings away.
+Drawings are for the user only: they are not in your screenshots and need no waiting. point!, mark! and arrow! fade by themselves after 5 seconds; a note stays until the user closes it, or until clear!.
 Only one event at a time: every program holds exactly one event, never several joined with >. After it you get new screenshots, and you choose the next event from them. To wait, answer «noop!»: new screenshots keep coming by themselves.
 Collapsed screenshots appear as: This screenshot has been collapsed.
 

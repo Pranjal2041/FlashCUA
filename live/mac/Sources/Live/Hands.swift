@@ -13,13 +13,21 @@ final class Hands {
     /// What keydown! and mousedown! hold down until keyup! and mouseup! (only touched on q). Dropping lets go of all of it.
     private var heldKeys: [(String, CGKeyCode)] = [], heldFlags: CGEventFlags = [], mouseHeld = false, repeating: DispatchSourceTimer?
     private let lock = NSLock()
+    /// The overlay: each step before it is carried out (on the main thread), with its places in global points and its text.
+    var show: ((String, [CGPoint], String) -> Void)?
+    /// keepPointer: after a click or a scroll the real pointer goes back to where the user left it; the agent's own is drawn by the overlay.
+    /// lead: ms the hands wait for the drawn cursor to get there first.
+    var keepPointer = false, lead = 0.0
+    var pointer: CGPoint { at }
+    private var userAt: CGPoint?, steps = 0
+    private static let pointing: Set<String> = ["click", "right", "middle", "double", "triple", "move", "mousedown", "drag", "scroll"], restoring: Set<String> = ["click", "right", "middle", "double", "triple", "drag", "scroll"]
     init(area: @escaping () -> CGRect, pid: pid_t? = nil, dry: Bool = false) { self.area = area; self.pid = pid; self.dry = dry; at = CGEvent(source: nil)?.location ?? .zero; src?.localEventsSuppressionInterval = 0 }
 
     /// Drops everything that has not been carried out yet.
     func drop() { lock.lock(); epoch += 1; lock.unlock(); q.async { self.letGo() } }
     func run(_ s: Step, done: @escaping (Double) -> Void) {
         lock.lock(); let e = epoch; lock.unlock()
-        q.async { self.lock.lock(); let ok = e == self.epoch; self.lock.unlock(); if ok { if !self.dry { self.perform(s) }; done(Clock.ms()) } }
+        q.async { self.lock.lock(); let ok = e == self.epoch; self.lock.unlock(); if ok { if self.dry { self.preview(s) } else { self.perform(s) }; done(Clock.ms()) } }
     }
     private func post(_ e: CGEvent?) { guard let e else { return }; e.setIntegerValueField(.eventSourceUserData, value: Hands.mark); if let pid { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) } }
     private func gap(_ ms: Double) { usleep(UInt32(ms * 1000)) }
@@ -48,14 +56,51 @@ final class Hands {
         case "keydown": return a.isEmpty ? "keydown needs the name of a key" : a.first { modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil }.map { "there is no key \($0)" }
         case "keyup": return a.first { modifiers[$0.lowercased()] == nil && codes[$0.lowercased()] == nil && character($0) == nil }.map { "there is no key \($0)" }
         case "mousedown", "mouseup": return a.isEmpty ? nil : numbers(2...2, "X,Y")
-        case "type", "answer", "pause", "noop", "done", "fail": return nil
+        case "point": return numbers(2...2, "X,Y")
+        case "note": return a.count == 3 && Double(a[0]) != nil && Double(a[1]) != nil ? nil : "note takes X,Y,\"text\""
+        case "mark", "arrow": return numbers(4...4, "X1,Y1,X2,Y2")
+        case "type", "answer", "pause", "noop", "done", "fail", "clear": return nil
         default: return "there is no event \(n)"
         }
     }
     func perform(_ s: Step) {
-        guard case .event(let name, let a, let held) = s else { if case .text(let t) = s { type(t) }; return }
+        steps += 1
+        guard case .event(let name, let a, let held) = s else { if case .text(let t) = s { tell("type", [], t); type(t) }; return }
+        let p = places(name, a); tell(name, p, label(name, a, held))
+        if lead > 0, !p.isEmpty, Hands.pointing.contains(name) { gap(lead) }
+        let user = keepPointer && Hands.restoring.contains(name) ? userPointer() : nil
         let f = flags(held).union(heldFlags)
         if !held.isEmpty, name != "key" { hold(f) { act(name, a, f) } } else { act(name, a, f) }
+        if let user { giveBack(user) }
+    }
+    /// Dry hands: only what the overlay shows of a step.
+    private func preview(_ s: Step) {
+        guard case .event(let name, let a, let held) = s else { if case .text(let t) = s { tell("type", [], t) }; return }
+        let p = places(name, a); tell(name, p, label(name, a, held)); if Hands.pointing.contains(name), let l = p.last { at = l }
+    }
+    private func label(_ n: String, _ a: [String], _ held: [String]) -> String { n == "note" ? (a.count > 2 ? a[2] : "") : n == "key" || n == "keydown" ? (held + a).joined(separator: "+") : a.first ?? "" }
+    private func tell(_ n: String, _ p: [CGPoint], _ t: String) { if let show { DispatchQueue.main.async { show(n, p, t) } } }
+    private func places(_ n: String, _ a: [String]) -> [CGPoint] {
+        switch n {
+        case "click", "right", "middle", "double", "triple", "move", "mousedown", "mouseup", "point", "note": return [point(a, 0) ?? at]
+        case "drag", "mark", "arrow": return [point(a, 0), point(a, 2)].compactMap { $0 }
+        case "scroll": return [a.count == 3 ? point(a, 1) ?? at : at]
+        default: return []
+        }
+    }
+    /// Where the user's pointer is: where it was before our first step, unless the user has moved it since (then it is not where we left it).
+    private func userPointer() -> CGPoint? {
+        guard !mouseHeld, let now = CGEvent(source: nil)?.location else { return nil }
+        if userAt == nil || hypot(now.x - at.x, now.y - at.y) > 2 { userAt = now }
+        return userAt
+    }
+    /// The real pointer back to the user, a moment after the click (the program reads where it is), unless more steps came or the user took it.
+    private func giveBack(_ u: CGPoint) {
+        let k = steps
+        q.asyncAfter(deadline: .now() + .milliseconds(60)) { [self] in
+            guard k == steps, !mouseHeld, let now = CGEvent(source: nil)?.location, hypot(now.x - at.x, now.y - at.y) <= 2 else { return }
+            CGWarpMouseCursorPosition(u); CGAssociateMouseAndMouseCursorPosition(1)
+        }
     }
     private func act(_ name: String, _ a: [String], _ f: CGEventFlags) {
         switch name {

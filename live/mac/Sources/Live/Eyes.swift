@@ -35,7 +35,7 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
             filter = SCContentFilter(display: d, excludingApplications: c.applications.filter { $0.processID == getpid() }, exceptingWindows: []); area = d.frame
         }
         let s = SCStreamConfiguration(); s.width = Eyes.w; s.height = Eyes.h; s.scalesToFit = true; s.preservesAspectRatio = false; s.pixelFormat = kCVPixelFormatType_32BGRA; s.colorSpaceName = CGColorSpace.sRGB
-        s.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps)); s.queueDepth = 4; s.showsCursor = true; s.ignoreShadowsSingleWindow = true; s.capturesAudio = false
+        s.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps)); s.queueDepth = 4; s.showsCursor = Eyes.agent == nil; s.ignoreShadowsSingleWindow = true; s.capturesAudio = false
         let st = SCStream(filter: filter, configuration: s, delegate: self); try st.addStreamOutput(self, type: .screen, sampleHandlerQueue: q); try await st.startCapture(); stream = st
     }
     func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of t: SCStreamOutputType) {
@@ -89,6 +89,8 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
         return far != 0
     }
     /// Where the pointer is in the picture, in RIL's 0...999; nil if it is on another screen.
-    func pointer() -> (UInt16, UInt16)? { guard let p = CGEvent(source: nil)?.location, area.width > 1, area.contains(p) else { return nil }; return (UInt16((p.x - area.minX) / (area.width - 1) * 999), UInt16((p.y - area.minY) / (area.height - 1) * 999)) }
+    /// The agent's own pointer, when it has one apart from the user's (Hands.keepPointer): the model is told where that one is, and the real one is left out of the picture.
+    nonisolated(unsafe) static var agent: (() -> CGPoint)?
+    func pointer() -> (UInt16, UInt16)? { guard let p = Eyes.agent?() ?? CGEvent(source: nil)?.location, area.width > 1, area.contains(p) else { return nil }; return (UInt16((p.x - area.minX) / (area.width - 1) * 999), UInt16((p.y - area.minY) / (area.height - 1) * 999)) }
     static func deflate(_ b: [UInt8]) -> Data { var n = compressBound(UInt(b.count)); var o = Data(count: Int(n)); _ = o.withUnsafeMutableBytes { compress2($0.bindMemory(to: UInt8.self).baseAddress!, &n, b, UInt(b.count), 1) }; return o.prefix(Int(n)) }
 }

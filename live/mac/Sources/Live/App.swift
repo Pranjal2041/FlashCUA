@@ -6,28 +6,51 @@ import SwiftUI
 /// Where the server is comes from ~/live/endpoint.json: {"relay": "host:port", "key": "..."}; serve.sh writes it.
 @MainActor final class Model: ObservableObject {
     enum State: String { case connecting = "connecting", ready = "listening", working = "working", off = "paused", lost = "no server" }
-    @Published var state = State.off                          // paused until you press play: nothing is sent, nothing is clicked
+    @Published var state = State.off { didSet { Overlay.shared.working(state == .working) } }      // paused until you press play: nothing is sent, nothing is clicked
     var testWindow: pid_t?, testSound: String?
-    @Published var words = ""
+    @Published var words = "" { didSet { fade() } }        // what was asked, or what it answers: under the pill for a while
     @Published var action = ""
     @Published var ms = ""
     @Published var typed = ""
     @Published var mic = true
     @Published var problem = ""
+    @Published var level = 0.0                                // how loud the microphone is, 0...1
+    @Published var result = "" { didSet { if !result.isEmpty { words = "" }; keepResult() } }   // what it did or found, once it is done: under the pill until the next request, or 20 s
+    @Published var failed = false
+    var listening: Bool { state != .off && mic }
+    var chip: (String, Bool)? { !problem.isEmpty ? (problem, true) : words.isEmpty ? nil : (words, false) }
+    private var fading: DispatchWorkItem?, pending: String?, resultFading: DispatchWorkItem?
+    private func keepResult() { resultFading?.cancel(); guard !result.isEmpty else { return }; let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.result = "" } }; resultFading = w; DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w) }
+    /// done!"text", fail!"text", answer!"text": what to tell the user at the end, and whether it failed.
+    static func ending(_ ril: String) -> (String, Bool)? {
+        var r = RilReader(), last: Step?; for x in r.feed(Substring(ril)) { last = x }
+        guard case .event(let n, let a, _)? = last, ["done", "fail", "answer"].contains(n) else { return nil }
+        let t = (a.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines); return (t.isEmpty ? (n == "fail" ? "Could not do it" : "Done") : t, n == "fail")
+    }
+    private func fade() {
+        fading?.cancel(); guard !words.isEmpty else { return }
+        let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { guard let self else { return }; if self.state == .working { self.fade() } else { self.words = "" } } }
+        fading = w; DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: w)
+    }
     private var fresh = true, early: [(Data, Double)] = []     // sound from before the connection is up
     private let eyes = Eyes(), ears = Ears(); private var hands: Hands!, session: Session?, key: StopKey?
     private var endpoint: [String: String] { (try? JSONSerialization.jsonObject(with: Data(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appending(path: "live/endpoint.json")))) as? [String: String] ?? [:] }
 
     func start() {
-        hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow); ears.limit = UserDefaults.standard.object(forKey: "silence") as? Double ?? 200
+        hands = Hands(area: { [eyes] in eyes.area }, pid: testWindow); let d = UserDefaults.standard
+        // the agent's own cursor and drawings (defaults: overlay, keep_pointer, lead ms, glide ms)
+        hands.keepPointer = testWindow == nil && d.object(forKey: "keep_pointer") as? Bool ?? true; hands.lead = d.object(forKey: "lead") as? Double ?? 0; Overlay.shared.glide = (d.object(forKey: "glide") as? Double ?? 120) / 1000
+        if hands.keepPointer { let h = hands!; Eyes.agent = { h.pointer } }
+        if d.object(forKey: "overlay") as? Bool ?? true { hands.show = { n, p, t in MainActor.assumeIsolated { Overlay.shared.act(n, p, t) } } }
+        ears.limit = UserDefaults.standard.object(forKey: "silence") as? Double ?? 200
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) { problem = "Allow Live under Privacy & Security: Accessibility, then start it again" }
         ears.onWords = { w in Task { @MainActor in if self.mic { self.words = w } } }
         ears.onSentence = { t, last, end in Task { @MainActor in if self.mic { self.say(t, at: end) } } }
-        ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.mic else { return }; if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
+        ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.mic else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
         key = StopKey { [weak self] in self?.stop() }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel { let v = NSScreen.screens[0].visibleFrame; if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { p.setFrameTopLeftPoint(.init(x: v.maxX - 440, y: v.maxY - 12)) } } } }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
         ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
         ears.onDevice = { [weak self] in Task { @MainActor in guard let self, self.running, self.testSound == nil else { return }; self.deaf(); self.hear() } }
     }
@@ -35,7 +58,7 @@ import SwiftUI
     /// Screen and microphone are opened at the first play, not before.
     private func open() async {
         guard !running else { return }; running = true
-        do { try await eyes.start(window: testWindow) } catch { running = false; problem = "Allow Live under Privacy & Security: Screen Recording, then start it again" }
+        do { try await eyes.start(window: testWindow); Overlay.shared.cover(eyes.area) } catch { running = false; problem = "Allow Live under Privacy & Security: Screen Recording, then start it again" }
         hear()
     }
     private var micTask: Task<Void, Never>?, micTurn = 0
@@ -61,7 +84,7 @@ import SwiftUI
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(400))                                       // (such changes come in several steps)
             while running, mine == seeTurn {
-                do { try await eyes.start(window: testWindow); if !running || mine != seeTurn { eyes.stop() }; if problem.hasPrefix("The screen") { problem = "" }; return }
+                do { try await eyes.start(window: testWindow); Overlay.shared.cover(eyes.area); if !running || mine != seeTurn { eyes.stop() }; if problem.hasPrefix("The screen") { problem = "" }; return }
                 catch { problem = "The screen cannot be seen just now, trying again."; try? await Task.sleep(for: .seconds(1)) }
             }
         }
@@ -69,7 +92,8 @@ import SwiftUI
     var seen: String { "\(eyes.came) pictures of \(Int(eyes.area.width))x\(Int(eyes.area.height))" }
     func testLoss() { eyes.blind() }
     /// Paused: the screen is not captured and the microphone is let go.
-    private func shut() { guard running else { return }; eyes.stop(); deaf(); running = false; early = []; micSays(nil) }
+    static func loudness(_ d: Data) -> Double { d.withUnsafeBytes { b in let v = b.bindMemory(to: Int16.self); var s = 0.0; for x in v { s += Double(x) * Double(x) }; return (s / Double(max(1, v.count))).squareRoot() } }
+    private func shut() { guard running else { return }; Overlay.shared.reset(); level = 0; eyes.stop(); deaf(); running = false; early = []; micSays(nil) }
     private func connect() {
         guard state != .off else { return }; let e = endpoint; guard let relay = opt("relay") ?? e["relay"] else { state = .lost; retry(); return }; state = .connecting; setenv("LIVE_KEY", e["key"] ?? "", 1)
         let eyes = eyes, hands = hands!
@@ -77,17 +101,23 @@ import SwiftUI
             guard let s else { self.state = .lost; self.retry(); return }
             self.session = s; self.state = .ready; self.ms = String(format: "%.0f ms away", s.rtt)
             s.onClosed = { Task { @MainActor in if self.session === s { self.session = nil; self.state = .lost; self.retry() } } }
-            s.onAction = { _, text, fin in Task { @MainActor in if text != "«noop!»" { self.action = text }; if fin { self.state = ["done!", "fail!", "answer!"].contains { text.contains($0) } ? .ready : .working } } }
-            s.onWords = { w in Task { @MainActor in if self.fresh { self.words = ""; self.fresh = false }; self.words += w } }; s.onHeard = { t in Task { @MainActor in self.words = t; self.fresh = true; self.state = .working } }
+            s.onAction = { _, text, fin in Task { @MainActor in if text != "«noop!»" { self.action = text }; if fin { self.state = ["done!", "fail!", "answer!"].contains { text.contains($0) } ? .ready : .working; if let e = Model.ending(text) { self.failed = e.1; self.result = e.0 } } } }
+            s.onWords = { w in Task { @MainActor in if self.fresh { self.words = ""; self.fresh = false }; self.words += w } }; s.onHeard = { t in Task { @MainActor in self.result = ""; self.words = t; self.fresh = true; self.state = .working } }
             s.onStuck = { Task { @MainActor in self.state = .ready; self.action = "no effect, stopped: " + self.action } }
             s.onTurn = { t in let t = (t["first"] as? Double ?? 0) - max(t["got"] as? Double ?? 0, t["p"] as? Double ?? 0); Task { @MainActor in if t > 0 { self.ms = String(format: "%.0f ms away, answers in %.0f", s.rtt, t) } } }
-            s.start(); s.ctrl(["after_action": true]) } }
+            s.start(); s.ctrl(["after_action": true]); if let t = self.pending { self.pending = nil; self.say(t) } } }
     }
     private func retry() { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if self.session == nil { self.connect() } } }
-    func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; words = t; session?.say(t, at: at); if session != nil { state = .working } }
-    func send() { say(typed); typed = "" }
-    func stop() { session?.stop(); state = session == nil ? .lost : .ready; action = "stopped" }
-    func toggle() { if state == .off { state = .connecting; Task { await open(); if state == .off { shut() } else { connect() } } } else { let s = session; session = nil; state = .off; s?.stop(); shut(); DispatchQueue.global().async { s?.close() } } }   // paused: nothing is sent at all
+    func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; result = ""; words = t; session?.say(t, at: at); if session != nil { state = .working } }
+    /// Typed: said at once, or as soon as it is connected (started, without the microphone, if it was paused).
+    func send() {
+        let t = typed.trimmingCharacters(in: .whitespacesAndNewlines); typed = ""; guard !t.isEmpty else { return }; LiveApp.giveBackKeys()
+        if session != nil { say(t) } else { pending = t; result = ""; words = t; if state == .off { mic = false; toggle() } }
+    }
+    func micButton() { if state == .off { mic = true; toggle() } else { mic.toggle(); if !mic { level = 0 } } }
+    func close() { if state == .off { NSApp.terminate(nil) } else { toggle() } }
+    func stop() { session?.stop(); state = session == nil ? .lost : .ready; action = "stopped"; Overlay.shared.reset() }
+    func toggle() { if state == .off { state = .connecting; Task { await open(); if state == .off { shut() } else { connect() } } } else { let s = session; session = nil; state = .off; pending = nil; s?.stop(); shut(); DispatchQueue.global().async { s?.close() } } }   // paused: nothing is sent at all
 
 }
 
@@ -104,31 +134,105 @@ final class StopKey {
     var works: Bool { tap != nil }
 }
 
-struct Panel: View {
+/// The pill at the top of the screen, in glass, as small as it can be: what to do (typed, or said), the microphone, and stop while it works.
+/// It widens while you type. Under it, for a while, what was asked or what it answers. The × (on hover) pauses, and quits when paused.
+struct Pill: View {
     @ObservedObject var m: Model
-    var color: Color { switch m.state { case .ready: .green; case .working: .blue; case .connecting: .yellow; case .off: .gray; case .lost: .red } }
+    var preview = false                                       // (pictures of it: as if the pointer were on it, and the field in use)
+    @FocusState private var focused: Bool
+    @State private var hover = false
+    private var editing: Bool { focused || (preview && !m.typed.isEmpty) }
+    private var wide: Bool { editing || !m.typed.isEmpty }
+    private var working: Bool { m.state == .working }
+    private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    /// How wide a text is on one line, at most `most` (then it wraps): every text here gets a width of its own, or its height comes out as if it were one line.
+    static func width(_ s: String, _ f: NSFont, most: CGFloat) -> CGFloat { min(most, ceil((s as NSString).boundingRect(with: CGSize(width: 100_000, height: 100_000), options: [.usesLineFragmentOrigin], attributes: [.font: f]).width) + 2) }
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle().fill(color).frame(width: 9, height: 9); Text(m.state.rawValue).font(.system(size: 12, weight: .semibold)); Text(m.ms).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary); Spacer()
-                Button { m.mic.toggle() } label: { Image(systemName: m.mic ? "mic.fill" : "mic.slash") }.help("Microphone"); Button { m.toggle() } label: { Image(systemName: m.state == .off ? "play.fill" : "pause.fill") }.help("Paused: nothing leaves this Mac"); Button { m.stop() } label: { Image(systemName: "stop.fill") }.help("Stop (Esc)"); Button { NSApp.terminate(nil) } label: { Image(systemName: "xmark") }.help("Quit")
-            }.buttonStyle(.plain)
-            if !m.words.isEmpty { Text(m.words).font(.system(size: 14)).lineLimit(2) }
-            if !m.action.isEmpty { Text(m.action).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).lineLimit(2) }
-            if !m.problem.isEmpty { Text(m.problem).font(.system(size: 11)).foregroundStyle(.red) }
-            TextField("Say it, or type it here", text: $m.typed).textFieldStyle(.roundedBorder).font(.system(size: 13)).onSubmit { m.send() }
-        }.padding(12).frame(width: 420).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        GlassEffectContainer(spacing: 10) {
+            VStack(spacing: 8) {
+                HStack(alignment: m.typed.count > 44 ? .bottom : .center, spacing: 10) {
+                    TextField("", text: $m.typed, prompt: Text("Control computer").foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1...8).focused($focused).focusEffectDisabled().onSubmit { focused = false; m.send() }
+                    Button { focused = false; m.micButton(); LiveApp.giveBackKeys() } label: {
+                        ZStack {
+                            if m.listening { Circle().fill(.white.opacity(0.16)).frame(width: 26, height: 26).scaleEffect(0.75 + m.level * 0.6) }
+                            Image(systemName: m.listening ? "mic.fill" : "mic").font(.system(size: 15, weight: .regular)).foregroundStyle(m.listening ? Color.white : Color.white.opacity(0.6))
+                        }.frame(width: 26, height: 26).contentShape(Circle())
+                    }.buttonStyle(.plain).help(m.listening ? "Stop listening" : "Talk")
+                    if working {
+                        Button { m.stop() } label: { RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(.black).frame(width: 9, height: 9).frame(width: 26, height: 26).background(Circle().fill(.white)) }
+                            .buttonStyle(.plain).help("Stop (Esc)").transition(.scale(scale: 0.6).combined(with: .opacity))
+                    }
+                }
+                .padding(.leading, 16).padding(.trailing, working ? 7 : 10).padding(.vertical, 7).frame(width: wide ? 430 : 250).frame(minHeight: 40)
+                .contentShape(shape).onTapGesture { LiveApp.panel?.makeKey(); focused = true }
+                .background(shape.fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: shape)
+                .overlay(shape.strokeBorder(Color(red: 0.15, green: 0.45, blue: 0.86), lineWidth: 2).opacity(editing ? 1 : 0))
+                .overlay(alignment: .topLeading) {
+                    if hover || preview {
+                        Button { m.close() } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.8)).frame(width: 22, height: 22).contentShape(Circle()) }
+                            .buttonStyle(.plain).background(Circle().fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: Circle()).offset(x: -7, y: -7).help(m.state == .off ? "Quit Live" : "Pause: nothing leaves this Mac")
+                            .transition(.opacity)
+                    }
+                }
+                .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }.help(m.ms)
+                if !m.result.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: m.failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(m.failed ? Color.orange : Color.green)
+                        Text(m.result).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.92)).lineLimit(14).multilineTextAlignment(.leading).textSelection(.enabled)
+                            .frame(width: Pill.width(m.result, .systemFont(ofSize: 13, weight: .medium), most: 330), alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        Button { m.result = "" } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white.opacity(0.6)).frame(width: 16, height: 16).contentShape(Circle()) }
+                            .buttonStyle(.plain).help("Close").alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                    }
+                    .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .transition(.opacity.combined(with: .offset(y: -6)))
+                } else if let c = m.chip {
+                    Text(c.0).font(.system(size: 12, weight: .semibold)).foregroundStyle(c.1 ? Color.orange : Color.white.opacity(0.85)).lineLimit(4).truncationMode(.tail).multilineTextAlignment(.center)
+                        .frame(width: Pill.width(c.0, .systemFont(ofSize: 12, weight: .semibold), most: 350)).fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 14).padding(.vertical, 6).background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .transition(.opacity.combined(with: .offset(y: -6)))
+                }
+            }
+            .padding(14)
+        }
+        .fixedSize().onGeometryChange(for: CGSize.self, of: { $0.size }) { s in if !preview { LiveApp.fit(s) } }
+        .environment(\.colorScheme, .dark)
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: wide).animation(.spring(response: 0.3, dampingFraction: 0.8), value: working).animation(.easeOut(duration: 0.2), value: m.chip?.0).animation(.easeOut(duration: 0.2), value: m.result)
+        .contextMenu { Button("Quit Live") { NSApp.terminate(nil) } }
     }
 }
 
 final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
 @MainActor enum LiveApp {
     static let model = Model(); static var panel: KeyPanel?
+    /// The pill's place: the middle of its top edge, which stays where it is while it grows and shrinks.
+    static var anchor = CGPoint.zero
+    static func home() { let s = NSScreen.screens[0].visibleFrame; anchor = CGPoint(x: s.midX, y: s.maxY - 2); place() }
+    static func place() { if let p = panel { fit(p.frame.size) } }
+    /// The window as large as what is in it, no larger (around it, clicks go to what is below), its top edge where it was.
+    /// It grows at once, and shrinks only once the pill has (its animations take up to 0.4 s): smaller at once, it would cut the pill.
+    static func fit(_ s: CGSize) {
+        guard let p = panel else { return }; shrink?.cancel()
+        func set(_ s: CGSize) { let f = CGRect(x: (anchor.x - s.width / 2).rounded(), y: (anchor.y - s.height).rounded(), width: s.width, height: s.height); if p.frame != f { p.setFrame(f, display: true) } }
+        let now = CGSize(width: max(s.width, p.frame.width), height: max(s.height, p.frame.height)); set(now)
+        if now != s { let w = DispatchWorkItem { MainActor.assumeIsolated { set(s) } }; shrink = w; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w) }
+    }
+    private static var shrink: DispatchWorkItem?
+    /// After typing into the pill, the keyboard goes back to the app in front (where the agent types next).
+    static func giveBackKeys() { guard let p = panel, p.isKeyWindow else { return }; p.orderOut(nil); p.orderFrontRegardless() }
+    /// The pill's window: as large as the pill, at the top in the middle, on every space.
+    static func makePanel(level: NSWindow.Level = .statusBar) -> KeyPanel {
+        let p = KeyPanel(contentRect: .init(x: 0, y: 0, width: 278, height: 68), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false); let v = NSHostingView(rootView: Pill(m: model)); v.sizingOptions = []
+        p.contentView = v; p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.level = level; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; p.isMovableByWindowBackground = true; p.hidesOnDeactivate = false; p.becomesKeyOnlyIfNeeded = true
+        panel = p; home(); p.appearance = NSAppearance(named: .darkAqua)
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { _ in MainActor.assumeIsolated { anchor = CGPoint(x: p.frame.midX, y: p.frame.maxY) } }
+        return p
+    }
     static func run() {
         let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testWindow = opt("window").flatMap { pid_t($0) }; model.testSound = opt("hear")
-        let p = KeyPanel(contentRect: .init(x: 0, y: 0, width: 420, height: 120), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false); let v = NSHostingView(rootView: Panel(m: model)); v.sizingOptions = [.preferredContentSize]
-        p.contentView = v; p.isOpaque = false; p.backgroundColor = .clear; p.level = .statusBar; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; p.isMovableByWindowBackground = true; p.hidesOnDeactivate = false; p.becomesKeyOnlyIfNeeded = true
-        let s = NSScreen.screens[0].visibleFrame; p.setFrameTopLeftPoint(.init(x: s.maxX - 440, y: s.maxY - 12)); if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()
+        let p = makePanel(); let v = p.contentView!
+        if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()
         if args.contains("--fuzz"), let w = model.testWindow, let i = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]])?.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == w && (($0[kCGWindowBounds as String] as? [String: Double])?["Width"] ?? 0) > 200 }), let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! CFDictionary) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Fuzz.run(pid: w, area: r, count: Int(num("count", 3000))) { exit(0) } }
         }
