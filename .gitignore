@@ -3,6 +3,10 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/docs/
+/docs/*
+!/docs/aim-trainer.gif
+!/docs/development.md
 !/CONTRIBUTING.md
 !/tools/
 /tools/*
