@@ -1,5 +1,5 @@
 diff --git a/vllm/entrypoints/launchers/api_server/entry.py b/vllm/entrypoints/launchers/api_server/entry.py
-index d84937f7..c229b2bd 100644
+index d84937f7e..c229b2bd4 100644
 --- a/vllm/entrypoints/launchers/api_server/entry.py
 +++ b/vllm/entrypoints/launchers/api_server/entry.py
 @@ -191,6 +191,14 @@ async def run_server_worker(
@@ -18,7 +18,7 @@ index d84937f7..c229b2bd 100644
              engine_client, listen_address, sock, args, peer_loads, **uvicorn_kwargs
          )
 diff --git a/vllm/entrypoints/openai/chat_completion/api_router.py b/vllm/entrypoints/openai/chat_completion/api_router.py
-index ce9decd6..1cc5d1ee 100644
+index ce9decd69..1cc5d1ee8 100644
 --- a/vllm/entrypoints/openai/chat_completion/api_router.py
 +++ b/vllm/entrypoints/openai/chat_completion/api_router.py
 @@ -7,6 +7,7 @@ from http import HTTPStatus
@@ -62,7 +62,7 @@ index ce9decd6..1cc5d1ee 100644
          ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, ""
      )
 diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
-index ffe218e3..206814a6 100644
+index ffe218e37..206814a6f 100644
 --- a/vllm/entrypoints/openai/chat_completion/serving.py
 +++ b/vllm/entrypoints/openai/chat_completion/serving.py
 @@ -11,6 +11,7 @@ from typing import Any, Final, cast
@@ -121,7 +121,7 @@ index ffe218e3..206814a6 100644
          except Exception as e:
              logger.exception("Error serializing chat completion stream.")
 diff --git a/vllm/entrypoints/serve/middleware/register.py b/vllm/entrypoints/serve/middleware/register.py
-index 3b132ce0..95bad44c 100644
+index 3b132ce08..95bad44c6 100644
 --- a/vllm/entrypoints/serve/middleware/register.py
 +++ b/vllm/entrypoints/serve/middleware/register.py
 @@ -7,7 +7,7 @@ from argparse import Namespace
@@ -186,7 +186,7 @@ index 3b132ce0..95bad44c 100644
          module_path, object_name = middleware.rsplit(".", 1)
          imported = getattr(importlib.import_module(module_path), object_name)
 diff --git a/vllm/entrypoints/serve/utils/api_utils.py b/vllm/entrypoints/serve/utils/api_utils.py
-index bbc474bb..5eb0a33f 100644
+index bbc474bbc..5eb0a33f3 100644
 --- a/vllm/entrypoints/serve/utils/api_utils.py
 +++ b/vllm/entrypoints/serve/utils/api_utils.py
 @@ -3,6 +3,7 @@
@@ -290,7 +290,7 @@ index bbc474bb..5eb0a33f 100644
 +
 +        return orjson_handler
 diff --git a/vllm/model_executor/kernels/linear/nvfp4/flashinfer.py b/vllm/model_executor/kernels/linear/nvfp4/flashinfer.py
-index e5381d21..54b1429e 100644
+index e5381d21a..54b1429e4 100644
 --- a/vllm/model_executor/kernels/linear/nvfp4/flashinfer.py
 +++ b/vllm/model_executor/kernels/linear/nvfp4/flashinfer.py
 @@ -1,6 +1,8 @@
@@ -379,7 +379,7 @@ index e5381d21..54b1429e 100644
          out = slice_nvfp4_output(out, output_size)
  
 diff --git a/vllm/model_executor/layers/attention/attention.py b/vllm/model_executor/layers/attention/attention.py
-index aefafd57..d7823eca 100644
+index aefafd57c..d7823ecaf 100644
 --- a/vllm/model_executor/layers/attention/attention.py
 +++ b/vllm/model_executor/layers/attention/attention.py
 @@ -1,12 +1,15 @@
@@ -448,7 +448,7 @@ index aefafd57..d7823eca 100644
  
  direct_register_custom_op(
 diff --git a/vllm/model_executor/layers/fused_moe/oracle/unquantized.py b/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
-index 03f9cfaa..31283102 100644
+index 03f9cfaa4..312831023 100644
 --- a/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
 +++ b/vllm/model_executor/layers/fused_moe/oracle/unquantized.py
 @@ -321,7 +321,11 @@ def select_unquantized_moe_backend(
@@ -465,7 +465,7 @@ index 03f9cfaa..31283102 100644
          if (
              moe_config.activation_format.is_batched
 diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
-index 4be952a4..69a98eb1 100644
+index 4be952a4d..69a98eb1e 100644
 --- a/vllm/model_executor/layers/logits_processor.py
 +++ b/vllm/model_executor/layers/logits_processor.py
 @@ -2,6 +2,7 @@
@@ -512,7 +512,7 @@ index 4be952a4..69a98eb1 100644
                  lm_head, hidden_states, bias=embedding_bias
 diff --git a/vllm/model_executor/layers/mamba/ops/fused_conv_post_conv.py b/vllm/model_executor/layers/mamba/ops/fused_conv_post_conv.py
 new file mode 100644
-index 00000000..839568ac
+index 000000000..839568ac7
 --- /dev/null
 +++ b/vllm/model_executor/layers/mamba/ops/fused_conv_post_conv.py
 @@ -0,0 +1,304 @@
@@ -821,7 +821,7 @@ index 00000000..839568ac
 +    )
 +    return q, k, v, g, beta
 diff --git a/vllm/model_executor/layers/quantization/modelopt.py b/vllm/model_executor/layers/quantization/modelopt.py
-index 96e82eef..3e2d9267 100644
+index 96e82eeff..3e2d92674 100644
 --- a/vllm/model_executor/layers/quantization/modelopt.py
 +++ b/vllm/model_executor/layers/quantization/modelopt.py
 @@ -1,6 +1,7 @@
@@ -847,7 +847,7 @@ index 96e82eef..3e2d9267 100644
              layer.w13_input_scale.data.fill_(1.0)
              layer.w2_input_scale.data.fill_(1.0)
 diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
-index 57bb8730..f81160be 100644
+index 57bb87301..f81160bed 100644
 --- a/vllm/model_executor/layers/quantization/online/lm_head.py
 +++ b/vllm/model_executor/layers/quantization/online/lm_head.py
 @@ -342,6 +342,25 @@ def quantized_lm_head_copy(
@@ -878,7 +878,7 @@ index 57bb8730..f81160be 100644
      """Re-derive the quantized lm_head copies in `model` from their source heads.
 diff --git a/vllm/model_executor/layers/vit_fused_ops.py b/vllm/model_executor/layers/vit_fused_ops.py
 new file mode 100644
-index 00000000..fa19fa60
+index 000000000..fa19fa606
 --- /dev/null
 +++ b/vllm/model_executor/layers/vit_fused_ops.py
 @@ -0,0 +1,185 @@
@@ -1068,7 +1068,7 @@ index 00000000..fa19fa60
 +    )
 +    return out
 diff --git a/vllm/model_executor/models/qwen2_5_vl.py b/vllm/model_executor/models/qwen2_5_vl.py
-index 5c4ac479..edc34225 100644
+index 5c4ac479e..edc342254 100644
 --- a/vllm/model_executor/models/qwen2_5_vl.py
 +++ b/vllm/model_executor/models/qwen2_5_vl.py
 @@ -51,6 +51,7 @@ from vllm.config import VllmConfig
@@ -1103,7 +1103,7 @@ index 5c4ac479..edc34225 100644
  
              qk_reshaped = einops.rearrange(
 diff --git a/vllm/model_executor/models/qwen3_vl.py b/vllm/model_executor/models/qwen3_vl.py
-index 84979f85..18ca5dd3 100644
+index 84979f856..18ca5dd38 100644
 --- a/vllm/model_executor/models/qwen3_vl.py
 +++ b/vllm/model_executor/models/qwen3_vl.py
 @@ -24,6 +24,7 @@
@@ -1507,7 +1507,7 @@ index 84979f85..18ca5dd3 100644
                  pixel_values=pixel_values,
 diff --git a/vllm/models/qwen4_exp/nvidia/fp8_dense.py b/vllm/models/qwen4_exp/nvidia/fp8_dense.py
 new file mode 100644
-index 00000000..7a26a73d
+index 000000000..7a26a73d8
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/fp8_dense.py
 @@ -0,0 +1,51 @@
@@ -1563,7 +1563,7 @@ index 00000000..7a26a73d
 +    logger.info("Linear attention's projections in FP8: %d layers", len(kept))
 +    return kept
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 73a75f0d..d1190d8b 100644
+index 73a75f0d6..d1190d8b0 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -1629,7 +1629,7 @@ index 73a75f0d..d1190d8b 100644
              inputs_embeds = None
          if inputs_embeds is not None and get_pp_group().is_first_rank:
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index 3c1ac63b..f49dd2ca 100644
+index 3c1ac63bd..f49dd2cae 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -13,7 +13,9 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
@@ -1697,7 +1697,7 @@ index 3c1ac63b..f49dd2ca 100644
          self, hidden_states: torch.Tensor, spec_step_idx: int = 0
      ) -> torch.Tensor | None:
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_flashinfer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_flashinfer.py
-index a0cb11a4..615bf1d3 100644
+index a0cb11a46..615bf1d3b 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_flashinfer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_flashinfer.py
 @@ -6,13 +6,19 @@ It attends GROUP_SIZE rows of a request as one tile over the union of their
@@ -1868,7 +1868,7 @@ index a0cb11a4..615bf1d3 100644
      _sigmoid_gate_mul_kernel[(triton.cdiv(numel, BLOCK),)](
 diff --git a/vllm/models/qwen4_exp/nvidia/specialized_decode/__init__.py b/vllm/models/qwen4_exp/nvidia/specialized_decode/__init__.py
 new file mode 100644
-index 00000000..208f01a7
+index 000000000..208f01a7c
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/specialized_decode/__init__.py
 @@ -0,0 +1,2 @@
@@ -1876,7 +1876,7 @@ index 00000000..208f01a7
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 diff --git a/vllm/models/qwen4_exp/nvidia/specialized_decode/check.py b/vllm/models/qwen4_exp/nvidia/specialized_decode/check.py
 new file mode 100644
-index 00000000..10fc34ab
+index 000000000..10fc34ab9
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/specialized_decode/check.py
 @@ -0,0 +1,363 @@
@@ -2245,7 +2245,7 @@ index 00000000..10fc34ab
 +            beat[0] = time.time()
 diff --git a/vllm/models/qwen4_exp/nvidia/specialized_decode/runtime.py b/vllm/models/qwen4_exp/nvidia/specialized_decode/runtime.py
 new file mode 100644
-index 00000000..4dcd69f2
+index 000000000..4dcd69f21
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/nvidia/specialized_decode/runtime.py
 @@ -0,0 +1,352 @@
@@ -2602,7 +2602,7 @@ index 00000000..4dcd69f2
 +        _stats(mono)
 +    return mono
 diff --git a/vllm/multimodal/image.py b/vllm/multimodal/image.py
-index 34f4d651..9fed774a 100644
+index 34f4d6514..9fed774af 100644
 --- a/vllm/multimodal/image.py
 +++ b/vllm/multimodal/image.py
 @@ -87,8 +87,26 @@ def rescale_image_size(
@@ -2634,7 +2634,7 @@ index 34f4d651..9fed774a 100644
          image = ImageOps.exif_transpose(image)
      return image
 diff --git a/vllm/multimodal/media/connector.py b/vllm/multimodal/media/connector.py
-index 51d78c25..d5c84d43 100644
+index 51d78c258..d5c84d43a 100644
 --- a/vllm/multimodal/media/connector.py
 +++ b/vllm/multimodal/media/connector.py
 @@ -39,11 +39,20 @@ from vllm.utils.registry import ExtensionManager
@@ -2718,7 +2718,7 @@ index 51d78c25..d5c84d43 100644
                  global_thread_pool, self._load_data_url, url, media_io
              )
 diff --git a/vllm/multimodal/media/image.py b/vllm/multimodal/media/image.py
-index c622449b..85b7af1c 100644
+index c622449ba..85b7af1c8 100644
 --- a/vllm/multimodal/media/image.py
 +++ b/vllm/multimodal/media/image.py
 @@ -1,6 +1,9 @@
@@ -3137,7 +3137,7 @@ index c622449b..85b7af1c 100644
      def load_file(self, filepath: Path) -> MediaWithBytes[Image.Image | torch.Tensor]:
          self._validate_encoded_size(filepath.stat().st_size)
 diff --git a/vllm/multimodal/processing/context.py b/vllm/multimodal/processing/context.py
-index 329263cd..74614132 100644
+index 329263cdf..746141326 100644
 --- a/vllm/multimodal/processing/context.py
 +++ b/vllm/multimodal/processing/context.py
 @@ -13,7 +13,7 @@ from huggingface_hub.errors import StrictDataclassError
@@ -3167,7 +3167,7 @@ index 329263cd..74614132 100644
              elapsed = time.perf_counter() - start_time
              self.stage_secs.setdefault(stage, 0.0)
 diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
-index db429037..be91a20c 100644
+index db4290376..be91a20c2 100644
 --- a/vllm/renderers/base.py
 +++ b/vllm/renderers/base.py
 @@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
@@ -3313,7 +3313,7 @@ index db429037..be91a20c 100644
  
          return out_conversations, eng_prompts
 diff --git a/vllm/renderers/chat_utils/__init__.py b/vllm/renderers/chat_utils/__init__.py
-index acbf1123..3e2bb282 100644
+index acbf11238..3e2bb2824 100644
 --- a/vllm/renderers/chat_utils/__init__.py
 +++ b/vllm/renderers/chat_utils/__init__.py
 @@ -8,6 +8,7 @@ from .chat_message import (
@@ -3332,7 +3332,7 @@ index acbf1123..3e2bb282 100644
      "PROMPT_EMBEDS_PLACEHOLDER_TOKEN",
  ]
 diff --git a/vllm/renderers/chat_utils/chat_message.py b/vllm/renderers/chat_utils/chat_message.py
-index 5a672e60..af9a79b6 100644
+index 5a672e601..af9a79b63 100644
 --- a/vllm/renderers/chat_utils/chat_message.py
 +++ b/vllm/renderers/chat_utils/chat_message.py
 @@ -1,5 +1,6 @@
@@ -3395,7 +3395,7 @@ index 5a672e60..af9a79b6 100644
      messages: list[ChatCompletionMessageParam],
      model_config: ModelConfig,
 diff --git a/vllm/renderers/chat_utils/content_parser.py b/vllm/renderers/chat_utils/content_parser.py
-index c4863776..1bb217d5 100644
+index c4863776c..1bb217d58 100644
 --- a/vllm/renderers/chat_utils/content_parser.py
 +++ b/vllm/renderers/chat_utils/content_parser.py
 @@ -11,7 +11,7 @@ import torch
@@ -3417,7 +3417,7 @@ index c4863776..1bb217d5 100644
  
      def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
 diff --git a/vllm/renderers/hf.py b/vllm/renderers/hf.py
-index 9bc9c75b..f4700e98 100644
+index 9bc9c75bc..f4700e98d 100644
 --- a/vllm/renderers/hf.py
 +++ b/vllm/renderers/hf.py
 @@ -6,6 +6,8 @@ import asyncio
@@ -3588,7 +3588,7 @@ index 9bc9c75b..f4700e98 100644
          # model which uses unified vision chunks for both images and videos.
 diff --git a/vllm/renderers/segment_tokenize.py b/vllm/renderers/segment_tokenize.py
 new file mode 100644
-index 00000000..e50ca7b5
+index 000000000..e50ca7b54
 --- /dev/null
 +++ b/vllm/renderers/segment_tokenize.py
 @@ -0,0 +1,138 @@
@@ -3732,7 +3732,7 @@ index 00000000..e50ca7b5
 +        return token_ids
 diff --git a/vllm/rt_frame_hints.py b/vllm/rt_frame_hints.py
 new file mode 100644
-index 00000000..04b61498
+index 000000000..04b61498d
 --- /dev/null
 +++ b/vllm/rt_frame_hints.py
 @@ -0,0 +1,96 @@
@@ -3834,7 +3834,7 @@ index 00000000..04b61498
 +        send(raw, media.size, grid, ident)
 diff --git a/vllm/rt_nancheck.py b/vllm/rt_nancheck.py
 new file mode 100644
-index 00000000..3af6777b
+index 000000000..3af6777b8
 --- /dev/null
 +++ b/vllm/rt_nancheck.py
 @@ -0,0 +1,71 @@
@@ -3911,7 +3911,7 @@ index 00000000..3af6777b
 +    )
 diff --git a/vllm/rtprof.py b/vllm/rtprof.py
 new file mode 100644
-index 00000000..aa249a0a
+index 000000000..aa249a0a5
 --- /dev/null
 +++ b/vllm/rtprof.py
 @@ -0,0 +1,373 @@
@@ -4289,7 +4289,7 @@ index 00000000..aa249a0a
 +
 +decode_cprofiled.kind = ""
 diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
-index 9dc9ea9b..aab344a9 100644
+index 9dc9ea9ba..aab344a9a 100644
 --- a/vllm/v1/attention/backends/gdn_attn.py
 +++ b/vllm/v1/attention/backends/gdn_attn.py
 @@ -34,6 +34,7 @@ from vllm.v1.attention.backend import (
@@ -4360,7 +4360,7 @@ index 9dc9ea9b..aab344a9 100644
          m = common_attn_metadata
  
 diff --git a/vllm/v1/attention/backends/short_conv_attn.py b/vllm/v1/attention/backends/short_conv_attn.py
-index 41bd7c33..8c089299 100644
+index 41bd7c338..8c0892995 100644
 --- a/vllm/v1/attention/backends/short_conv_attn.py
 +++ b/vllm/v1/attention/backends/short_conv_attn.py
 @@ -16,6 +16,7 @@ from vllm.v1.attention.backend import (
@@ -4443,7 +4443,7 @@ index 41bd7c33..8c089299 100644
          spec_sequence_masks_cpu: torch.Tensor | None = None
 diff --git a/vllm/v1/attention/backends/steady_decode.py b/vllm/v1/attention/backends/steady_decode.py
 new file mode 100644
-index 00000000..64263f0d
+index 000000000..64263f0d4
 --- /dev/null
 +++ b/vllm/v1/attention/backends/steady_decode.py
 @@ -0,0 +1,61 @@
@@ -4509,7 +4509,7 @@ index 00000000..64263f0d
 +            "Steady metadata: %d reuses checked, %d fields wrong", s.checked, s.wrong
 +        )
 diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
-index 5e313670..9c989084 100644
+index 5e3136703..9c989084f 100644
 --- a/vllm/v1/core/single_type_kv_cache_manager.py
 +++ b/vllm/v1/core/single_type_kv_cache_manager.py
 @@ -1030,6 +1030,16 @@ class FullAttentionManager(SingleTypeKVCacheManager):
@@ -4530,7 +4530,7 @@ index 5e313670..9c989084 100644
      """KV cache manager for Reference Sliding Window Attention (R-SWA).
  
 diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
-index aa9debcb..9f557616 100644
+index aa9debcbf..9f5576164 100644
 --- a/vllm/v1/engine/__init__.py
 +++ b/vllm/v1/engine/__init__.py
 @@ -417,6 +417,16 @@ class EngineCoreOutputs(
@@ -4560,7 +4560,7 @@ index aa9debcb..9f557616 100644
  
  class ReconfigureDistributedRequest(msgspec.Struct):
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index ab99ae19..e6ebfe23 100644
+index ab99ae19d..e6ebfe23f 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -10,7 +10,7 @@ from functools import partial
@@ -4606,7 +4606,7 @@ index ab99ae19..e6ebfe23 100644
          if self.log_requests:
              logger.info("Added request %s.", request.request_id)
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c87e1521..5dc2c85a 100644
+index c87e15219..5dc2c85ac 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -19,10 +19,12 @@ from multiprocessing.queues import Queue
@@ -4874,7 +4874,7 @@ index c87e1521..5dc2c85a 100644
                      pending.appendleft((tracker, buffer))
                  elif len(reuse_buffers) < max_reuse_bufs:
 diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
-index a3ddbc7d..a797d167 100644
+index a3ddbc7d1..a797d1672 100644
 --- a/vllm/v1/engine/core_client.py
 +++ b/vllm/v1/engine/core_client.py
 @@ -19,10 +19,11 @@ from typing import Any, TypeAlias, TypeVar
@@ -4951,7 +4951,7 @@ index a3ddbc7d..a797d167 100644
          self, message: tuple[bytestr, ...], engine: EngineIdentity
      ) -> Awaitable[Any]:
 diff --git a/vllm/v1/engine/detokenizer.py b/vllm/v1/engine/detokenizer.py
-index 02ca63a5..d9b1cbb6 100644
+index 02ca63a5f..d9b1cbb68 100644
 --- a/vllm/v1/engine/detokenizer.py
 +++ b/vllm/v1/engine/detokenizer.py
 @@ -1,5 +1,6 @@
@@ -4994,7 +4994,7 @@ index 02ca63a5..d9b1cbb6 100644
      def __init__(self, tokenizer: TokenizersBackend, request: EngineCoreRequest):
          super().__init__(request)
 diff --git a/vllm/v1/serial_utils.py b/vllm/v1/serial_utils.py
-index ad9afa2d..36b1861b 100644
+index ad9afa2d7..36b1861b5 100644
 --- a/vllm/v1/serial_utils.py
 +++ b/vllm/v1/serial_utils.py
 @@ -3,6 +3,16 @@
@@ -5237,7 +5237,7 @@ index ad9afa2d..36b1861b 100644
          return MultiModalKwargsItems(
              {
 diff --git a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
-index ed4ea63d..a02d3e9a 100644
+index ed4ea63d4..a02d3e9ae 100644
 --- a/vllm/v1/worker/gpu/async_utils.py
 +++ b/vllm/v1/worker/gpu/async_utils.py
 @@ -9,6 +9,7 @@ import numpy as np
@@ -5272,7 +5272,7 @@ index ed4ea63d..a02d3e9a 100644
              assert self.num_verified_tokens_per_req_np is not None
              num_drafted = self.num_drafted_tokens_per_req_np.tolist()
 diff --git a/vllm/v1/worker/gpu/mm/encoder_runner.py b/vllm/v1/worker/gpu/mm/encoder_runner.py
-index 0a499cde..8f444aaf 100644
+index 0a499cde2..8f444aaf9 100644
 --- a/vllm/v1/worker/gpu/mm/encoder_runner.py
 +++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
 @@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
@@ -5347,7 +5347,7 @@ index 0a499cde..8f444aaf 100644
  
      @contextmanager
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 4f15f226..c9c50202 100644
+index 4f15f226f..c9c50202a 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
@@ -5663,7 +5663,7 @@ index 4f15f226..c9c50202 100644
                      input_batch,
                      attn_metadata,
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index 229c5e29..15089603 100644
+index 229c5e299..15089603a 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 @@ -73,6 +73,8 @@ def share_target_lm_head(
@@ -5677,7 +5677,7 @@ index 229c5e29..15089603 100644
  
 diff --git a/vllm/v1/worker/gpu/spec_decode/greedy_verify.py b/vllm/v1/worker/gpu/spec_decode/greedy_verify.py
 new file mode 100644
-index 00000000..793bb336
+index 000000000..793bb3366
 --- /dev/null
 +++ b/vllm/v1/worker/gpu/spec_decode/greedy_verify.py
 @@ -0,0 +1,190 @@
@@ -5872,7 +5872,7 @@ index 00000000..793bb336
 +                self.seen, self.wrong, self.unlisted, self.stock,
 +            )  # fmt: skip
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index e3544e3e..f1986922 100644
+index e3544e3e0..f19869222 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
 @@ -1555,6 +1555,14 @@ class Worker(WorkerBase):

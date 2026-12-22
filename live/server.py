@@ -32,7 +32,7 @@ async def warm(engine, frames, session, sizes):
     import numpy as np
     for w, h in sizes:
         frames.template(w, h); s = session.Session(engine, Quiet(), frames, {"max_tokens": 24}); r = np.random.default_rng(0); s._say(0, 0, "Click the middle of the screen, then type a long greeting.")
-        s.resting = False; base = r.integers(0, 255, (h // 32, w // 32, 3), np.uint8).repeat(32, 0).repeat(32, 1); t = asyncio.create_task(s.run())
+        s.resting = False; base = np.ascontiguousarray(r.integers(0, 255, (-(-h // 32), -(-w // 32), 3), np.uint8).repeat(32, 0).repeat(32, 1)[:h, :w]); t = asyncio.create_task(s.run())
         for n in range(12):
             base[: 32 * (n + 1)] = n * 20; raw = bytearray(base.tobytes()); s._pixels(session.now(), wire.frame(n, 0, wire.NONE, w, h, 0, wire.whole(raw))); await asyncio.sleep(.25); s.resting = False
         s.closed = True; s.wake.set(); await t

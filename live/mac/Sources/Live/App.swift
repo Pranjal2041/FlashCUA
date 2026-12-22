@@ -221,10 +221,11 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
     private static var shrink: DispatchWorkItem?
     /// After typing into the pill, the keyboard goes back to the app in front (where the agent types next).
     static func giveBackKeys() { guard let p = panel, p.isKeyWindow else { return }; p.orderOut(nil); p.orderFrontRegardless() }
-    /// The pill's window: as large as the pill, at the top in the middle, on every space.
+    /// The pill's window: as large as the pill, at the top in the middle, on every space, and beside whatever app is in front (with Stage Manager on,
+    /// a window of an app not on the stage is made all but transparent: the pill vanished as soon as another app came to the front).
     static func makePanel(level: NSWindow.Level = .statusBar) -> KeyPanel {
         let p = KeyPanel(contentRect: .init(x: 0, y: 0, width: 278, height: 68), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false); let v = NSHostingView(rootView: Pill(m: model)); v.sizingOptions = []
-        p.contentView = v; p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.level = level; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]; p.isMovableByWindowBackground = true; p.hidesOnDeactivate = false; p.becomesKeyOnlyIfNeeded = true
+        p.contentView = v; p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.level = level; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]; p.isMovableByWindowBackground = true; p.hidesOnDeactivate = false; p.becomesKeyOnlyIfNeeded = true
         panel = p; home(); p.appearance = NSAppearance(named: .darkAqua)
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { _ in MainActor.assumeIsolated { anchor = CGPoint(x: p.frame.midX, y: p.frame.maxY) } }
         return p

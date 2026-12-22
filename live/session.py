@@ -16,16 +16,18 @@ import torch
 import wire
 
 now = lambda: time.perf_counter() * 1e3
-TIME = "Each screenshot says how long after your last action it was taken. Things on a computer take time to show: menus and windows open, apps start, pages load, typed text appears, animations run, and how long that takes varies. If a screenshot does not show the effect of your last action yet, it most likely came too soon, not that the action failed: wait with «noop!», which brings the next screenshot, and do not repeat the action. Only when the screen has had time to change and still shows no effect, try again or try something else."
+TIME = "Each screenshot says how long after your last action it was taken. The screen often takes a second or more to show the effect of an action: menus and windows open, apps start, pages load, typed text appears, animations run. A screenshot taken less than 1 s after your action proves nothing: if it does not show the effect yet, answer «noop!» to get the next screenshot, and do not repeat the action. Keep answering «noop!» until a screenshot taken at least 1 s after your action (about 10 screenshots); only if that one still shows no effect, try again or try something else."
 UNTIMED = "Act at once on what is visible now. When the next step needs the screen to change first, use «noop!»; the next screenshot follows immediately."
 GRID = "Coordinates must be in 0..999, mapped to pixels by x*width/999 and y*height/999, with 999 selecting the last physical pixel."
 PIXELS = "Coordinates are the pixels of the screenshot, X in 0..{W} from the left and Y in 0..{H} from the top."
+POINTS = ("Write every point X,Y in your point format, <｜point｜>[[X,Y]]<｜/point｜>, with X and Y relative to the screenshot from 0 to 999: X from 0 (left edge) to 999 (right edge), "
+          "Y from 0 (top edge) to 999 (bottom edge). For example click!<｜point｜>[[500,500]]<｜/point｜> clicks the middle of the screen.")      # (DeepSeek V4.1: precise only in its own grounding format, 2026-12-21)
 PLAIN = "After each screenshot answer with exactly one RIL program between « and » and nothing else. Think in a few words about what to do, not about where: positions are written directly into the program, never worked out or mentioned in your thoughts."
 WORDS = "After each screenshot first write one short sentence, at most twelve words: whether the newest screenshot shows the effect of your last action, and what comes next. Then exactly one RIL program between « and ». No Markdown."
 
 
 FULL = 115000           # tokens of context at which it is shortened (the engine takes 131,072)
-DUMP_TOK = {}
+DUMP_TOK = globals().get("DUMP_TOK", {})       # (kept across the server's importlib.reload of this file: the copy takes 9 s, and every session would wait for it)
 KEEP = (120, 240)       # screenshots in the context: at 240 all but 120 are collapsed (before FULL: that cut is prepared ahead, FULL's is not). Only the newest is full size; the ones before it are small (options "small", 220 tokens at 640x352)
 
 
@@ -43,6 +45,17 @@ def closing(answer):
     if "«" in answer or not answer.strip(): return ""
     if re.search(r"\bdone!\W*$", answer): return "done"
     return "" if re.search(r"[A-Za-z_]{2,}![\w\"'(+-]|\b(" + "|".join(EVENTS + LOOK) + r")!", answer) else "sentence"
+
+
+DS_EXAMPLES = ("\n\nThe first two exchanges below are examples of the answer form from another session; the session itself begins after them."
+               "<｜User｜>Click the Downloads folder in the sidebar.<｜Assistant｜></think>«click!<｜point｜>[[92,341]]<｜/point｜>»<｜end▁of▁sentence｜>"
+               "<｜User｜>Open the second file.<｜Assistant｜></think>«double!<｜point｜>[[455,268]]<｜/point｜>»<｜end▁of▁sentence｜>")    # (without them its first point is written as plain [[X,Y]]: 59% of clicks hit, 80% with)
+
+
+def ds_points(text):
+    """DeepSeek's points, [[X,Y]] (its point tokens are not in the text), as RIL's X,Y; an unfinished one is held back until it is whole"""
+    text = re.sub(r"(?:<｜point｜>)?\[\[\s*(\d+)\s*,\s*(\d+)\s*\]\](?:<｜/point｜>)?", r"\1,\2", text); m = re.search(r"<｜point｜>$|(?:<｜point｜>)?\[\[?[\d\s,]*\]?$", text)
+    return text[:m.start()] if m else text
 
 
 def program(answer, over, one=False):
@@ -112,25 +125,60 @@ class Frames:
 
     def __init__(self, engine):
         from vllm.multimodal.media import image as mi
-        self.engine, self.mi, self.items = engine, mi, {}; self.glimmer = "<|patch|>" in engine.renderer.get_tokenizer().get_vocab()     # Muse Glimmer 1.5: its own format and defaults
+        vocab = engine.renderer.get_tokenizer().get_vocab(); self.engine, self.mi, self.items = engine, mi, {}; self.glimmer = "<|patch|>" in vocab     # Muse Glimmer 1.5: its own format and defaults
+        self.inkling = "<|content_image|>" in vocab and "<|content_model_end_sampling|>" in vocab                                                 # Inkling 2: 40-pixel patches, one token each
+        self.deepseek = "<｜deepseek_image｜>" in vocab                                                                                         # DeepSeek V4.1: 14-pixel ViT patches, 3x3 of them one token
+        self.raw = self.inkling or self.deepseek; self.geom = {}                                                                               # (frames whose pixels are converted here: kept as they came)
+        if self.raw and torch.get_num_threads() > 4: torch.set_num_threads(4)                                                                 # (this process converts every frame; see patches())
 
     def template(self, w, h):
         """The processed form of a w x h screenshot: its item, and its tokens between <|vision_start|> and <|vision_end|>."""
         if (w, h) not in self.items:
             raw = self.mi._frame_buffer(w * h * 3); r = self.engine.renderer; t = r.get_tokenizer(); img = self.mi._RawRGBImage.lazy(w, h, raw)
-            ids = t.encode("<|patch|>" if self.glimmer else "<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)     # (Muse Glimmer's own brackets the image)
+            ids = [t.convert_tokens_to_ids("<|content_image|>" if self.inkling else "<｜deepseek_image｜>")] if self.raw else t.encode("<|patch|>" if self.glimmer else "<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)     # (Muse Glimmer's own brackets the image; Inkling's marker is followed by its patches)
             out = r._process_multimodal(ids, {"image": [img]}, {"image": [f"template-{w}x{h}"]}, None, skip_mm_cache=True)
             p = out["mm_placeholders"]["image"][0]; self.items[w, h] = (out["mm_kwargs"]["image"][0], list(out["prompt_token_ids"][p.offset:p.offset + p.length]), p)
+            if self.deepseek: self.geom[w, h] = ds_geometry(w, h, *self.items[w, h][0]["vit_grid"].data.tolist(), self.items[w, h][0]["patches"].data.dtype)
         return self.items[w, h]
 
     def item(self, w, h, raw):
-        item, _, _ = self.template(w, h); px = torch.frombuffer(raw, dtype=torch.uint8).view(item["pixel_values"].data.shape)
+        item, _, _ = self.template(w, h)
+        if self.inkling: return type(item)({k: dataclasses.replace(e, data=self.patches(w, h, raw)) if k == "vision_pixels" else e for k, e in item.items()})
+        if self.deepseek: return type(item)({k: dataclasses.replace(e, data=ds_patches(raw, w, h, *self.geom[w, h])) if k == "patches" else e for k, e in item.items()})
+        px = torch.frombuffer(raw, dtype=torch.uint8).view(item["pixel_values"].data.shape)
         return type(item)({k: dataclasses.replace(e, data=px) if k == "pixel_values" else e for k, e in item.items()})
+
+    def patches(self, w, h, raw):
+        """Inkling 2's vision_pixels: the picture padded to 40-pixel cells (padding at -1, as its processor does), one 40x40x3 patch per cell, bf16.
+        Rearranged as bytes, converted once: 0.5 ms for 1280x736 (with a few threads; hundreds of them cost 40 ms)."""
+        rows, cols = -(-h // 40), -(-w // 40); px = torch.frombuffer(raw, dtype=torch.uint8).view(h, w, 3)
+        if rows * 40 != h or cols * 40 != w: u = torch.zeros((rows * 40, cols * 40, 3), dtype=torch.uint8); u[:h, :w] = px; px = u
+        out = px.view(rows, 40, cols, 40, 3).permute(0, 2, 1, 3, 4).to(torch.bfloat16, memory_format=torch.contiguous_format)
+        if h % 40: out[rows - 1, :, h % 40:] = -1
+        if w % 40: out[:, cols - 1, :, w % 40:] = -1
+        return out.view(rows * cols, 40, 40, 3)
+
+
+def ds_geometry(w, h, n_h, n_w, dtype):
+    """Where DeepSeek V4.1's processor puts a w x h picture in its n_h x n_w patch grid: ImageOps.pad (scaled to fit, centered, gray 127 around)."""
+    from PIL import Image, ImageOps
+    gw, gh = n_w * 14, n_h * 14; rw, rh = ImageOps.contain(Image.new("RGB", (w, h)), (gw, gh)).size
+    return gh, gw, rh, rw, (round((gh - rh) * 0.5) if rw == gw else 0), (round((gw - rw) * 0.5) if rw != gw else 0), dtype
+
+
+def ds_patches(raw, w, h, gh, gw, rh, rw, oy, ox, dtype):
+    """DeepSeek V4.1's ViT patches of a frame, [n, 3, 14, 14], as its processor makes them, in 2-3 ms: bilinear in torch for Pillow's bicubic (the same geometry; pixels
+    differ by 0.9 of 255 on average), uint8 when the engine normalizes them itself (mm_device_do_normalize, the default), else normalized bf16."""
+    px = torch.frombuffer(raw, dtype=torch.uint8).view(1, h, w, 3).permute(0, 3, 1, 2)
+    r = px if (rh, rw) == (h, w) else torch.nn.functional.interpolate(px, size=(rh, rw), mode="bilinear", align_corners=False, antialias=False)
+    out = torch.full((gh, gw, 3), 127, dtype=torch.uint8); out[oy:oy + rh, ox:ox + rw] = r[0].permute(1, 2, 0)
+    out = out.view(gh // 14, 14, gw // 14, 14, 3).permute(0, 2, 4, 1, 3).reshape(-1, 3, 14, 14)
+    return out if dtype == torch.uint8 else ((out.float() / 255 - 0.5) / 0.5).to(dtype)
 
 
 @dataclasses.dataclass
 class Frame:
-    n: int; t: float; w: int; h: int; acted: int; ident: str; item: object; at: float; view: int = 0; pointer: tuple = None; sent: bool = False
+    n: int; t: float; w: int; h: int; acted: int; ident: str; item: object; at: float; view: int = 0; pointer: tuple = None; sent: bool = False; raw: object = None
 
 
 @dataclasses.dataclass
@@ -147,7 +195,22 @@ class Context:
     def start(self, system, words=False, format="qwen4", role="tool", effort="off"):
         e = self.enc; self.format = format; self.lead = "" if words or effort != "off" else "«"; self.effort = effort; self.nl = e("\n"); first = "<|im_start|>user\n"; GONE = "This screenshot has been collapsed."
         self.end, self.eom, self.user, self.mark, self.pad, vs, ve = e("<|im_end|>")[0], "<|im_end|>\n", "<|im_start|>user", "</think>", e("<|image_pad|>")[0], "<|vision_start|>", "<|vision_end|>"
-        if format == "glimmer":                                                              # Muse Glimmer 1.5's chat_template.jinja: it thinks in a message to "self" and answers in one to "user"
+        if format == "inkling":                                                              # Inkling 2's chat_template.jinja: messages of typed parts; it opens its own reply
+            msg = lambda role, kind, text: f"<|message_{role}|><|content_{kind}|>{text}<|end_message|>"
+            level = {"none": 0, "off": 0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9}.get(effort, effort); self.effort = "off" if not float(level) else effort
+            self.head = e(msg("system", "text", system) + msg("system", "text", f"Thinking effort level: {level}"))
+            first = then = "<|message_user|>"; self.user = "<|message_user|><|content_text|>"; self.sep = False; self.after = vs = ""; ve = "<|end_message|>"
+            self.end, self.eom, self.mark, self.pad, self.nl = e("<|content_model_end_sampling|>")[0], "<|end_message|>", "<|content_text|>", self.tok.convert_tokens_to_ids("<|unused_200054|>"), []
+            self.lead = "" if words or self.effort != "off" else "«"; GONE = "<|content_text|>" + GONE + "<|end_message|>"; vs, ve = "", ""
+            self.tail = e("<|message_model|>" + ("<|content_text|>" + self.lead if self.effort == "off" else "<|content_thinking|>"))
+            self.full_from = 0; self.words_cache = {}; self.open = {True: e(first), False: e(then)}; self.gone = {True: e(first + GONE), False: e(then + GONE)}; self.close = e("<|end_message|>")
+            return
+        if format == "deepseek":                                                             # DeepSeek V4.1's encoding/encoding.py: chat mode answers right after </think>
+            budget = {"low": 50, "medium": 75, "high": 75, "max": 100}.get(effort, effort); effort_text = "" if effort == "off" else f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+            self.head = e("<｜begin▁of▁sentence｜><｜System｜>" + effort_text + system + (DS_EXAMPLES if effort == "off" else "")); then = first = self.user = "<｜User｜>"; self.sep = False; self.after = vs = ve = ""
+            self.end, self.eom, self.mark, self.pad, self.nl = e("<｜end▁of▁sentence｜>")[0], "", "</think>", self.tok.convert_tokens_to_ids("<｜deepseek_image｜>"), []
+            self.tail = e("<｜Assistant｜>" + ("</think>" + self.lead if effort == "off" else "<think>"))
+        elif format == "glimmer":                                                            # Muse Glimmer 1.5's chat_template.jinja: it thinks in a message to "self" and answers in one to "user"
             then = first = self.user = "<|start|>user<|message|>"; self.sep = False; self.after = vs = ve = ""; self.end, self.eom, self.mark, self.pad, self.nl = e("<|eot|>")[0], "<|eot|>", "to=user", e("<|patch|>")[0], []
             self.head = e(self.tok.apply_chat_template([{"role": "system", "content": system}], tokenize=False, reasoning_effort=effort)); self.tail = e("<|start|>assistant")
         elif format == "qwen4":                                                                # tokenizer-compat/chat_template.jinja of Qwen4, reasoning_effort="off"
@@ -164,6 +227,11 @@ class Context:
 
     def words_of(self, first, frame, say, stamp):
         """what follows the screenshot in its message, up to the end of what the model is given"""
+        if self.format == "deepseek":                                                        # (a user message: the screenshot, then its words after a blank line)
+            text = "\n".join(x for x in (stamp, say) if x); return text if frame is None else ("\n\n" + text if text else "")
+        if self.format == "inkling":                                                         # (a screenshot is a message of its own; the words, if any, the next one)
+            text = "\n".join(x for x in (stamp, say) if x)
+            return f"{text}<|end_message|>" if frame is None else (f"<|message_user|><|content_text|>{text}<|end_message|>" if text else "")
         a = (f"\n{say}" if self.format in ("qwen4", "glimmer") else f"\nUser: {say}") if say else ""; b = f"\n{stamp}" if stamp else ""
         if self.sep and not first and frame is not None: return f"{b}\n<|im_end|>\n" + (f"<|im_start|>user\n{say}<|im_end|>\n" if say else "")      # a tool's message, then the user's own
         return f"{b}{a}{self.eom}"
@@ -194,24 +262,27 @@ class Session:
         self.ctx = Context(frames)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
-        self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None
+        self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
+        self.done_at = {}                                                                    # act -> when the Mac had carried out its last step (the Mac's clock, as a frame's capture time)
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
     def _settings(self):
-        o, G = self.o, self.frames.glimmer; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 308] if G else [448, 256])) or None
+        o, G, I, D = self.o, self.frames.glimmer, self.frames.inkling, self.frames.deepseek; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.shots = int(o.get("shots", 1 if D else 0)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 308] if G else [480, 280] if I else [714, 420] if D else [448, 256])) or None
         if self.small: self.frames.template(*self.small)                                     # (made here, so that the thread that shrinks only reads it)
         self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
-        s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {"temperature": 1.0, "top_p": 0.95, "top_k": 64 if G else 20, **o.get("sampling", {})}     # (the model card's, for thinking)
+        s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {**({"temperature": 0.6, "top_p": 0.95} if I else {"temperature": 1.0, "top_p": 1.0} if D else {"temperature": 1.0, "top_p": 0.95, "top_k": 64 if G else 20}), **o.get("sampling", {})}     # (the model card's, for thinking; Inkling's card gives none)
         t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
         s = s.replace("{FORM}", WORDS if self.words else PLAIN).replace("{TIME}", TIME if self.timing else UNTIMED).replace("{MACHINE}", o.get("machine", "a Mac"))
         # Qwen4 reads a screen in 1280x720 pixels, whatever it is told: told 1920x1080 it is off by 2/3 on both axes, told 1000x1000 it converts and guesses. It counts in
         # blocks of 32, so its 720 are really 736 (measured: 1.022). It is told the size it knows; the app converts with the real one.
-        W, H = o.get("units", [1000, 1000] if G else [1280, 720]); self.units = (W - 1, (735 if H == 720 else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))
-        s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); f = o.get("format", "glimmer" if G else "qwen4"); self.ctx.start(s, self.words, f, o.get("role", "tool"), o.get("effort", "low" if f in ("qwen4", "glimmer") else "off"))
+        W, H = o.get("units", [1000, 1000] if G or D else list(o["sizes"][0]) if I and o.get("sizes") else [1280, 736] if I else [1280, 720]); self.units = (W - 1, (735 if H == 720 and not (I or D) else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))     # (Inkling, DeepSeek: pixels of the frames it gets)
+        if D: s = s.replace("* The screen's resolution is {SIZE}.\n", "").replace("* Earlier screenshots in the conversation are kept smaller, to save space; the newest one is always full size, and coordinates always refer to it.",
+                                "* Only the newest screenshot is shown; the earlier ones are collapsed. Coordinates always refer to the newest one.").replace("{COORDINATES}", POINTS)
+        s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); f = o.get("format", "glimmer" if G else "inkling" if I else "deepseek" if D else "qwen4"); self.ctx.start(s, self.words, f, o.get("role", "tool"), o.get("effort", "low" if f in ("qwen4", "glimmer") else "off"))     # (Inkling: its answer straight away; "low" thinks 15-160 tokens first)
 
     # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
     def _receive(self):
@@ -244,7 +315,7 @@ class Session:
             if bytes(body[:4]) == b"H265":                                          # a large change
                 if self.film is None or body[4]: self.film = wire.Film()
                 raw = mi._frame_buffer(w * h * 3); self.film.apply(body, self.pix if not whole and self.pix is not None and len(self.pix) == w * h * 3 else None, w, h, raw)
-            elif whole: raw = mi._frame_buffer(w * h * 3); raw[:] = zlib.decompress(body[4:])
+            elif whole: raw = mi._frame_buffer(w * h * 3); raw[:] = zlib.decompress(body[4:]).ljust(w * h * 3, b"\0")     # (a short one: server.py's warm-up screens were whole 32-px blocks, 1056 of 1080 rows)
             elif len(body) == 0: raw = self.pix                                     # nothing changed
             else: raw = mi._apply_frame_delta(f"{self.name}-{base}", w, h, bytes(body))
             if base not in (wire.NONE, self.have): raise wire.OutOfStep(f"frame {n} builds on {base}, here is {self.have}")
@@ -254,7 +325,7 @@ class Session:
         mi._store_raw_frame(key, w, h, raw); self.pix = raw
         self.view += len(body) > 0
         if len(body) > 20000: self.link.send(wire.LOG, wire.ctrl(seen=[n, t, now()]))
-        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py)); self.loop.call_soon_threadsafe(self._frame, f, raw)
+        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py), raw=raw if self.frames.raw else None); self.loop.call_soon_threadsafe(self._frame, f, raw)
 
     def _frame(self, f, raw):
         # V on every frame. One GPU queue still: while P or A runs it waits for their end, where it costs the action nothing and the next P starts at the same moment.
@@ -266,7 +337,9 @@ class Session:
     def _see(self):
         if self.held is None: return
         from vllm import rt_frame_hints as hints
-        f, raw = self.held; self.held = None; grid = f.item["image_grid_thw"].data.view(-1).tolist(); f.v = now(); hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
+        f, raw = self.held; self.held = None
+        if "image_grid_thw" not in f.item: return                                         # (pre-encoding is Qwen's: its vision tower in the engine's own process)
+        grid = f.item["image_grid_thw"].data.view(-1).tolist(); f.v = now(); hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
 
     def _say(self, t, t_mac, text): self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
 
@@ -282,6 +355,7 @@ class Session:
         if "after_action" in m: self.after = bool(m["after_action"])
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
+        if "did" in m and "done" in m: self.done_at[int(m["did"])] = max(float(m["done"]), self.done_at.get(int(m["did"]), 0.0)); [self.done_at.pop(k) for k in [k for k in self.done_at if k < int(m["did"]) - 8]]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
         self.wake.set()
@@ -301,8 +375,10 @@ class Session:
                 except asyncio.TimeoutError: pass
                 continue
             self.busy = True
+            if fresh and self.last_end: self.gaps = (self.gaps + [f.at - self.last_end])[-8:]      # (how long the GPU sits idle between turns)
             try: await self.turn(f if fresh else None)
-            finally: self.busy = False; self._see()
+            finally: self.busy = False; self._see(); self.last_end = now()
+            await self.shrink_ahead()
             await self.prepare()
 
     def stamp(self, f):
@@ -314,7 +390,8 @@ class Session:
         if self.base[0] != self.need: self.base = (self.need, f.t)
         e = self.errors.get(self.need)
         held = f" Held down: {', '.join(self.pressed)}." if self.pressed else ""
-        return f"Taken {(f.t - self.base[1]) / 1e3 + .05:.2f} s after your last action.{held}" + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
+        d = self.done_at.get(self.need); age = max(0.0, (f.t - d) / 1e3) if d is not None and f.t >= d - 50 else (f.t - self.base[1]) / 1e3 + .05     # (the Mac's capture time minus when it finished the action; it said 0.05 s for frames 0-99 ms old)
+        return f"Taken {age:.2f} s after your last action.{held}" + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
 
     async def prime(self, f):
         """Nothing to do: P runs on every frame all the same, so that a sentence finds the newest screen already read and only has to be added to it."""
@@ -328,7 +405,7 @@ class Session:
         from vllm.inputs.engine import mm_input
         from vllm.multimodal.inputs import MultiModalKwargsItems
         from vllm.sampling_params import RequestOutputKind, SamplingParams
-        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=True)
+        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=not self.frames.inkling)      # (Inkling: its reply's parts are told apart by special tokens)
         if at:
             items = [None if f.sent else f.item for _, f in at]; pl = [dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=o) for o, f in at]
             p = mm_input(ids, MultiModalKwargsItems({"image": items}), {"image": [f.ident for _, f in at]}, {"image": pl})
@@ -346,25 +423,32 @@ class Session:
     async def turn(self, f):
         c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False; redo = 0
         if f is not None: self.used = f.n
-        small = self.loop.run_in_executor(None, self._shrink, f, f.item["pixel_values"].data) if f is not None and self.small and f.item is not None else None     # (made while the turn runs)
+        small = self.loop.run_in_executor(None, self._shrink, f, None if f.raw is not None else f.item["pixel_values"].data) if f is not None and self.small and f.item is not None else None     # (made while the turn runs)
         n_img = c.shown(c.cut); full = sum(c.turns[i].small is not None for i in range(c.full_from, len(c.turns)))
         if full >= self.full_keep:                                                      # the full screenshots in the history become small, all at once
             c.full_from = len(c.turns)
             if n_img >= self.keep[1]: c.cut = self._cut(); self.next = None                  # (prepared in the gaps, so the prefix is already in the cache)
         if c.length() > self.full:                                                           # many small turns: the oldest go, except what the user said
-            c.cut = self._cut(); self.next = None; k = 0
-            while c.length() > self.full // 2 and k < len(c.turns) - self.keep[0]:
-                if c.turns[k].say: k += 1
-                else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut)); c.full_from = max(0, c.full_from - (k < c.full_from))
+            c.cut = self._cut(); self.next = None
+            for floor in (self.keep[0], 1):                                                  # (long turns, too few to go by the floor: it gives way, or the engine's limit is reached)
+                k = 0
+                while c.length() > self.full // 2 and k < len(c.turns) - floor:
+                    if c.turns[k].say: k += 1
+                    else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut)); c.full_from = max(0, c.full_from - (k < c.full_from))
+                if c.length() <= self.full: break
+        if self.shots:                                                                       # only the newest screenshots in the prompt, the ones before collapsed (Inkling: with
+            k, cut = 0, len(c.turns)                                                         # every earlier screenshot full size it clicked a 40-px row off on 26% of aim-game
+            while cut > c.cut and k < self.shots - 1: cut -= 1; k += c.turns[cut].frame is not None      # clicks, with none 1%: 2026-12-21, inkling/out/replay_1221_222735_aim_hist)
+            c.cut = cut
         t_turn = now()
-        if self.o.get("ahead", True) and c.full_from == len(c.turns): await self.ahead()
+        if self.o.get("ahead", True) and c.full_from == len(c.turns) and not self.shots: await self.ahead()
         while True:
             t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
             async for out in gen:
                 if not t_first:
                     if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
                     t_first = now(); cached = getattr(out, "num_cached_tokens", None); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
-                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program(c.lead + text if c.effort == "off" else text.partition(c.mark)[2], out.finished, self.one)
+                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program((lambda t: ds_points(t) if c.format == "deepseek" else t)(c.lead + text if c.effort == "off" else text.partition(c.mark)[2]), out.finished, self.one)
                 act[2] = out.finished; self._send()
                 if self.stopped or ends: break
             await gen.aclose()
@@ -375,11 +459,15 @@ class Session:
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
         if kind == "done" or self.prose == 2: act[3] = act[3].rstrip() + "\n«done!»"; self.prose = 0
         act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
+        if c.format == "inkling": thought = thought.partition("<|end_message|>")[0]
         if not toks or toks[-1] != c.end: toks.append(c.end)
         made = len(toks)                                                                     # (what it wrote; the history may keep less)
         answer = text.partition(c.mark)[2] if c.effort != "off" else c.lead + text
         if c.format == "glimmer": toks = c.enc(" to=user<|message|>" + act[3]) + [c.end]       # (its template keeps only the answer of an earlier turn)
-        elif act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
+        elif c.format == "inkling":                                                          # (as it was understood, in the template's own form; what follows the tail)
+            a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]
+            toks = c.enc((thought + "<|end_message|><|message_model|><|content_text|>" if c.effort != "off" else "") + a + "<|end_message|>") + [c.end]
+        elif act[3] != (ds_points(answer) if c.format == "deepseek" else answer) and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"; evs = re.findall(r'(?:^|>)\s*([a-z]+)!((?:"[^"]*"|[^>»"])*)', body)
         draw = bool(evs) and all(n in DRAW for n, _ in evs)                                 # (drawings change nothing in the screenshots: no waiting for them)
@@ -401,8 +489,8 @@ class Session:
     def _shrink(self, f, px):
         """The screenshot as it stays in the history: small. (a thread of its own, while the turn runs)"""
         from PIL import Image
-        W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), px.cpu().numpy().tobytes()).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
-        return dataclasses.replace(f, w=W, h=H, ident=f.ident + "-s", item=self.frames.item(W, H, bytearray(im.tobytes())), sent=False)
+        W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), bytes(f.raw) if f.raw is not None else px.cpu().numpy().tobytes()).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
+        b = bytearray(im.tobytes()); return dataclasses.replace(f, w=W, h=H, ident=f.ident + "-s", item=self.frames.item(W, H, b), sent=False, raw=b if f.raw is not None else None)
 
     def _dump(self, ids, f):
         """For looking into it: the prompt as text and the newest screenshot as the model gets them."""
@@ -411,7 +499,7 @@ class Session:
         import numpy as np
         pad = self.ctx.pad; a = np.asarray(ids); keep = np.ones(len(a), bool); keep[1:] = ~((a[1:] == pad) & (a[:-1] == pad))
         d = dict(asked=DUMP_TOK[id(self.ctx.tok)].decode(a[keep].tolist()))
-        if f is not None: b = io.BytesIO(); px = f.item["pixel_values"].data; Image.frombytes("RGB", (f.w, f.h), px.cpu().numpy().tobytes()).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
+        if f is not None: b = io.BytesIO(); px = bytes(f.raw) if f.raw is not None else f.item["pixel_values"].data.cpu().numpy().tobytes(); Image.frombytes("RGB", (f.w, f.h), px).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
         return d
 
     # ---- the context after the next collapse, built ahead in the idle part of a tick, one screenshot at a time
@@ -428,6 +516,22 @@ class Session:
         if not c.turns or self.ahead_done == (len(c.turns), c.cut): return
         ids, at, _ = c.prompt(len(c.turns), c.cut, tail=False); self.ahead_done = (len(c.turns), c.cut)
         async for _ in self._request(ids, at, 1): pass
+
+    async def shrink_ahead(self):
+        """The history as it reads once its full screenshots are made small (every full_keep turns), read in the gaps between turns, 4 turns at a time:
+        the turn that makes them small then reads only what is new (it read all of them again first: 95-630 ms for Qwen4, 150-300 ms for Inkling).
+        Only while the gaps are longer than a reading takes (waiting for pages, scrolling): when the next frame is there at once (typing, clicking), a reading
+        in between delays that turn by more than it saves (on 2026-12-21, Inkling: 17 of 18 readings delayed a turn, 531 ms in all)."""
+        c = self.ctx; n = len(c.turns); full = sum(c.turns[i].small is not None for i in range(c.full_from, n))
+        if not self.o.get("shrink_ahead", True) or self.shots or not full or self.said or self.fresh(self.latest): return     # (a frame is waiting: later; shots: the history's screenshots are collapsed anyway)
+        if len(self.gaps) < 3 or sorted(self.gaps)[len(self.gaps) // 2] < self.prime_ms: return                 # only where the GPU would sit idle: else the next turn waits for it
+        key = (c.full_from, c.cut)
+        if self.shrunk is None or self.shrunk[0] != key: self.shrunk = (key, c.full_from)
+        if n - self.shrunk[1] < 4 and not (full >= self.full_keep and n > self.shrunk[1]): return               # (and what is left, just before they are made small)
+        ids, at, _ = c.prompt(n, c.cut, tail=False, small_all=True); t = now()
+        async for _ in self._request(ids, at, 1): pass
+        self.shrunk = (key, n); self.log.append(dict(shrunk=n, at=t, ms=now() - t)); self.prime_ms = .7 * self.prime_ms + .3 * (now() - t)
+        if full >= self.full_keep: self.ahead_done = (n, c.cut)                       # (the next turn makes them small: what ahead() would read is read)
 
     async def prepare(self):
         c = self.ctx; shown = c.shown(c.cut); left = self.keep[1] - shown                     # (turns until the collapse)

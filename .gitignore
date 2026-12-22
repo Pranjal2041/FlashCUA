@@ -45,6 +45,7 @@ __pycache__/
 !/live/net/
 /live/net/target/
 !/live/real/
+!/live/evals/
 !/asr/
 /asr/*
 !/asr/x2/
@@ -57,3 +58,10 @@ __pycache__/
 !/glimmer/vllm.patch
 !/glimmer/VLLM_BASE
 !/glimmer/kern/
+# Inkling 2 Small on two B300s (LIVE_MODEL=inkling), its replays, and the comparisons with Tinker and stock vLLM (live tag live-v3)
+!/inkling/
+/inkling/*
+!/inkling/*.py
+!/inkling/tinker/
+/inkling/tinker/*
+!/inkling/tinker/*.py
