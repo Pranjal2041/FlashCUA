@@ -6,6 +6,7 @@ interpreter because Python imports and Modal app registries are process-wide.
 import json
 import os
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -214,6 +215,14 @@ def check_one(script):
     import modal
 
     mounts = set()
+    commands = []
+    run_commands = modal.Image.run_commands
+
+    def record(self, *steps, **kwargs):
+        commands.extend(step for step in steps if isinstance(step, str))
+        return run_commands(self, *steps, **kwargs)
+
+    modal.Image.run_commands = record
 
     def checked(method, directory):
         def wrapper(self, local_path, remote_path, *args, **kwargs):
@@ -235,12 +244,24 @@ def check_one(script):
         return
     assert isinstance(mod["app"], modal.App)
     info = check_live(mod, mounts) if script == LIVE else ""
+    if script == LIVE:
+        # The decoder is part of the image. Test its smoke check locally too.
+        python = mod["v1"].PY
+        pin = next(line for line in (ROOT / "tools/requirements-test.txt").read_text().splitlines()
+                   if line.startswith("av=="))
+        install = next(shlex.split(cmd) for cmd in commands if pin in cmd)
+        assert install[install.index("--python") + 1] == python
+        check = next(shlex.split(cmd) for cmd in commands if "av.CodecContext.create" in cmd)
+        assert check[:2] == [python, "-c"] and "hevc" in check[2]
+        subprocess.run([sys.executable, "-I", "-c", check[2]], check=True)
     if script == LIVE and not os.getenv("LIVE_MODEL"):
         check_coordinator(mod)
     print(f"OK {script} {info} ({len(mounts)} mount paths)")
 
 
 def main():
+    if not __debug__:
+        sys.exit("Run this check without Python optimization flags")
     if len(sys.argv) > 1:
         check_one(sys.argv[1])
         return

@@ -23,13 +23,14 @@ UNTIMED = "Act at once on what is visible now. When the next step needs the scre
 GRID = "Coordinates must be in 0..999, mapped to pixels by x*width/999 and y*height/999, with 999 selecting the last physical pixel."
 PIXELS = "Coordinates are the pixels of the screenshot, X in 0..{W} from the left and Y in 0..{H} from the top."
 POINTS = ("Write every point X,Y in your point format, <｜point｜>[[X,Y]]<｜/point｜>, with X and Y relative to the screenshot from 0 to 999: X from 0 (left edge) to 999 (right edge), "
-          "Y from 0 (top edge) to 999 (bottom edge). For example click!<｜point｜>[[500,500]]<｜/point｜> clicks the middle of the screen.")      # (DeepSeek V4.1: precise only in its own grounding format, 2026-12-21)
+          "Y from 0 (top edge) to 999 (bottom edge). For example click!<｜point｜>[[500,500]]<｜/point｜> clicks the middle of the screen.")
 PLAIN = "After each screenshot answer with exactly one RIL program between « and » and nothing else. Think in a few words about what to do, not about where: positions are written directly into the program, never worked out or mentioned in your thoughts."
 WORDS = "After each screenshot first write one short sentence, at most twelve words: whether the newest screenshot shows the effect of your last action, and what comes next. Then exactly one RIL program between « and ». No Markdown."
 
 
 FULL = 115000           # tokens of context at which it is shortened (the engine takes 131,072)
-DUMP_TOK = globals().get("DUMP_TOK", {})       # (kept across the server's importlib.reload of this file: the copy takes 9 s, and every session would wait for it)
+# Preserve tokenizer copies across reloads between sessions.
+DUMP_TOK = globals().get("DUMP_TOK", {})
 KEEP = (120, 240)       # screenshots in the context: at 240 all but 120 are collapsed (before FULL: that cut is prepared ahead, FULL's is not). Only the newest is full size; the ones before it are small (options "small", 220 tokens at 640x352)
 
 
@@ -51,7 +52,7 @@ def closing(answer):
 
 DS_EXAMPLES = ("\n\nThe first two exchanges below are examples of the answer form from another session; the session itself begins after them."
                "<｜User｜>Click the Downloads folder in the sidebar.<｜Assistant｜></think>«click!<｜point｜>[[92,341]]<｜/point｜>»<｜end▁of▁sentence｜>"
-               "<｜User｜>Open the second file.<｜Assistant｜></think>«double!<｜point｜>[[455,268]]<｜/point｜>»<｜end▁of▁sentence｜>")    # (without them its first point is written as plain [[X,Y]]: 59% of clicks hit, 80% with)
+               "<｜User｜>Open the second file.<｜Assistant｜></think>«double!<｜point｜>[[455,268]]<｜/point｜>»<｜end▁of▁sentence｜>")
 
 
 # RIL strings are JSON-quoted. The closing quote and even the second byte
@@ -283,8 +284,7 @@ class Frames:
         return type(item)({k: dataclasses.replace(e, data=px) if k == "pixel_values" else e for k, e in item.items()})
 
     def patches(self, w, h, raw):
-        """Inkling 2's vision_pixels: the picture padded to 40-pixel cells (padding at -1, as its processor does), one 40x40x3 patch per cell, bf16.
-        Rearranged as bytes, converted once: 0.5 ms for 1280x736 (with a few threads; hundreds of them cost 40 ms)."""
+        """Return row-major 40×40 RGB patches in BF16, padded with -1 at the bottom and right."""
         rows, cols = -(-h // 40), -(-w // 40); px = torch.frombuffer(raw, dtype=torch.uint8).view(h, w, 3)
         if rows * 40 != h or cols * 40 != w: u = torch.zeros((rows * 40, cols * 40, 3), dtype=torch.uint8); u[:h, :w] = px; px = u
         out = px.view(rows, 40, cols, 40, 3).permute(0, 2, 1, 3, 4).to(torch.bfloat16, memory_format=torch.contiguous_format)
@@ -548,7 +548,9 @@ class Session:
         if self.base[0] != self.need: self.base = (self.need, f.t)
         e = self.errors.get(self.need)
         held = f" Held down: {', '.join(self.pressed)}." if self.pressed else ""
-        d = self.done_at.get(self.need); age = max(0.0, (f.t - d) / 1e3) if d is not None and f.t >= d - 50 else (f.t - self.base[1]) / 1e3 + .05     # (the Mac's capture time minus when it finished the action; it said 0.05 s for frames 0-99 ms old)
+        # Use the client clock for both events. Without a matching completion
+        # time, estimate from the first post-action capture plus 50 ms.
+        d = self.done_at.get(self.need); age = max(0.0, (f.t - d) / 1e3) if d is not None and f.t >= d - 50 else (f.t - self.base[1]) / 1e3 + .05
         return f"Taken {age:.2f} s after your last action.{held}" + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
 
     async def prime(self, f):
@@ -629,9 +631,10 @@ class Session:
             a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]
             toks = c.enc((thought + "<|end_message|><|message_model|><|content_text|>" if c.effort != "off" else "") + a + "<|end_message|>") + [c.end]
         elif getattr(c, "calls", False): toks = c.enc(ds_dsml(answer)) + [c.end]             # (its calls as its encoding writes them; its thinking dropped)
-        elif c.format == "deepseek":                                                         # (as it was understood: after the « the tail ends with, its points in its point format.
-            a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]     # With the tail's « and a second one in the history it wrote «« itself, 11 of 87 programs
-            toks = c.enc((thought + "</think>" if c.effort != "off" else "") + ds_history(a)) + [c.end]      # were refused for it; 2026-12-22)
+        elif c.format == "deepseek":
+            # The prompt may already contain the opening «. Store it only once.
+            a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]
+            toks = c.enc((thought + "</think>" if c.effort != "off" else "") + ds_history(a)) + [c.end]
         elif act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"; evs = re.findall(r'(?:^|>)\s*([a-z]+)!((?:"[^"]*"|[^>»"])*)', body)

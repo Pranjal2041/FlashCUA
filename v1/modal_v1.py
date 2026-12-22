@@ -66,6 +66,9 @@ if modal.is_local():
         image.add_local_dir(str(SRC / "q4/kern"), "/kern", copy=True)
         .run_commands(f"mkdir -p /opt/q4k && {PATHS} nvcc -O3 -std=c++20 --shared -Xcompiler -fPIC {" ".join(f"-gencode arch=compute_{a},code=sm_{a}" for a in ARCHS)} -cudart shared -I/kern "
                       f"'-DQ4K_TS=C({TOKENS})' /kern/mk.cu -o /opt/q4k/libq4k.so")
+        # Mac video must decode before a worker can be advertised as ready.
+        .run_commands(f"uv pip install --python {PY} --only-binary :all: --no-deps av==19.1.0",
+                      f"{PY} -c \"import av; av.CodecContext.create('hevc', 'r')\"")
         .add_local_dir(str(SRC / "vllm_patch/vllm"), f"{SITE}/vllm", copy=True)
         .add_local_dir(str(SRC / "ril"), "/ril")
         .add_local_dir(str(SRC / "v1"), "/v1")

@@ -30,7 +30,7 @@ Live expects an existing Modal volume named `rt-vllm-models` mounted at `/models
 
 The Qwen4 profile loads the NVFP4 weights and uses a different processor directory for the prompt and tokenizer conventions. Set `LIVE_QWEN_PROCESSOR=/models/path/to/processor` to supply compatible files. Only the processor and tokenizer subset is linked from that directory. Check token IDs before substituting another processor.
 
-Voice input on the server is enabled by default. It requires `X2Streaming-ASR-4B-1009` in a second volume named `rt-asr` mounted at `/v`. Set `LIVE_ASR=0` for typed input without this volume. The Mac client also supports local speech recognition.
+The image build installs PyAV and checks that it can create the HEVC decoder for Mac frames. Voice input on the server is enabled by default. It requires `X2Streaming-ASR-4B-1009` in a second volume named `rt-asr` mounted at `/v`. Set `LIVE_ASR=0` for typed input without this volume. The Mac client also supports local speech recognition.
 
 ## Run
 

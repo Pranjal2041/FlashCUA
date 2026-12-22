@@ -34,7 +34,16 @@ Each profile combines a pinned upstream revision with committed patches. [The ma
 - By default, preparation reads objects from a local `vllm/` repository if available. Otherwise it downloads the required source files at the pinned upstream commit. It never checks out a branch there.
 - Set `VLLM_SOURCE` to an existing Git repository with the required commits or a matching source directory. Set `UFV_OFFLINE=1` to require local sources or a verified cache. `UFV_BUILD_DIR` changes the default `.build/` cache location.
 - The Live and Glimmer base is `ba1a4f28d5e46f10b253fa0ab5e3c7db346d90e5`. Their patches differ. The launchers define the wheel URL and install the matching files. [The wheel checksum](v1/WHEEL.sha256) is recorded separately.
-- In a Python environment with the Live overlay installed, `python tools/check_vllm.py` compares the Inkling and DeepSeek preprocessing paths against the actual vLLM processors. `python live/synctest.py 42 160` checks frame reconstruction and serialization. Both run on CPU.
+
+### Check the Live engine on CPU
+
+These optional checks require the Live vLLM wheel with its Python dependencies and the Live overlay installed. The minimal test environment above omits vLLM. None of these checks loads model weights.
+
+| Command | What it checks |
+| --- | --- |
+| `python tools/check_vllm.py` | Compare Inkling and DeepSeek image preprocessing with the upstream processors, including padding, patch layout and interpolation differences. |
+| `python tools/check_history.py` | Compare the foreground requests with `shrink_ahead` on and off. The test runs 342 paired Qwen turns and 84 paired turns for each other profile. It uses the vLLM request types and serializer with synthetic images, tokenization and replies. |
+| `python live/synctest.py 42 160` | Reconstruct full frames and tile updates, pass tensors through vLLM serialization and verify that earlier frames held for context keep their original bytes. |
 
 ### Compile the CUDA libraries
 

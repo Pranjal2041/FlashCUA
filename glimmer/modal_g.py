@@ -48,6 +48,8 @@ if modal.is_local():
                                f"-cudart shared -cudadevrt none -L{CUDA}/lib -I/kern /kern/gfa.cu -o /opt/glk/libgfa.so && "
                                f"{CUDA}/bin/nvcc -w -O3 -std=c++20 --shared -Xcompiler -fPIC -gencode arch=compute_103a,code=sm_103a "
                                f"-cudart shared -cudadevrt none -L{CUDA}/lib -I/kern /kern/gld.cu -o /opt/glk/libgld.so")
+    image = image.run_commands(f"uv pip install --python {V}/bin/python --only-binary :all: --no-deps av==19.1.0",
+                               f"{V}/bin/python -c \"import av; av.CodecContext.create('hevc', 'r')\"")
     image = image.add_local_dir(str(ROOT / "ril/workload"), "/ril/workload").add_local_file(str(HERE / "bench.py"), "/g/bench.py").add_local_file(str(HERE / "test_qk.py"), "/g/test_qk.py").add_local_file(str(HERE / "check_ckpt.py"), "/g/check_ckpt.py").add_local_file(str(HERE / "gemm_bench.py"), "/g/gemm_bench.py").add_local_file(str(HERE / "da_info.py"), "/g/da_info.py")
     import sys
     sys.path.insert(0, str(ROOT.resolve()))

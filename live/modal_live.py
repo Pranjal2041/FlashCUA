@@ -138,7 +138,8 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
         yield dict(relay="%s:%d" % t.tcp_socket, gpu=v1.GPU); t0 = time.time(); verdict = None
         while verdict is None and time.time() - t0 < 120: verdict = box.get(f"{run_id}/{k}"); time.sleep(.1)
         if not verdict: p.kill(); return
-        (run / "go").touch(); subprocess.run(f"uv pip install -q --python {v1.PY} av==19.1.0", shell=True); seen, sent, ver = False, 0, None
+        (run / "go").touch()
+        seen, sent, ver = False, 0, None
         while time.time() - t0 < hours * 3600:
             time.sleep(.5)
             if p.poll() is not None: yield dict(error="the server died:\n" + tail(60)); return
