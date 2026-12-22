@@ -1,6 +1,7 @@
 """Prefill passes in a trace: wall time, GPU busy time, and what the GPU waits for.   python3 q4/prefill_wait.py <run>"""
+from pathlib import Path
 import bisect, collections, gzip, json, re, statistics as st, sys
-ev = json.load(gzip.open(f"/data/user_data/pranjala/ultra_fast_vllm/q4/out/{sys.argv[1]}/trace.json.gz"))["traceEvents"]
+ev = json.load(gzip.open(f"{Path(__file__).resolve().parent}/out/{sys.argv[1]}/trace.json.gz"))["traceEvents"]
 g = sorted((e for e in ev if e.get("ph") == "X" and e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset")), key=lambda e: e["ts"])
 rt = {e["args"]["correlation"]: e for e in ev if e.get("ph") == "X" and e.get("cat") in ("cuda_runtime", "cuda_driver") and "correlation" in e.get("args", {})}
 cpu = sorted((e for e in ev if e.get("ph") == "X" and e.get("cat") == "user_annotation" and "execute_context_1(" in e["name"]), key=lambda e: e["ts"])

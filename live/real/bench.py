@@ -6,7 +6,7 @@ import modal
 HERE = Path(__file__).parent; L = HERE.parent
 image = (modal.Image.debian_slim(python_version="3.12").apt_install("xvfb", "xfce4", "xfce4-terminal", "mousepad", "thunar", "chromium", "libreoffice-calc", "libreoffice-writer", "libreoffice-gtk3", "dbus-x11", "wmctrl", "xdotool", "xclip", "x11-xserver-utils", "x11-xkb-utils", "imagemagick", "fonts-dejavu", "fonts-liberation", "adwaita-icon-theme", "procps", "ristretto", "galculator")
          .pip_install("numpy", "mss", "python-xlib", "pillow").run_commands("mkdir -p /etc/chromium.d /etc/chromium/policies/managed; echo 'export CHROMIUM_FLAGS=\"$CHROMIUM_FLAGS --no-sandbox --disable-gpu --no-first-run --no-default-browser-check --password-store=basic --remote-debugging-port=9222 --user-data-dir=/root/.chrome\"' > /etc/chromium.d/live", "xdg-settings set default-web-browser chromium.desktop || true"))
-if modal.is_local(): image = image.add_local_file(str(HERE / "desk.py"), "/real/desk.py").add_local_file(str(HERE / "hands.py"), "/real/hands.py").add_local_file(str(L / "wire.py"), "/live/wire.py").add_local_file(str(L / "../ril/frame_codec.py"), "/live/frame_codec.py").add_local_file(str(L / "../.target/release/liblivenet.so"), "/livenet.so")
+if modal.is_local(): image = image.add_local_file(str(HERE / "desk.py"), "/real/desk.py").add_local_file(str(HERE / "hands.py"), "/real/hands.py").add_local_file(str(L / "wire.py"), "/live/wire.py").add_local_file(str(L / "../ril/frame_codec.py"), "/live/frame_codec.py").add_local_file(str(Path(os.getenv("CARGO_TARGET_DIR", L.parent / ".target")) / "release/liblivenet.so"), "/livenet.so")
 app = modal.App("rt-live-real", image=image)
 
 

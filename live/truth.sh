@@ -1,6 +1,6 @@
 #!/bin/bash
 # Is what the server gets what was on the screen? Pixel by pixel, for every frame it used:  truth.sh <name> [live run arguments]; STAGE="--slides /tmp/ep0 --every 0.25"
-cd "$(dirname "$0")"; M=${MAC:-pranjal-mbp}; N=$1; shift; K=$(cat .run/key); E=$(cat .run/endpoint)
+cd "$(dirname "$0")"; source ../tools/env.sh; M="${MAC:-${LIVE_TEST_MAC:?Set MAC to your ut host}}"; N=$1; shift; K=$(cat .run/key); E=$(cat .run/endpoint)
 timeout 90 ut exec @$M "cd ~/live/mac; export LIVE_KEY=$K; rm -rf /tmp/truth; mkdir -p /tmp/truth; L=.build/release/Live; (\$L stage $STAGE --seconds 14 > /tmp/st.txt &); sleep 1.5; P=\$(grep -o '\"pid\":[0-9]*' /tmp/st.txt | cut -d: -f2); \$L run --relay $E --window \$P --dry --truth /tmp/truth --options '{\"dump\": true, \"effort\": \"${EFFORT:-off}\"}' --say 'watch the pictures and do nothing until something says stop' --seconds 9 --log /tmp/run_truth.json $* > /tmp/truth_out.txt 2>&1; head -1 /tmp/truth_out.txt; cd /tmp && tar czf truth.tgz truth"
 rm -rf .run/truth_$N; mkdir -p .run/truth_$N; ut cp $M:/tmp/truth.tgz .run/truth_$N/t.tgz > /dev/null; ut cp $M:/tmp/run_truth.json .run/truth_$N/mac.json > /dev/null; tar xzf .run/truth_$N/t.tgz -C .run/truth_$N 2>/dev/null; sleep 5; cp $(ls -t .run/session_*.json | head -1) .run/truth_$N/server.json
 ../.venv/bin/python - .run/truth_$N <<'PY'

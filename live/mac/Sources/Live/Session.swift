@@ -20,7 +20,11 @@ final class Session {
     /// ms between looks at the screen. A look that finds nothing new sends nothing, unless the last picture is 100 ms old or an action was finished since.
     nonisolated(unsafe) static var every = 100.0
 
-    init?(relay: String, eyes: Eyes, hands: Hands) { guard let l = ln_connect(relay) else { return nil }; link = l; self.eyes = eyes; self.hands = hands; eyes.forget(); let g = gate; eyes.rate = { let r = Double(g.use(0) { ln_rate(l) }) * 8; return r >= 0.99e9 ? 50e6 : r } /* not measured yet: assume a slow one */ }
+    init?(relay: String, eyes: Eyes, hands: Hands) { guard let l = ln_connect(relay) else { return nil }; link = l; self.eyes = eyes; self.hands = hands }
+    private func rate() -> Double {
+        let r = Double(gate.use(0) { ln_rate(link) }) * 8
+        return r >= 0.99e9 ? 50e6 : r
+    }
     var rtt: Double { gate.use(0) { Double(ln_rtt_us(link)) / 1e3 } }
     private func send(_ k: UInt32, _ d: Data) { gate.use(()) { _ = d.withUnsafeBytes { ln_send(link, k, $0.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer(bitPattern: 1)!, UInt64(d.count)) } } }
     func ctrl(_ o: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: o) { send(Kind.ctrl, d) } }
@@ -32,13 +36,14 @@ final class Session {
     private func note(_ r: [String: Any]) { lock.lock(); log.append(r); lock.unlock() }
 
     func start() {
+        eyes.forget()
         Thread.detachNewThread { Thread.current.qualityOfService = .userInteractive; self.receive() }
         for k in 0..<10 { DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30 * k)) { self.ctrl(["ping": Clock.ms()]) } }
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue(label: "clock", qos: .userInteractive)); t.schedule(deadline: .now() + .milliseconds(50), repeating: .microseconds(Int(Session.every * 1000)), leeway: .nanoseconds(0)); t.setEventHandler { self.tick() }; t.resume(); timer = t
     }
     private func tick() {
         if closed { return }; if gate.use(0, { ln_waiting(link) }) > 0 { note(["skipped": Clock.ms()]); return }                                // the last frame is still leaving; the next one carries its changes
-        let t = Clock.ms(); guard let f = eyes.look() else { return }; lock.lock(); let acted = self.acted; lock.unlock()
+        let t = Clock.ms(); guard let f = eyes.look(rate: rate) else { return }; lock.lock(); let acted = self.acted; lock.unlock()
         if f.payload.isEmpty && acted == sentActed && t - sentT < 95 { return }; sentT = t; sentActed = acted
         var d = Data(capacity: 32 + f.payload.count); func put<T>(_ v: T) { var v = v; d.append(Data(bytes: &v, count: MemoryLayout<T>.size)) }
         put(n); put(t); put(f.whole ? UInt32.max : last); put(UInt16(Eyes.w)); put(UInt16(Eyes.h)); put(acted); let c = eyes.pointer(); put(c?.0 ?? UInt16.max); put(c?.1 ?? UInt16.max); d.append(f.payload); if loseNext, f.payload.starts(with: Data("H265".utf8)) { loseNext = false; note(["lost on purpose": n]) } else { send(Kind.frame, d) }
@@ -46,9 +51,11 @@ final class Session {
         if n % 20 == 0 { ctrl(["ping": t]) }
     }
     private func receive() {
-        let cap = 1 << 20, buf = UnsafeMutablePointer<UInt8>.allocate(capacity: cap); var i = LnInfo()
+        let cap = 1 << 20, buf = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
+        defer { buf.deallocate() }
+        var i = LnInfo()
         while !closed {
-            let r = gate.use(-1) { ln_recv(link, buf, UInt64(cap), 20_000, &i) }; if r == -1 { let mine = closed; closed = true; timer?.cancel(); if !mine { onClosed?() }; buf.deallocate(); return }; if r != 1 { continue }
+            let r = gate.use(-1) { ln_recv(link, buf, UInt64(cap), 20_000, &i) }; if r == -1 { let mine = closed; closed = true; timer?.cancel(); if !mine { onClosed?() }; return }; if r != 1 || closed { continue }
             let t = Clock.ms(), d = Data(bytes: buf, count: Int(i.len))
             if i.kind == Kind.tokens { tokens(d, t) } else if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
                 if let p = o["pong"] as? Double, let at = o["at"] as? Double { if t - p < bestRtt { bestRtt = t - p; offset = at - (t + p) / 2; ctrl(["clock": Date().timeIntervalSince1970 * 1000 - Clock.ms(), "offset": offset, "rtt": bestRtt]) } }      // (for the server's log: wall clock = ours + clock, the server's = ours + offset)
@@ -80,6 +87,18 @@ final class Session {
         while true { lock.lock(); let next = acts[order]; lock.unlock(); guard let a = next, a.final else { break }; let k = order; order += 1; hands.run(.event("noop", [], [])) { done in self.lock.lock(); self.acted = k; var r = self.acts.removeValue(forKey: k)?.rec ?? a.rec; r["done"] = done; self.log.append(["act": r]); self.lock.unlock() } }
     }
     func stop() { hands.drop(); ctrl(["stop": true]); note(["stopped": Clock.ms()]) }
-    func close() { hands.drop(); closed = true; timer?.cancel(); eyes.rate = { 1e9 }; usleep(100_000); gate.shut { ln_close(link) } }
+    // Detach synchronously before another session can start using the same hands.
+    // A superseded connection that never started owns only the link.
+    func close(inBackground: Bool = false) {
+        if let timer {
+            closed = true
+            timer.cancel()
+            self.timer = nil
+            hands.drop()
+        }
+        if inBackground { DispatchQueue.global().async { self.finishClose() } }
+        else { finishClose() }
+    }
+    private func finishClose() { usleep(100_000); gate.shut { ln_close(link) } }
     func snapshot() -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return log }
 }

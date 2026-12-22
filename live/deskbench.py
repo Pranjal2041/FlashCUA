@@ -1,8 +1,9 @@
 """NOT A FAIR TEST without a Dock (2026-12-17): menus, undo and delete do nothing on the pretend desktop, the model sees that it is fake and gives up. Judge on real/bench.py.
 How well does it behave? Small tasks on the pretend desktop of the Mac's test window, for several settings.   deskbench.py [--reps 2] [--only name,name] """
-import json, shlex, subprocess, sys, time
+import os, json, shlex, subprocess, sys, time
 from pathlib import Path
-H = Path(__file__).parent; arg = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d; M = arg("--mac", "pranjal-mbp"); low = lambda e, k: str(e[k]).lower()
+H = Path(__file__).parent; arg = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d; M = arg("--mac", os.getenv("MAC") or os.getenv("LIVE_TEST_MAC")); low = lambda e, k: str(e[k]).lower()
+if not M: raise SystemExit("Set MAC or supply --mac")
 TASKS = {
     "chrome": ("can you open chrome", lambda e: e["front"] == "Chrome" and e["launches"] <= 2),
     "wiki": ("open chrome and go to wikipedia dot org", lambda e: "wikipedia.org" in low(e, "page")),

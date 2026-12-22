@@ -11,11 +11,19 @@ import modal
 
 HERE = Path(__file__).parent
 if modal.is_local():
-    ROOT = HERE.parent; os.environ.setdefault("V1_SRC", str(ROOT / "live/.build/src")); os.environ.setdefault("V1_ROOT", str(ROOT))
+    ROOT = HERE.resolve().parent
+    sys.path.insert(0, str(ROOT))
+    from tools.prepare import set_live_source
+    set_live_source()
 sys.path[:0] = [str(HERE), str(HERE / "../v1")] if modal.is_local() else ["/ilive", "/v1"]
 import live_i as I
 
 image = I.image.add_local_file(str(HERE / "live_i.py"), "/ilive/live_i.py") if modal.is_local() else I.image
+if modal.is_local():
+    from deepseek.trace import summarize
+    image = image.add_local_file(str(ROOT / "deepseek/trace.py"), "/ilive/benchmark_trace.py")
+else:
+    from benchmark_trace import summarize
 app = modal.App("rt-inkling-bench", image=image)
 
 
@@ -108,45 +116,6 @@ def bench(extra: list, spec: int, effort: str, n: int, profile: bool = False):
     p.terminate(); return out
 
 
-def summarize(path):
-    """A torch profiler trace -> per request: GPU busy time, its steps, kernels by kind; the busiest kernels."""
-    import gzip
-    d = json.load((gzip.open if path.endswith(".gz") else open)(path, "rt")); ev = d["traceEvents"] if isinstance(d, dict) else d
-    k = sorted([e for e in ev if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and "dur" in e], key=lambda e: e["ts"])
-    if not k: return f"{path}: no kernels"
-    kinds = (("allreduce", ("allreduce", "all_reduce", "nccl", "lamport", "mnnvl", "oneshot", "twoshot")), ("moe", ("moe", "expert", "bmm", "trtllm", "grouped", "routing", "topk")),
-             ("attention", ("attn", "flash", "fmha", "fa4", "kv_cache", "rel_")), ("gemm", ("gemm", "cutlass", "nvjet", "matmul", "linear", "cublas", "sm100", "sm90")),
-             ("memcpy", ("memcpy", "memset")), ("norm/act", ("norm", "silu", "gelu", "act", "rms")))
-    kind = lambda n: next((c for c, ws in kinds if any(w in n.lower() for w in ws)), "other")
-    def split(es, gap):
-        g = [[es[0]]]
-        for e in es[1:]:
-            if e["ts"] - max(x["ts"] + x["dur"] for x in g[-1][-8:]) > gap: g.append([e])
-            else: g[-1].append(e)
-        return g
-    def busy(es):
-        t, end = 0.0, -1e30
-        for e in es:
-            s, f = e["ts"], e["ts"] + e["dur"]
-            if f > end: t += f - max(s, end); end = f
-        return t
-    lines = [path.split("/")[-1]]
-    for r, g in enumerate(split(k, 30000)):                                          # requests: >30 ms apart
-        span = g[-1]["ts"] + g[-1]["dur"] - g[0]["ts"]; by = {}
-        for e in g: by[kind(e["name"])] = by.get(kind(e["name"]), 0) + e["dur"]
-        steps = split(g, 300)                                                         # steps: >0.3 ms of idle GPU between them
-        lines.append(f" request {r}: GPU from first to last kernel {span / 1e3:.1f} ms, busy {busy(g) / 1e3:.1f} ms, {len(g)} kernels; by kind (ms): " + ", ".join(f"{c} {v / 1e3:.1f}" for c, v in sorted(by.items(), key=lambda x: -x[1])))
-        lines.append("   steps (start offset, span, busy, kernels): " + "; ".join(f"+{(s[0]['ts'] - g[0]['ts']) / 1e3:.1f} {(s[-1]['ts'] + s[-1]['dur'] - s[0]['ts']) / 1e3:.1f}/{busy(s) / 1e3:.1f} ms n={len(s)}" for s in steps[:40]))
-    tot = {}
-    for e in k: n = e["name"][:90]; c, t = tot.get(n, (0, 0)); tot[n] = (c + 1, t + e["dur"])
-    lines.append(" busiest kernels (ms, count): " + " | ".join(f"{t / 1e3:.1f} {c}x {n}" for n, (c, t) in sorted(tot.items(), key=lambda x: -x[1][1])[:25]))
-    ann = {}
-    for e in ev:
-        if e.get("cat") == "user_annotation" and "dur" in e: c, t = ann.get(e["name"][:60], (0, 0)); ann[e["name"][:60]] = (c + 1, t + e["dur"])
-    lines.append(" CPU annotations (ms, count): " + " | ".join(f"{t / 1e3:.1f} {c}x {n}" for n, (c, t) in sorted(ann.items(), key=lambda x: -x[1][1])[:25]))
-    return "\n".join(lines)
-
-
 @app.function(cpu=4, memory=16384, volumes={"/models": I.v.models}, timeout=900)
 def check():
     """Without a GPU: the image's vLLM imports Inkling 2 with our changes over it, and reads its configuration."""
@@ -159,6 +128,7 @@ from vllm.transformers_utils.config import get_config
 c = get_config('{I.M}', trust_remote_code=False); print(type(c).__name__, getattr(c, 'model_type', None))
 """], capture_output=True, text=True, env={**os.environ, "HF_HUB_OFFLINE": "1"})
     print(out.stdout[-3000:] + out.stderr[-3000:], flush=True)
+    out.check_returncode()
 
 
 @app.local_entrypoint()

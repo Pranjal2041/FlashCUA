@@ -1,9 +1,10 @@
 """q4/out/res_sweep.json -> q4/out/res_sweep.png: how encoder and prefill time grow with the screenshot, and what they add up to."""
+from pathlib import Path
 import json
 import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
-O = "/data/user_data/pranjala/ultra_fast_vllm/q4/out/"; D = json.load(open(O + "res_sweep.json"))
+O = f"{Path(__file__).resolve().parent}/out/"; D = json.load(open(O + "res_sweep.json"))
 INK, INK2, GRID, AXIS, ENC, PRE = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#257de0", "#f47230"
 plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": ["Inter", "Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans"], "font.size": 11, "text.color": INK, "axes.labelcolor": INK2, "xtick.color": INK2, "ytick.color": INK2})
 fig, (a, b) = plt.subplots(1, 2, figsize=(14.5, 6.4), dpi=150, gridspec_kw=dict(width_ratios=[1.15, 1], wspace=.16)); fig.subplots_adjust(left=.05, right=.985, top=.79, bottom=.13)

@@ -18,7 +18,9 @@ from frame_codec import delta_frame
 
 ap = argparse.ArgumentParser(); ap.add_argument("relay"); ap.add_argument("--episode", type=int, default=0); ap.add_argument("--seconds", type=float, default=20); ap.add_argument("--say", default=None); ap.add_argument("--also", default=None, help='"<second>:<sentence>" while it runs'); ap.add_argument("--every", type=int, default=3)
 ap.add_argument("--settle", type=float, default=0); ap.add_argument("--out", default=None); ap.add_argument("--quiet", action="store_true"); a = ap.parse_args()
-os.environ.setdefault("LIVE_KEY", (HERE / ".run/key").read_text().strip()); net = wire.Net(str(HERE / "../.target/release/liblivenet.so")); W = json.loads((HERE / "../ril/workload/workload.json").read_text())["episodes"][a.episode]
+if not os.getenv("LIVE_KEY"):
+    os.environ["LIVE_KEY"] = (HERE / ".run/key").read_text().strip()
+net = wire.Net(str(Path(os.getenv("CARGO_TARGET_DIR", HERE.parent / ".target")) / "release/liblivenet.so")); W = json.loads((HERE / "../ril/workload/workload.json").read_text())["episodes"][a.episode]
 shots = [np.ascontiguousarray(np.asarray(Image.open(HERE / "../ril/workload" / f).convert("RGB").resize((1920, 1088)))) for f in W["frames"][:int(a.seconds * 10 / a.every) + 2]]
 task = a.say or W["steps"][0]["segments"][-1][1].split("Instruction: ")[1].split("<|im_end|>")[0]
 t0 = time.perf_counter(); now = lambda: (time.perf_counter() - t0) * 1e3; link = net.connect(a.relay); print(f"connected in {now():.0f} ms, round trip {link.rtt():.1f} ms")

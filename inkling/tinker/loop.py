@@ -5,7 +5,8 @@ import sys, os, json, time, subprocess, argparse, io, html, base64
 from pathlib import Path
 from PIL import Image, ImageDraw
 sys.path.insert(0, str(Path(__file__).parent)); import tink
-ap = argparse.ArgumentParser(); ap.add_argument("task"); ap.add_argument("--steps", type=int, default=40); ap.add_argument("--think", action="store_true"); ap.add_argument("--size", default="1280x736"); ap.add_argument("--mac", default="pranjal-mbp"); a = ap.parse_args()
+ap = argparse.ArgumentParser(); ap.add_argument("task"); ap.add_argument("--steps", type=int, default=40); ap.add_argument("--think", action="store_true"); ap.add_argument("--size", default="1280x736"); ap.add_argument("--mac", default=os.getenv("MAC") or os.getenv("LIVE_TEST_MAC")); a = ap.parse_args()
+if not a.mac: raise SystemExit("Set MAC or supply --mac")
 W, H = map(int, a.size.split("x")); run = time.strftime("%m%d_%H%M%S"); out = Path(__file__).parent / "runs" / run; out.mkdir(parents=True)
 mac = lambda c: subprocess.run(["ut", "exec", f"@{a.mac}", c], capture_output=True, text=True, timeout=60).stdout.strip()
 subprocess.run(["ut", "cp", str(Path(__file__).parent / "mac_do.py"), f"{a.mac}:/tmp/mac_do.py"], capture_output=True)

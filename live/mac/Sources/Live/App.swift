@@ -19,7 +19,8 @@ import SwiftUI
     @Published var failed = false
     var listening: Bool { state != .off && mic }
     var chip: (String, Bool)? { !problem.isEmpty ? (problem, true) : words.isEmpty ? nil : (words, false) }
-    private var fading: DispatchWorkItem?, pending: String?, resultFading: DispatchWorkItem?
+    private var fading: DispatchWorkItem?, resultFading: DispatchWorkItem?
+    private(set) var pending: String?
     private func keepResult() { resultFading?.cancel(); guard !result.isEmpty else { return }; let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.result = "" } }; resultFading = w; DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w) }
     /// done!"text", fail!"text", answer!"text": what to tell the user at the end, and whether it failed.
     static func ending(_ ril: String) -> (String, Bool)? {
@@ -45,26 +46,50 @@ import SwiftUI
         ears.limit = UserDefaults.standard.object(forKey: "silence") as? Double ?? 200
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) { problem = "Allow Live under Privacy & Security: Accessibility, then start it again" }
-        ears.onWords = { w in Task { @MainActor in if self.mic { self.words = w } } }
-        ears.onSentence = { t, last, end in Task { @MainActor in if self.mic { self.say(t, at: end) } } }
-        ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.mic else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
+        ears.onWords = { w in Task { @MainActor in if self.listening { self.words = w } } }
+        ears.onSentence = { t, last, end in Task { @MainActor in if self.listening { self.say(t, at: end) } } }
+        ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.listening else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
         key = StopKey { [weak self] in self?.stop() }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
-        ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
-        ears.onDevice = { [weak self] in Task { @MainActor in guard let self, self.running, self.testSound == nil else { return }; self.deaf(); self.hear() } }
+        ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running, self.listening else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
+        ears.onDevice = { [weak self] in Task { @MainActor in guard let self, self.running, self.listening, self.testSound == nil else { return }; self.deaf(); self.hear() } }
     }
-    private var running = false
-    /// Screen and microphone are opened at the first play, not before.
+    private var running = false, screenReady = false
+    private var connectionEpoch = 0
+    /// A typed request can start screen capture while the microphone stays off.
     private func open() async {
-        guard !running else { return }; running = true
-        do { try await eyes.start(window: testWindow); Overlay.shared.cover(eyes.area) } catch { running = false; problem = "Allow Live under Privacy & Security: Screen Recording, then start it again" }
+        guard !running, state != .off else { return }
+        let epoch = connectionEpoch
+        running = true
+        do { try await eyes.start(window: testWindow) }
+        catch {
+            guard epoch == connectionEpoch else { return }
+            shut()
+            state = .off
+            pending = nil
+            problem = "Allow Live under Privacy & Security: Screen Recording, then start it again"
+            return
+        }
+        guard running, state != .off, epoch == connectionEpoch else { return }
+        if problem.hasPrefix("Allow Live under Privacy & Security: Screen Recording") { problem = "" }
+        Overlay.shared.cover(eyes.area)
+        screenReady = true
         hear()
     }
     private var micTask: Task<Void, Never>?, micTurn = 0
     private static var lidClosed: Bool { let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain")); defer { IOObjectRelease(s) }; return IORegistryEntryCreateCFProperty(s, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false }
     /// The microphone starts, and stops, on its own: a device that does not answer (seen: 10 s, then an error) holds up nothing else. Tried again until it works or the user pauses.
+    static func allowsVoice(local: Bool, endpoint: [String: String]) -> Bool {
+        local || endpoint["asr"] != "0"
+    }
     private func hear() {
+        guard running, screenReady, listening else { return }
+        guard Model.allowsVoice(local: ears.local, endpoint: endpoint) else {
+            mic = false
+            micSays("The microphone is unavailable on this server. Typing works.")
+            return
+        }
         micTurn += 1; let mine = micTurn, before = micTask, e = ears, f = testSound.map { URL(fileURLWithPath: $0) }
         micTask = Task.detached {
             await before?.value
@@ -74,18 +99,28 @@ import SwiftUI
         }
     }
     private func deaf() { micTurn += 1; let before = micTask, e = ears; micTask = Task.detached { await before?.value; e.stop() } }
-    private func wantsMic(_ n: Int) -> Bool { running && n == micTurn }
+    private func wantsMic(_ n: Int) -> Bool { running && screenReady && listening && n == micTurn }
     private func micSays(_ t: String?) { if let t { problem = t } else if problem.hasPrefix("The microphone") { problem = "" } }
     private var seeTurn = 0
     /// A display came or went (a lid, a monitor, another resolution), or the capture has ended: the picture and the place of a click no longer belong together. What is pending is dropped,
     /// and it looks afresh, until that works or the user pauses.
     private func seeAgain() {
-        guard running else { return }; seeTurn += 1; let mine = seeTurn; hands.drop(); eyes.stop()
+        guard running, screenReady else { return }; seeTurn += 1; let mine = seeTurn; hands.drop(); eyes.stop()
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(400))                                       // (such changes come in several steps)
             while running, mine == seeTurn {
-                do { try await eyes.start(window: testWindow); Overlay.shared.cover(eyes.area); if !running || mine != seeTurn { eyes.stop() }; if problem.hasPrefix("The screen") { problem = "" }; return }
-                catch { problem = "The screen cannot be seen just now, trying again."; try? await Task.sleep(for: .seconds(1)) }
+                do {
+                    try await eyes.start(window: testWindow)
+                    guard running, mine == seeTurn else { return }
+                    Overlay.shared.cover(eyes.area)
+                    if problem.hasPrefix("The screen") { problem = "" }
+                    return
+                } catch {
+                    guard running, mine == seeTurn else { return }
+                    eyes.stop()
+                    problem = "The screen cannot be seen just now, trying again."
+                    try? await Task.sleep(for: .seconds(1))
+                }
             }
         }
     }
@@ -93,31 +128,135 @@ import SwiftUI
     func testLoss() { eyes.blind() }
     /// Paused: the screen is not captured and the microphone is let go.
     static func loudness(_ d: Data) -> Double { d.withUnsafeBytes { b in let v = b.bindMemory(to: Int16.self); var s = 0.0; for x in v { s += Double(x) * Double(x) }; return (s / Double(max(1, v.count))).squareRoot() } }
-    private func shut() { guard running else { return }; Overlay.shared.reset(); level = 0; eyes.stop(); deaf(); running = false; early = []; micSays(nil) }
-    private func connect() {
-        guard state != .off else { return }; let e = endpoint; guard let relay = opt("relay") ?? e["relay"] else { state = .lost; retry(); return }; state = .connecting; setenv("LIVE_KEY", e["key"] ?? "", 1)
-        let eyes = eyes, hands = hands!
-        Task.detached { let s = Session(relay: relay, eyes: eyes, hands: hands); await MainActor.run {
-            guard let s else { self.state = .lost; self.retry(); return }
-            self.session = s; self.state = .ready; self.ms = String(format: "%.0f ms away", s.rtt)
-            s.onClosed = { Task { @MainActor in if self.session === s { self.session = nil; self.state = .lost; self.retry() } } }
-            s.onAction = { _, text, fin in Task { @MainActor in if text != "«noop!»" { self.action = text }; if fin { self.state = ["done!", "fail!", "answer!"].contains { text.contains($0) } ? .ready : .working; if let e = Model.ending(text) { self.failed = e.1; self.result = e.0 } } } }
-            s.onWords = { w in Task { @MainActor in if self.fresh { self.words = ""; self.fresh = false }; self.words += w } }; s.onHeard = { t in Task { @MainActor in self.result = ""; self.words = t; self.fresh = true; self.state = .working } }
-            s.onStuck = { Task { @MainActor in self.state = .ready; self.action = "no effect, stopped: " + self.action } }
-            s.onTurn = { t in let t = (t["first"] as? Double ?? 0) - max(t["got"] as? Double ?? 0, t["p"] as? Double ?? 0); Task { @MainActor in if t > 0 { self.ms = String(format: "%.0f ms away, answers in %.0f", s.rtt, t) } } }
-            s.start(); s.ctrl(["after_action": true]); if let t = self.pending { self.pending = nil; self.say(t) } } }
+    private func shut() {
+        guard running else { return }
+        running = false
+        screenReady = false
+        seeTurn += 1
+        Overlay.shared.reset()
+        level = 0
+        eyes.stop()
+        deaf()
+        early.removeAll()
+        micSays(nil)
     }
-    private func retry() { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if self.session == nil { self.connect() } } }
+    private func connect() {
+        guard state != .off else { return }
+        let e = endpoint
+        if !Model.allowsVoice(local: ears.local, endpoint: e) && mic { mute() }
+        guard let relay = opt("relay") ?? e["relay"] else { state = .lost; retry(); return }; state = .connecting; setenv("LIVE_KEY", e["key"] ?? "", 1)
+        let eyes = eyes, hands = hands!, epoch = connectionEpoch
+        Task.detached {
+            let s = Session(relay: relay, eyes: eyes, hands: hands)
+            await self.connected(s, epoch: epoch)
+        }
+    }
+    private func connected(_ connection: Session?, epoch: Int) {
+        guard state == .connecting, connectionEpoch == epoch else {
+            connection?.close(inBackground: true)
+            return
+        }
+        guard let s = connection else { state = .lost; retry(); return }
+        session = s
+        state = .ready
+        ms = String(format: "%.0f ms away", s.rtt)
+        // An event queued on the old connection must not change a paused or
+        // reconnected panel. Check identity inside each main-actor task.
+        s.onClosed = { [weak s] in Task { @MainActor in
+            guard let s, self.session === s else { return }
+            self.session = nil
+            s.close(inBackground: true)
+            self.state = .lost
+            self.retry()
+        } }
+        s.onAction = { [weak s] _, text, fin in Task { @MainActor in
+            guard let s, self.session === s else { return }
+            if text != "«noop!»" { self.action = text }
+            if fin {
+                self.state = ["done!", "fail!", "answer!"].contains { text.contains($0) } ? .ready : .working
+                if let e = Model.ending(text) { self.failed = e.1; self.result = e.0 }
+            }
+        } }
+        s.onWords = { [weak s] w in Task { @MainActor in
+            guard let s, self.session === s else { return }
+            if self.fresh { self.words = ""; self.fresh = false }
+            self.words += w
+        } }
+        s.onHeard = { [weak s] t in Task { @MainActor in
+            guard let s, self.session === s else { return }
+            self.result = ""; self.words = t; self.fresh = true; self.state = .working
+        } }
+        s.onStuck = { [weak s] in Task { @MainActor in
+            guard let s, self.session === s else { return }
+            self.state = .ready
+            self.action = "no effect, stopped: " + self.action
+        } }
+        s.onTurn = { [weak s] t in
+            let t = (t["first"] as? Double ?? 0) - max(t["got"] as? Double ?? 0, t["p"] as? Double ?? 0)
+            Task { @MainActor in
+                guard let s, self.session === s, t > 0 else { return }
+                self.ms = String(format: "%.0f ms away, answers in %.0f", s.rtt, t)
+            }
+        }
+        s.start()
+        s.ctrl(["after_action": true])
+        if let t = pending { pending = nil; say(t) }
+    }
+    private func retry() {
+        let epoch = connectionEpoch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if self.session == nil, self.state == .lost, self.connectionEpoch == epoch { self.connect() }
+        }
+    }
     func say(_ t: String, at: Double = Clock.ms()) { guard !t.isEmpty else { return }; result = ""; words = t; session?.say(t, at: at); if session != nil { state = .working } }
     /// Typed: said at once, or as soon as it is connected (started, without the microphone, if it was paused).
     func send() {
         let t = typed.trimmingCharacters(in: .whitespacesAndNewlines); typed = ""; guard !t.isEmpty else { return }; LiveApp.giveBackKeys()
         if session != nil { say(t) } else { pending = t; result = ""; words = t; if state == .off { mic = false; toggle() } }
     }
-    func micButton() { if state == .off { mic = true; toggle() } else { mic.toggle(); if !mic { level = 0 } } }
+    private func mute() {
+        mic = false
+        level = 0
+        early.removeAll()
+        deaf()
+        micSays(nil)
+    }
+    func micButton() {
+        if state == .off { mic = true; toggle() }
+        else if mic { mute() }
+        else { mic = true; hear() }
+    }
     func close() { if state == .off { NSApp.terminate(nil) } else { toggle() } }
-    func stop() { session?.stop(); state = session == nil ? .lost : .ready; action = "stopped"; Overlay.shared.reset() }
-    func toggle() { if state == .off { state = .connecting; Task { await open(); if state == .off { shut() } else { connect() } } } else { let s = session; session = nil; state = .off; pending = nil; s?.stop(); shut(); DispatchQueue.global().async { s?.close() } } }   // paused: nothing is sent at all
+    func stop() {
+        // Escape is global, including while the panel is paused. Only a
+        // connection failure schedules a retry and can enter .lost.
+        guard state != .off else { return }
+        pending = nil
+        if let session { session.stop(); state = .ready }
+        action = "stopped"
+        Overlay.shared.reset()
+    }
+    func toggle() {
+        connectionEpoch += 1
+        if state == .off {
+            let epoch = connectionEpoch
+            state = .connecting
+            Task {
+                guard epoch == connectionEpoch else { return }
+                await open()
+                guard epoch == connectionEpoch else { return }
+                if state == .off { shut() } else { connect() }
+            }
+        } else {
+            let s = session
+            session = nil
+            state = .off
+            pending = nil
+            s?.stop()
+            shut()
+            s?.close(inBackground: true)
+        }
+    }
 
 }
 

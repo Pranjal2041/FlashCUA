@@ -1,33 +1,36 @@
-# v0 serving
+# v0 HTTP baseline
 
-The RIL no-think fine-tune of Qwen3.8-27B in NVFP4 on one Modal B300: our vLLM branch, PEAR's decode megakernel, a DFlash2
-draft trained on RIL. This is the baseline later versions are compared with.
+This is the historical Qwen3.8-27B RIL no-think fine-tune in NVFP4, with PEAR and a DFlash2 draft on one Modal B300. For the interactive server see [Live](../live/README.md).
 
-    v0/serve.sh          start it; prints the URL and where the key is; Ctrl-C stops the server and the GPU
-    v0/serve.sh bench    measure the baseline again and compare
-    v0/serve.sh ask      one recorded step to the running server (also the smallest example of a request)
-    v0/serve.sh stop     stop a server left running
+## Recorded measurements
 
-`HOURS=4 v0/serve.sh` keeps it up longer than the default 2 hours.
+[baseline.json](baseline.json) records four fresh servers on 2026-12-15. Each ran three episodes of 40 steps. The client ran beside the server, sent changed screen tiles and prewarmed the next prompt during the action. These figures are the saved `median_of_servers` fields. They exclude the Mac-to-server network path.
 
-## Baseline (2026-12-15, 4 servers x 120 recorded steps, medians)
+| Steps per server | Median action | Mean action | Action p90 | Median first token | Decode |
+| --- | --- | --- | --- | --- | --- |
+| 120 | 108.8 ms | 117.2 ms | 153.0 ms | 74.6 ms | 883 tokens/s |
 
-| action | first token | decode | programs equal to bf16 |
-|---|---|---|---|
-| 109 ms (mean 117, p90 153) | 75 ms | ~880 tok/s | 67-73 of 120 (plain 4-bit: 72) |
+## Prepare
 
-Measured with the client on the same machine, sending only changed screen tiles, and with the known part of the next prompt
-prefilled while the action runs (`ril/ril_replay.py --frame-format delta --prewarm all`). A client elsewhere adds its network.
+Use the [repository setup](../README.md#build-and-check-the-source) and a Git checkout with the `v0-serving` tag. The current launcher extracts v0, RIL and PEAR sources from that tag and reconstructs the vLLM files from the [manifest](../tools/overlays.json). The historical build also requires original external assets. Install the files listed below at the paths recorded in [KIT.sha256](KIT.sha256).
 
-## What is pinned
+- `kit/data/episode.tar`
+- `kit/src/base.tar.gz` and `kit/src/rt-main.tar.gz`
+- The x86-64 vLLM wheel under `kit/wheels/`
 
-- Code: git tag `v0-serving` in this repository (v0, ril, PEAR) and in `vllm/`. `serve.sh` runs the tag, not the working files.
-- Image: `kit/` (checked against `KIT.sha256`). The wheels and source archives in it are not in git.
-- Weights, in the Modal volume `rt-vllm-models`: `ril/q38_27b_ril_nothink_s260_nvfp4` and `ril/v0_dflash2`.
+Run `sha256sum -c v0/KIT.sha256` from the repository root to check the assets. `v0/serve.sh prepare` checks them on the first build and prints the prepared directory. Keep unrelated files out of `kit/` as the tagged launcher uploads that directory.
 
-## Limits
+For serving, supply `ril/q38_27b_ril_nothink_s260_nvfp4` and `ril/v0_dflash2` in the Modal volume `rt-vllm-models`.
 
-- One session at a time (`--max-num-seqs 1`); further requests wait.
-- The chat template passes text through, so a request carries the whole prompt with its `<|im_start|>` markers.
-- One GPU hang in prefill was seen once in about 40 server runs, before the last fix, and is not explained. The slower setup
-  without the megakernel (126 ms) is `pf_mtp6` in `ril/modal_ril.py`.
+## Run
+
+**Serving and benchmarking allocate paid GPUs.** Run the following from the repository root.
+
+| Command | Effect |
+| --- | --- |
+| `v0/serve.sh` | Open an HTTPS tunnel and print the URL and key location. Ctrl-C stops serving. The default limit is two hours, configurable with `HOURS`. |
+| `v0/serve.sh ask` | Send one example to the running server. |
+| `v0/serve.sh bench` | Run a fresh replay and compare it with the recorded baseline. |
+| `v0/serve.sh stop` | Stop all matching `rt-v0` apps in the selected Modal environment. |
+
+The engine serves one sequence at a time. Send the entire formatted prompt including the `<|im_start|>` markers. Keep the local key and endpoint files private. Historical runs included an unexplained prefill hang. This baseline is intended for controlled replay.

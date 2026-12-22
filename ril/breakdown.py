@@ -6,7 +6,7 @@ all steps, with the steps that re-read a folded history (several prefill passes)
 import bisect, json, statistics as st, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "vllm" / "rt_bench"))
+sys.path.insert(0, str(HERE.parent / "kit" / "rt_bench"))
 import build_dashboard as b
 ST = ["network: request body", "JSON parse + validation", "frame decode", "template, tokenize, build request", "hand-off to the engine + scheduling",
       "vision encoder", "prefill (incl. first token)", "first token back to client", "decode"]

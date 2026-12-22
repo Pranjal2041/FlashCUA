@@ -1,6 +1,6 @@
 """Phase times inside w4c: for each shape and split, where the time of one launch goes (globaltimer stamps of thread 0 of every CTA)."""
 import ctypes, os, torch, numpy as np
-exec(open("/kern/test_w4c.py").read().split("SHAPES = ")[0])
+from test_w4c import D, lib, nvfp4, repack
 lib.glw4c_prof.argtypes = [ctypes.c_void_p]
 for n, k, name, S in [(4608, 6656, "qkv", 2), (4608, 6656, "qkv", 1), (6656, 4096, "o", 2), (39936, 6656, "gate_up", 2)]:
     w = torch.randn(n, k, device=D) * 0.02; codes, sc, g, val = nvfp4(w); wq, ws = repack(codes, sc)

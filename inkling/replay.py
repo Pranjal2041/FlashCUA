@@ -5,10 +5,13 @@ from pathlib import Path
 import modal
 HERE = Path(__file__).parent
 if modal.is_local():
-    ROOT = HERE.parent; os.environ.setdefault("V1_SRC", str(ROOT / "live/.build/src")); os.environ.setdefault("V1_ROOT", str(ROOT))
+    ROOT = HERE.resolve().parent
+    sys.path.insert(0, str(ROOT))
+    from tools.prepare import set_live_source
+    set_live_source()
 sys.path[:0] = [str(HERE), str(HERE / "../v1")] if modal.is_local() else ["/ilive", "/v1"]
 import live_i as I
-PURE = os.environ.get("REPLAY_PURE") == "1"          # vLLM's wheel as released, without our vllm_patch overlay (live/.build/src/vllm_patch)
+PURE = os.environ.get("REPLAY_PURE") == "1"          # vLLM's wheel as released, without our vllm_patch overlay
 image = I.image
 image = image.add_local_file(str(HERE / "live_i.py"), "/ilive/live_i.py").add_local_file(str(HERE / "replay_in.py"), "/ilive/replay_in.py") if modal.is_local() else image
 app = modal.App("rt-inkling-replay-pure" if PURE else "rt-inkling-replay", image=image)

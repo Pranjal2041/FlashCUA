@@ -1,49 +1,35 @@
-# v1 serving
+# v1 HTTP baseline
 
-Qwen4-35B-A3B (the base model, no RIL fine-tune) in NVFP4 on one Modal B300: our vLLM branch, our own decode megakernel, the model's
-own drafter.
+The v1 baseline uses Qwen4-35B-A3B in NVFP4, its own draft tokens and the Qwen4 verify kernel on one Modal B300. For streamed actions and screenshot history compaction see [Live](../live/README.md).
 
-    v1/serve.sh          start it; prints the URL and where the key is; Ctrl-C stops the server and the GPU
-    v1/serve.sh bench    measure it again and compare
-    v1/serve.sh ask      one recorded step to the running server (also the smallest example of a request)
-    v1/serve.sh stop     stop a server left running
+## Recorded measurements
 
-`HOURS=4 v1/serve.sh` keeps it up longer than the default 2 hours.
+[baseline.json](baseline.json) records three v1 servers on 2026-12-15. Each ran 120 steps. The first row uses `median_of_servers` and the second uses `stock_vllm_same_machine`. The client ran beside the server, sent changed screen tiles and prewarmed the next prompt during the action. These figures exclude the Mac-to-server network path.
 
-## Numbers (2026-12-15, 3 servers x 120 recorded steps each, in turn on one B300 with a slow CPU)
+| Configuration | Median action | Mean action | Action p90 | Median first token | Decode |
+| --- | --- | --- | --- | --- | --- |
+| v1 | 75.4 ms | 85.4 ms | 124.2 ms | 44.7 ms | 1,019 tokens/s |
+| Stock comparison | 82.0 ms | 93.5 ms | 138.9 ms | 51.7 ms | 941 tokens/s |
 
-| | action | mean | p90 | first token | decode step | valid programs |
-|---|---|---|---|---|---|---|
-| v1 | 75 ms | 86 | 124 | 45 ms | 3.82 ms | 360/360 |
-| stock vLLM kernels, otherwise the same setup | 82 ms | 94 | 138 | 52 ms | 4.20 ms | 360/360 |
+The file counts replies that contain a program. This does not measure whether the program completed the task.
 
-v1 gives the same program as stock on 64-65 of 120 steps, stock with itself on 65. On a fast CPU the gain is smaller (2-3 ms an action):
-much of the first token's is time the GPU no longer waits for the CPU.
+## Prepare
 
-GPU time of one new screenshot (vision encoder + prefill): 720p 6 + 13 ms, 1080p 16 + 20, 1440p 37 + 31, 4K 159 + 65.
+Use the [repository setup](../README.md#build-and-check-the-source) and a Git checkout with the `v1-serving` tag. Run `v1/serve.sh prepare` to extract the tagged v1, RIL and kernel sources and prepare the pinned vLLM files using the [manifest](../tools/overlays.json). This command does not allocate a GPU.
 
-Measured as v0: client on the same machine, only changed screen tiles sent, the known part of the next prompt prefilled while the action
-runs. A client elsewhere adds its network.
+The tagged Modal image installs the nightly wheel for [VLLM_BASE](VLLM_BASE). [WHEEL.sha256](WHEEL.sha256) and [requirements.lock](requirements.lock) record the historical wheel digest and package versions. Image creation resolves dependencies again. Compare the installed environment before interpreting new timings.
 
-## What is in it
+In the Modal volume `rt-vllm-models`, supply `hf/RadixArk__Qwen4-35B-A3B-NVFP4` for weights and `ril/q38_27b_ril_nothink_s260_nvfp4` for the tokenizer and processor files.
 
-- Decode: the verify step of 6 tokens as 11 persistent launches (`q4/kern/mk.cu`), drafts from the first 98,304 tokens and the special ones,
-  greedy tokens from 256 candidates scored exactly.
-- Prefill: one attention plan for all sparse layers of a pass. CPU: no unused embeddings, unchanged state metadata kept between steps.
-- Screens: only changed rows go to the GPU, the vision encoder starts before the request's bookkeeping.
+## Run
 
-## What is pinned
+**Serving and benchmarking allocate paid GPUs.** Run the following from the repository root.
 
-- Code: git tag `v1-serving` in this repository (v1, ril, q4/kern) and in `vllm/` (branch `rt-qwen4`). `serve.sh` runs the tag.
-- vLLM: the nightly wheel of `VLLM_BASE` (a copy in `.wheel/`, not in git; checksum in `WHEEL.sha256`); all packages in `requirements.lock`.
-- Weights, in the Modal volume `rt-vllm-models`: `hf/RadixArk__Qwen4-35B-A3B-NVFP4`, and v0's `ril/q38_27b_ril_nothink_s260_nvfp4` for its
-  tokenizer and processor files.
+| Command | Effect |
+| --- | --- |
+| `v1/serve.sh` | Open an HTTPS tunnel and print the URL and key location. Ctrl-C stops serving. The default limit is two hours, configurable with `HOURS`. |
+| `v1/serve.sh ask` | Send one example to the running server. |
+| `v1/serve.sh bench` | Run a fresh replay and compare it with the recorded baseline. |
+| `v1/serve.sh stop` | Stop all matching `rt-v1` apps in the selected Modal environment. |
 
-## Limits
-
-- One session at a time (`--max-num-seqs 1`); further requests wait.
-- Set up for 1920 x 1080 screenshots. Other sizes work, but run outside the captured graphs; for speed they need their own encoder budget and
-  prefill sizes (`WIDE` in `q4/modal_q4.py`).
-- The verify shortcut is for greedy requests (temperature 0). Others take the regular path, ~0.08 ms a step slower.
-- The chat template passes text through, so a request carries the whole prompt with its `<|im_start|>` markers.
-- After a change to the kernel, run the plan `m_check` of `q4/modal_q4.py`: every launch against vLLM's own modules on the real weights.
+The engine serves one sequence at a time. Send the entire formatted prompt including the `<|im_start|>` markers. Keep the key and endpoint files private. The captured graphs target the 1920×1080 workload. The six-token verify path is intended for greedy requests. Changes to it need a real-weight check, such as the `m_check` plan in [modal_q4.py](../q4/modal_q4.py), before using its results in a benchmark.

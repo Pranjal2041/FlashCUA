@@ -1,6 +1,7 @@
 """MFU and memory bandwidth per stage of the final configuration, from its kernel trace. Peaks: 13.5 / 4.5 / 2.25 PFLOPS FP4 / FP8 / bf16, 8 TB/s."""
+from pathlib import Path
 import collections, gzip, json, re, statistics as st, sys
-R = "/data/user_data/pranjala/ultra_fast_vllm/ril/out/runs/" + sys.argv[1] + "/"
+R = f"{Path(__file__).resolve().parent}/out/runs/" + sys.argv[1] + "/"
 ev = json.load(gzip.open(R + "trace.json.gz"))["traceEvents"]; P4, P8, P16, BW = 13.5e15, 4.5e15, 2.25e15, 8e12
 k = sorted((e for e in ev if e.get("ph") == "X" and e.get("cat") == "kernel"), key=lambda e: e["ts"]); short = lambda n: re.sub(r"<.*", "", re.sub(r"\(.*", "", n))
 fp4 = [i for i, e in enumerate(k) if "Fp4Gemm" in e["name"]]; groups, cur = [], [fp4[0]]

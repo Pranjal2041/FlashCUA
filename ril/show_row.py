@@ -1,6 +1,7 @@
+import os
 import json, sys
 from transformers import AutoTokenizer
-D = "/scratch/pranjala/gym-ril-rl-20261017/sft-thinking-ril-27b-20261118"
+D = os.environ.get("RIL_DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 tok = AutoTokenizer.from_pretrained(D + "/processor")
 row = json.load(open(sys.argv[1]))
 print("chunks:", [(c["type"], len(c.get("tokens", [])) if c["type"] == "text" else {k: (v if not isinstance(v, (list, dict)) else type(v).__name__ + str(len(v))) for k, v in c.items() if k != "type"}) for c in row["prompt"]][:14])

@@ -1,7 +1,8 @@
 """One large prefill pass: totals per kernel without the encoder, and the kernel sequence of a few layers."""
+from pathlib import Path
 import bisect, collections, gzip, json, re, statistics as st, sys
 run, show = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0
-ev = json.load(gzip.open(f"/data/user_data/pranjala/ultra_fast_vllm/q4/out/{run}/trace.json.gz"))["traceEvents"]
+ev = json.load(gzip.open(f"{Path(__file__).resolve().parent}/out/{run}/trace.json.gz"))["traceEvents"]
 def short(n):
     m = re.match(r"bmm_(\w+?)_Fp32.*?_t(\d+x\d+x\w+?)_", n)
     if m: return f"MoE bmm {m.group(1)} t{m.group(2)}"

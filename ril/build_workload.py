@@ -17,7 +17,7 @@ import shutil
 
 from transformers import AutoTokenizer
 
-D = "/scratch/pranjala/gym-ril-rl-20261017/sft-thinking-ril-27b-20261118"
+D = os.environ.get("RIL_DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 IMG = "\x00IMG\x00"
 THINK = re.compile(r"(<\|im_start\|>assistant\n<think>\n)(.*?)(\n</think>\n\n)", re.S)
 EMPTY = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -43,7 +43,7 @@ def main():
         if len(picked) == args.episodes:
             break
     os.makedirs(args.out, exist_ok=True)
-    work = {"format": "ril-nothink", "source": D + "/dataset-ctx48k", "episodes": []}
+    work = {"format": "ril-nothink", "source": "dataset-ctx48k", "episodes": []}
     canon_bad = n_rows = stripped = unstripped = 0
     for k, e in enumerate(picked):
         os.makedirs(f"{args.out}/ep{k}", exist_ok=True)
@@ -82,7 +82,7 @@ def main():
             final = target.split("</think>\n\n", 1)[1] if "</think>\n\n" in target else target
             steps.append({"turn": row["turn_index"], "segments": segs, "recorded_final": final.replace("<|im_end|>", ""),
                           "recorded_actions": row["compiled"]["actions"], "screen_size": row["screen_size"]})
-        work["episodes"].append({"task": e["task"], "instruction": e["instruction"], "source": e["directory"],
+        work["episodes"].append({"task": e["task"], "instruction": e["instruction"], "source": os.path.basename(os.path.normpath(e["directory"])),
                                  "frames": [n for _, n in sorted(frames.values())], "steps": steps})
         print(f"ep{k}: {e['task']}  {len(steps)} steps, {len(frames)} screenshots, last prompt "
               f"{sum(len(tok.encode(s[1], add_special_tokens=False)) for s in steps[-1]['segments'] if s[0] == 't')} text tokens + "

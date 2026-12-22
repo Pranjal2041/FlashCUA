@@ -5,6 +5,7 @@ A sentence goes in whole: with the next frame after an action, or, if it comes w
 """
 import asyncio
 import dataclasses
+import json
 import re
 import threading
 import time
@@ -16,7 +17,8 @@ import torch
 import wire
 
 now = lambda: time.perf_counter() * 1e3
-TIME = "Each screenshot says how long after your last action it was taken. The screen often takes a second or more to show the effect of an action: menus and windows open, apps start, pages load, typed text appears, animations run. A screenshot taken less than 1 s after your action proves nothing: if it does not show the effect yet, answer «noop!» to get the next screenshot, and do not repeat the action. Keep answering «noop!» until a screenshot taken at least 1 s after your action (about 10 screenshots); only if that one still shows no effect, try again or try something else."
+TIME = "Each screenshot says how long after your last action it was taken. Things on a computer take time to show: menus and windows open, apps start, pages load, typed text appears, animations run, and how long that takes varies. If a screenshot does not show the effect of your last action yet, it most likely came too soon, not that the action failed: wait with «noop!», which brings the next screenshot, and do not repeat the action. Only when the screen has had time to change and still shows no effect, try again or try something else."
+TIME_PATIENT = "Each screenshot says how long after your last action it was taken. The screen often takes a second or more to show the effect of an action: menus and windows open, apps start, pages load, typed text appears, animations run. A screenshot taken less than 1 s after your action proves nothing: if it does not show the effect yet, answer «noop!» to get the next screenshot, and do not repeat the action. Keep answering «noop!» until a screenshot taken at least 1 s after your action (about 10 screenshots); only if that one still shows no effect, try again or try something else."
 UNTIMED = "Act at once on what is visible now. When the next step needs the screen to change first, use «noop!»; the next screenshot follows immediately."
 GRID = "Coordinates must be in 0..999, mapped to pixels by x*width/999 and y*height/999, with 999 selecting the last physical pixel."
 PIXELS = "Coordinates are the pixels of the screenshot, X in 0..{W} from the left and Y in 0..{H} from the top."
@@ -52,10 +54,142 @@ DS_EXAMPLES = ("\n\nThe first two exchanges below are examples of the answer for
                "<｜User｜>Open the second file.<｜Assistant｜></think>«double!<｜point｜>[[455,268]]<｜/point｜>»<｜end▁of▁sentence｜>")    # (without them its first point is written as plain [[X,Y]]: 59% of clicks hit, 80% with)
 
 
+# RIL strings are JSON-quoted. The closing quote and even the second byte
+# of a backslash escape may be missing while the answer is streaming.
+_RIL_QUOTED = re.compile(r'("(?:[^"\\]|\\.)*(?:"|\\?\Z))', re.S)
+_DS_POINT = re.compile(r"(?:<｜point｜>)?\[\[\s*(\d+)\s*,\s*(\d+)\s*\]\](?:<｜/point｜>)?")
+_DS_PARTIAL = re.compile(r"<｜point｜>$|(?:<｜point｜>)?\[\[?[\d\s,]*\]?$")
+
+
 def ds_points(text):
-    """DeepSeek's points, [[X,Y]] (its point tokens are not in the text), as RIL's X,Y; an unfinished one is held back until it is whole"""
-    text = re.sub(r"(?:<｜point｜>)?\[\[\s*(\d+)\s*,\s*(\d+)\s*\]\](?:<｜/point｜>)?", r"\1,\2", text); m = re.search(r"<｜point｜>$|(?:<｜point｜>)?\[\[?[\d\s,]*\]?$", text)
-    return text[:m.start()] if m else text
+    """Convert points to RIL coordinates without changing typed text."""
+    chunks = _RIL_QUOTED.split(text)
+    for i in range(0, len(chunks), 2):
+        chunks[i] = _DS_POINT.sub(r"\1,\2", chunks[i])
+    # A marker can span several stream updates. Do not expose its partial
+    # spelling to the client, which has already consumed the previous prefix.
+    tail = chunks[-1]
+    start = tail.rfind("<")
+    if start >= 0 and any(tag.startswith(tail[start:]) for tag in ("<｜point｜>", "<｜/point｜>")):
+        tail = tail[:start]
+    chunks[-1] = _DS_PARTIAL.sub("", tail)
+    return "".join(chunks)
+
+
+def ds_history(act):
+    """Write point arguments in the format expected in DeepSeek history."""
+    pairs = {"drag": (2, 0), "mark": (2, 0), "arrow": (2, 0), "scroll": (1,)}
+
+    def one(m):
+        a = m[2].split(",")
+        for i in pairs.get(m[1], (0,)):
+            if i + 1 < len(a) and all(re.fullmatch(r"\s*-?\d+\s*", x) for x in a[i:i + 2]): a[i:i + 2] = [f"<｜point｜>[[{a[i].strip()},{a[i + 1].strip()}]]<｜/point｜>"]
+        return f"{m[1]}!{','.join(a)}"
+    return "".join(x if x.startswith('"') else re.sub(r"\b(click|right|middle|double|triple|move|mousedown|mouseup|point|note|drag|mark|arrow|scroll)!([^>»\"]*)", one, x)
+                   for x in _RIL_QUOTED.split(act))                                        # (what is typed stays as it is)
+
+# DeepSeek's own way of acting (option "calls"): the tools in its system prompt as its encoding/encoding.py renders them (TOOLS_TEMPLATE), its calls in DSML,
+# what a call did as a <tool_result>, and in thinking mode the earlier turns without their thinking (drop_thinking). Its calls are carried out as RIL.
+_DSP = {"type": "string", "description": "the place, in your point format: <｜point｜>[[X,Y]]<｜/point｜>, X and Y from 0 to 999"}
+DS_TOOLS = [
+    {"name": "click", "description": "Left click at a point.", "parameters": {"type": "object", "properties": {"point": _DSP, "keys": {"type": "string", "description": "keys held down during the click, e.g. cmd or shift+cmd (optional)"}}, "required": ["point"]}},
+    {"name": "double_click", "description": "Double click at a point.", "parameters": {"type": "object", "properties": {"point": _DSP}, "required": ["point"]}},
+    {"name": "right_click", "description": "Right click at a point.", "parameters": {"type": "object", "properties": {"point": _DSP}, "required": ["point"]}},
+    {"name": "move", "description": "Move the pointer to a point.", "parameters": {"type": "object", "properties": {"point": _DSP}, "required": ["point"]}},
+    {"name": "drag", "description": "Drag from one point to another.", "parameters": {"type": "object", "properties": {"start": _DSP, "end": _DSP}, "required": ["start", "end"]}},
+    {"name": "scroll", "description": "Turn the mouse wheel.", "parameters": {"type": "object", "properties": {"amount": {"type": "integer", "description": "wheel steps from -10 to 10: negative scrolls down, positive up"},
+                                                                                                    "point": {**_DSP, "description": "where to scroll (optional): " + _DSP["description"]}}, "required": ["amount"]}},
+    {"name": "type", "description": "Type text.", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "key", "description": "Press a key or a combination of keys, e.g. return, cmd+t or shift+cmd+4.", "parameters": {"type": "object", "properties": {"keys": {"type": "string"}}, "required": ["keys"]}},
+    {"name": "wait", "description": "Leave the screen as it is and look at the next screenshot.", "parameters": {"type": "object", "properties": {}}},
+    {"name": "done", "description": "Finish, when everything the user asked for is done.", "parameters": {"type": "object", "properties": {"message": {"type": "string", "description": "one short sentence for the user: what you did, or what you found when they asked for something"}}, "required": ["message"]}},
+    {"name": "fail", "description": "Give up.", "parameters": {"type": "object", "properties": {"reason": {"type": "string", "description": "why, in a few words"}}, "required": ["reason"]}},
+]
+DS_TOOLS_TEXT = ("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
+                 "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n"
+                 "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\n"
+                 "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+                 "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+                 "Otherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in DS_TOOLS)
+                 + "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n")
+DS_CALLS_INTRO = ("Act on the desktop with the tools below: one tool call after each screenshot. Give every point in your point format, <｜point｜>[[X,Y]]<｜/point｜>, with X and Y relative "
+                  "to the screenshot from 0 to 999: X from 0 (left edge) to 999 (right edge), Y from 0 (top edge) to 999 (bottom edge). To wait for the screen to change, call wait: new screenshots "
+                  "keep coming by themselves. When everything the user asked for is done, call done. After a call, each screenshot comes with its result: how long after the call was carried out it was "
+                  "taken, and where the pointer is.\nCollapsed screenshots appear as: This screenshot has been collapsed.")
+DS_CALLS_NOTHING = "Your last answer had no tool call, so nothing was carried out."
+
+
+def _ds_call(name, point):
+    return (f"<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\"point\" string=\"true\"><｜point｜>[[{point[0]},{point[1]}]]<｜/point｜></｜DSML｜ parameter>\n</｜DSML｜ invoke>")
+
+
+DS_CALL_EXAMPLES = ("\n\nThe first two exchanges below are examples of the answer form from another session; the session itself begins after them."
+                    "<｜User｜>Click the Downloads folder in the sidebar.<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n" + _ds_call("click", (92, 341)) + "\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                    "<｜User｜>Open the second file.<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n" + _ds_call("double_click", (455, 268)) + "\n</｜DSML｜ calls><｜end▁of▁sentence｜>")
+
+
+def ds_calls_prompt(s):
+    """The system prompt with tools in place of RIL"""
+    s = re.sub(r"Use RIL to invoke the desktop endpoints below\..*?Collapsed screenshots appear as: This screenshot has been collapsed\.", lambda m: DS_CALLS_INTRO, s, flags=re.S)
+    s = s.replace(PLAIN, "After each screenshot answer with exactly one tool call. Think in a few words about what to do, not about where: positions are written directly into the call, never worked out or mentioned in your thoughts.")
+    return s.replace("answer «noop!»", "call wait").replace("with «noop!»", "with wait").replace("«noop!»", "wait")
+
+
+_DS_INVOKE = re.compile(r"<(?:｜DSML｜)?\s?invoke name=\"([^\"]*)\">(.*?)</(?:｜DSML｜)?\s?invoke>", re.S)
+_DS_PARAM = re.compile(r"<(?:｜DSML｜)?\s?parameter name=\"([^\"]*)\"(?: string=\"(true|false)\")?>(.*?)</(?:｜DSML｜)?\s?parameter>", re.S)
+_DS_CALLS = re.compile(r"<(?:｜DSML｜)?\s?calls>"); _DS_CALLS_END = re.compile(r"</(?:｜DSML｜)?\s?calls>")
+
+
+def ds_invokes(text):
+    """the complete calls in a DSML block: [(name, [(parameter, string, value)])]"""
+    m = _DS_CALLS.search(text)
+    return [] if not m else [(n, [(k, s or "true", v) for k, s, v in _DS_PARAM.findall(body)]) for n, body in _DS_INVOKE.findall(text[m.end():])]
+
+
+def _ds_xy(v):
+    n = re.findall(r"-?\d+(?:\.\d+)?", v or ""); return f"{round(float(n[0]))},{round(float(n[1]))}" if len(n) >= 2 else None
+
+
+def _ril_str(s): return json.dumps(s, ensure_ascii=False).replace("«", "\\u00ab").replace("»", "\\u00bb")
+
+
+def _ril_keys(keys): return ",".join(k.lower() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and k not in ("on", "off", "nil") else _ril_str(k) for k in re.split(r"\s*\+\s*|\s*,\s*|\s+", keys.strip()) if k)
+
+
+def ds_event(name, a):
+    """one call as one RIL event (an unknown one stays unknown: the screenshot after it says so)"""
+    p = _ds_xy(a.get("point"))
+    if name in ("click", "double_click", "right_click", "middle_click", "triple_click", "move"):
+        ev = {"click": "click", "double_click": "double", "right_click": "right", "middle_click": "middle", "triple_click": "triple", "move": "move"}[name]
+        return f"{ev}!{p}" + (f",({_ril_keys(a['keys'])},)" if p and a.get("keys") else "") if p else f"{ev}!"
+    if name == "drag": x, y = _ds_xy(a.get("start")), _ds_xy(a.get("end")); return f"drag!{x},{y}" if x and y else "drag!"
+    if name == "scroll":
+        try: n = round(float(a.get("amount", "0")))
+        except ValueError: n = 0
+        return f"scroll!{n}" + (f",{p}" if p else "")
+    if name == "type": return "type!" + _ril_str(a.get("text", ""))
+    if name == "key": return "key!" + _ril_keys(a.get("keys", ""))
+    if name == "wait": return "noop!"
+    if name == "done": return "done!" + _ril_str(a.get("message", ""))
+    if name == "fail": return "fail!" + _ril_str(a.get("reason", ""))
+    return re.sub(r"[^a-z_]", "", name.lower()) + "!"
+
+
+def ds_calls(text, over=False):
+    """DeepSeek's calls as one RIL program, as far as they are complete; an answer without calls is its last word to the user: done!"..." (in the end only)"""
+    m = _DS_CALLS.search(text)
+    if not m: return f"«done!{_ril_str(text.strip())}»" if over and text.strip() else ""
+    evs = [ds_event(n, {k: v for k, _, v in ps}) for n, ps in ds_invokes(text)]; closed = over or _DS_CALLS_END.search(text, m.end())
+    return ("«" + ">".join(evs) + ("»" if closed else "")) if evs else ("«noop!»" if closed else "")
+
+
+def ds_dsml(text):
+    """an answer as the history keeps it: its complete calls rewritten in DSML as its encoding writes them, every point in its point format; without calls, its words"""
+    calls = ds_invokes(text)
+    if not calls: return text.strip()
+    def val(k, v): return f"<｜point｜>[[{_ds_xy(v)}]]<｜/point｜>" if k in ("point", "start", "end") and _ds_xy(v) else v
+    inv = [f"<｜DSML｜ invoke name=\"{n}\">\n" + "\n".join(f"<｜DSML｜ parameter name=\"{k}\" string=\"{s}\">{val(k, v)}</｜DSML｜ parameter>" for k, s, v in ps) + "\n</｜DSML｜ invoke>" for n, ps in calls]
+    return "\n\n<｜DSML｜ calls>\n" + "\n".join(inv) + "\n</｜DSML｜ calls>"
 
 
 def program(answer, over, one=False):
@@ -167,8 +301,9 @@ def ds_geometry(w, h, n_h, n_w, dtype):
 
 
 def ds_patches(raw, w, h, gh, gw, rh, rw, oy, ox, dtype):
-    """DeepSeek V4.1's ViT patches of a frame, [n, 3, 14, 14], as its processor makes them, in 2-3 ms: bilinear in torch for Pillow's bicubic (the same geometry; pixels
-    differ by 0.9 of 255 on average), uint8 when the engine normalizes them itself (mm_device_do_normalize, the default), else normalized bf16."""
+    """ViT patches [n, 3, 14, 14]. Live uses bilinear interpolation where
+    the reference uses bicubic. tools/check_vllm.py compares both paths.
+    """
     px = torch.frombuffer(raw, dtype=torch.uint8).view(1, h, w, 3).permute(0, 3, 1, 2)
     r = px if (rh, rw) == (h, w) else torch.nn.functional.interpolate(px, size=(rh, rw), mode="bilinear", align_corners=False, antialias=False)
     out = torch.full((gh, gw, 3), 127, dtype=torch.uint8); out[oy:oy + rh, ox:ox + rw] = r[0].permute(1, 2, 0)
@@ -190,10 +325,10 @@ class Context:
     """The conversation as tokens, in the model's own format. `cut`: turns before it show their screenshot as collapsed."""
 
     def __init__(self, frames):
-        self.fr = frames; t = self.tok = frames.engine.renderer.get_tokenizer(); self.enc = lambda s: t.encode(s, add_special_tokens=False); self.turns, self.cut = [], 0
+        self.fr = frames; t = self.tok = frames.engine.renderer.get_tokenizer(); self.enc = lambda s: t.encode(s, add_special_tokens=False); self.turns, self.cut, self.full_from = [], 0, 0
 
     def start(self, system, words=False, format="qwen4", role="tool", effort="off"):
-        e = self.enc; self.format = format; self.lead = "" if words or effort != "off" else "«"; self.effort = effort; self.nl = e("\n"); first = "<|im_start|>user\n"; GONE = "This screenshot has been collapsed."
+        e = self.enc; self.format = format; self.lead = "" if words or effort != "off" else "«"; self.effort = effort; self.htail = None; calls = getattr(self, "calls", False); self.nl = e("\n"); first = "<|im_start|>user\n"; GONE = "This screenshot has been collapsed."
         self.end, self.eom, self.user, self.mark, self.pad, vs, ve = e("<|im_end|>")[0], "<|im_end|>\n", "<|im_start|>user", "</think>", e("<|image_pad|>")[0], "<|vision_start|>", "<|vision_end|>"
         if format == "inkling":                                                              # Inkling 2's chat_template.jinja: messages of typed parts; it opens its own reply
             msg = lambda role, kind, text: f"<|message_{role}|><|content_{kind}|>{text}<|end_message|>"
@@ -203,13 +338,14 @@ class Context:
             self.end, self.eom, self.mark, self.pad, self.nl = e("<|content_model_end_sampling|>")[0], "<|end_message|>", "<|content_text|>", self.tok.convert_tokens_to_ids("<|unused_200054|>"), []
             self.lead = "" if words or self.effort != "off" else "«"; GONE = "<|content_text|>" + GONE + "<|end_message|>"; vs, ve = "", ""
             self.tail = e("<|message_model|>" + ("<|content_text|>" + self.lead if self.effort == "off" else "<|content_thinking|>"))
-            self.full_from = 0; self.words_cache = {}; self.open = {True: e(first), False: e(then)}; self.gone = {True: e(first + GONE), False: e(then + GONE)}; self.close = e("<|end_message|>")
+            self.words_cache = {}; self.open = {True: e(first), False: e(then)}; self.gone = {True: e(first + GONE), False: e(then + GONE)}; self.close = e("<|end_message|>")
             return
         if format == "deepseek":                                                             # DeepSeek V4.1's encoding/encoding.py: chat mode answers right after </think>
             budget = {"low": 50, "medium": 75, "high": 75, "max": 100}.get(effort, effort); effort_text = "" if effort == "off" else f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
-            self.head = e("<｜begin▁of▁sentence｜><｜System｜>" + effort_text + system + (DS_EXAMPLES if effort == "off" else "")); then = first = self.user = "<｜User｜>"; self.sep = False; self.after = vs = ve = ""
+            self.lead = "" if calls else self.lead; self.head = e("<｜begin▁of▁sentence｜><｜System｜>" + effort_text + system + ("\n\n" + DS_TOOLS_TEXT + DS_CALL_EXAMPLES if calls else DS_EXAMPLES if effort == "off" else "")); then = first = self.user = "<｜User｜>"; self.sep = False; self.after = vs = ve = ""
             self.end, self.eom, self.mark, self.pad, self.nl = e("<｜end▁of▁sentence｜>")[0], "", "</think>", self.tok.convert_tokens_to_ids("<｜deepseek_image｜>"), []
             self.tail = e("<｜Assistant｜>" + ("</think>" + self.lead if effort == "off" else "<think>"))
+            if calls and effort != "off": self.htail = e("<｜Assistant｜></think>")            # (calls: as its encoding drops the thinking of the earlier turns)
         elif format == "glimmer":                                                            # Muse Glimmer 1.5's chat_template.jinja: it thinks in a message to "self" and answers in one to "user"
             then = first = self.user = "<|start|>user<|message|>"; self.sep = False; self.after = vs = ve = ""; self.end, self.eom, self.mark, self.pad, self.nl = e("<|eot|>")[0], "<|eot|>", "to=user", e("<|patch|>")[0], []
             self.head = e(self.tok.apply_chat_template([{"role": "system", "content": system}], tokenize=False, reasoning_effort=effort)); self.tail = e("<|start|>assistant")
@@ -219,7 +355,7 @@ class Context:
         else:                                                                                # the RIL-trained Qwen3.8-27B
             then = first = "<|im_start|>user\n<tool_response>\n"; self.sep = False; self.head = e(f"<|im_start|>system\n{system}<|im_end|>\n"); self.after = "\n</tool_response>"
             self.tail = e("<|im_start|>assistant\n<think>\n\n</think>\n\n" + self.lead)
-        self.full_from = 0; self.words_cache = {}; self.open = {True: e(first + vs), False: e(then + vs)}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e(ve + self.after)
+        self.words_cache = {}; self.open = {True: e(first + vs), False: e(then + vs)}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e(ve + self.after)
 
     def shown(self, cut): return sum(x.frame is not None for x in self.turns[cut:])
 
@@ -228,7 +364,9 @@ class Context:
     def words_of(self, first, frame, say, stamp):
         """what follows the screenshot in its message, up to the end of what the model is given"""
         if self.format == "deepseek":                                                        # (a user message: the screenshot, then its words after a blank line)
-            text = "\n".join(x for x in (stamp, say) if x); return text if frame is None else ("\n\n" + text if text else "")
+            if getattr(self, "calls", False):                                               # (what the last call did, as its result)
+                stamp = stamp.replace(NOTHING, DS_CALLS_NOTHING); stamp = f"<tool_result>{stamp}</tool_result>" if stamp and not first else stamp
+            text = ("\n\n" if getattr(self, "calls", False) else "\n").join(x for x in (stamp, say) if x); return text if frame is None else ("\n\n" + text if text else "")
         if self.format == "inkling":                                                         # (a screenshot is a message of its own; the words, if any, the next one)
             text = "\n".join(x for x in (stamp, say) if x)
             return f"{text}<|end_message|>" if frame is None else (f"<|message_user|><|content_text|>{text}<|end_message|>" if text else "")
@@ -237,22 +375,22 @@ class Context:
         return f"{b}{a}{self.eom}"
 
     def pic(self, i, small_all=False):
-        """the screenshot of turn i as the history shows it: small before `full_from` (they are made small 8 at a time), full after"""
+        """the screenshot of turn i as the history shows it: small before `full_from` (the batch size is full_keep), full after"""
         x = self.turns[i]; return x.small if x.small is not None and (small_all or i < self.full_from) else x.frame
 
     def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True, small_all=False):
         """-> tokens, [(offset, frame)], where the last screenshot ends: the first `upto` turns and, if `tail`, the turn that is to be answered"""
         ids, at, seen = list(self.head), [], 0
-        def turn(i, f, say, stamp, shown):
+        def turn(i, f, say, stamp, shown, last=False):
             nonlocal seen
             if f is None: ids.extend(self.enc(self.user))
             elif shown: ids.extend(self.open[i == 0]); at.append((len(ids), f)); ids.extend(self.fr.template(f.w, f.h)[1]); ids.extend(self.close); seen = len(ids)
             else: ids.extend(self.gone[i == 0])
             k = (i == 0, f is None, say, stamp); w = self.words_cache.get(k)
             if w is None: w = self.words_cache[k] = self.enc(self.words_of(i == 0, f, say, stamp))       # (a history of hundreds of turns: each tokenized once)
-            ids.extend(w); ids.extend(self.tail)
+            ids.extend(w); ids.extend(self.tail if last or self.htail is None else self.htail)
         for i, x in enumerate(self.turns[:upto]): turn(i, self.pic(i, small_all), x.say, x.stamp, i >= cut); ids.extend(x.reply); ids.extend(self.nl)
-        if tail: turn(upto, frame, say, stamp, True)
+        if tail: turn(upto, frame, say, stamp, True, True)
         return ids, at, seen
 
 
@@ -271,17 +409,25 @@ class Session:
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
     def _settings(self):
+        # Options can change within a session. Preserve the history and its
+        # resolution boundary, but recompute prefixes for the new prompt.
+        self.next = self.shrunk = self.ahead_done = None
         o, G, I, D = self.o, self.frames.glimmer, self.frames.inkling, self.frames.deepseek; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.shots = int(o.get("shots", 1 if D else 0)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 308] if G else [480, 280] if I else [714, 420] if D else [448, 256])) or None
         if self.small: self.frames.template(*self.small)                                     # (made here, so that the thread that shrinks only reads it)
         self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
         s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {**({"temperature": 0.6, "top_p": 0.95} if I else {"temperature": 1.0, "top_p": 1.0} if D else {"temperature": 1.0, "top_p": 0.95, "top_k": 64 if G else 20}), **o.get("sampling", {})}     # (the model card's, for thinking; Inkling's card gives none)
         t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
-        s = s.replace("{FORM}", WORDS if self.words else PLAIN).replace("{TIME}", TIME if self.timing else UNTIMED).replace("{MACHINE}", o.get("machine", "a Mac"))
-        # Qwen4 reads a screen in 1280x720 pixels, whatever it is told: told 1920x1080 it is off by 2/3 on both axes, told 1000x1000 it converts and guesses. It counts in
-        # blocks of 32, so its 720 are really 736 (measured: 1.022). It is told the size it knows; the app converts with the real one.
-        W, H = o.get("units", [1000, 1000] if G or D else list(o["sizes"][0]) if I and o.get("sizes") else [1280, 736] if I else [1280, 720]); self.units = (W - 1, (735 if H == 720 and not (I or D) else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))     # (Inkling, DeepSeek: pixels of the frames it gets)
+        # Keep the timer instruction of the original Qwen/Glimmer sessions.
+        timing_hint = TIME_PATIENT if I or D else TIME
+        s = s.replace("{FORM}", WORDS if self.words else PLAIN).replace("{TIME}", timing_hint if self.timing else UNTIMED).replace("{MACHINE}", o.get("machine", "a Mac"))
+        # Qwen's default prompt names a 1280x720 screen. Its existing Mac mapping
+        # uses the 1280x736 frame. Inkling uses frame pixels and DeepSeek uses 0..999.
+        W, H = o.get("units", [1000, 1000] if G or D else list(o["sizes"][0]) if I and o.get("sizes") else [1280, 736] if I else [1280, 720]); self.units = (W - 1, (735 if H == 720 and not (I or D) else H - 1)); self.link.send(wire.LOG, wire.ctrl(units=self.units))
         if D: s = s.replace("* The screen's resolution is {SIZE}.\n", "").replace("* Earlier screenshots in the conversation are kept smaller, to save space; the newest one is always full size, and coordinates always refer to it.",
                                 "* Only the newest screenshot is shown; the earlier ones are collapsed. Coordinates always refer to the newest one.").replace("{COORDINATES}", POINTS)
+        self.ctx.calls = bool(D and o.get("calls"))
+        if self.ctx.calls:
+            s = ds_calls_prompt(s)
         s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); f = o.get("format", "glimmer" if G else "inkling" if I else "deepseek" if D else "qwen4"); self.ctx.start(s, self.words, f, o.get("role", "tool"), o.get("effort", "low" if f in ("qwen4", "glimmer") else "off"))     # (Inkling: its answer straight away; "low" thinks 15-160 tokens first)
 
     # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
@@ -309,14 +455,25 @@ class Session:
 
     def _pixels(self, t, b):
         n, t_cap, base, w, h, acted, px, py, body = wire.parse_frame(b); mi = self.frames.mi; key = f"{self.name}-{n}"
-        whole = bytes(body[:4]) == b"KEY1" or bytes(body[:4]) == b"H265" and body[4] and base == wire.NONE
+        header = bytes(body[:4])
+        whole = header == b"KEY1" or (header == b"H265" and len(body) > 4 and body[4] and base == wire.NONE)
         if self.lost and not whole: return                                          # a fresh picture is on its way; nothing is done on a doubtful one
         try:
-            if bytes(body[:4]) == b"H265":                                          # a large change
+            if header == b"H265":
+                if len(body) < 5:
+                    raise wire.OutOfStep(f"frame {n}: incomplete video header")
                 if self.film is None or body[4]: self.film = wire.Film()
                 raw = mi._frame_buffer(w * h * 3); self.film.apply(body, self.pix if not whole and self.pix is not None and len(self.pix) == w * h * 3 else None, w, h, raw)
-            elif whole: raw = mi._frame_buffer(w * h * 3); raw[:] = zlib.decompress(body[4:]).ljust(w * h * 3, b"\0")     # (a short one: server.py's warm-up screens were whole 32-px blocks, 1056 of 1080 rows)
-            elif len(body) == 0: raw = self.pix                                     # nothing changed
+            elif whole:
+                pixels = zlib.decompress(body[4:])
+                if len(pixels) != w * h * 3:
+                    raise wire.OutOfStep(f"frame {n}: wrong size for {w}x{h} RGB")
+                raw = mi._frame_buffer(len(pixels))
+                raw[:] = pixels
+            elif not body:
+                if self.pix is None or len(self.pix) != w * h * 3:
+                    raise wire.OutOfStep(f"frame {n}: no matching base")
+                raw = self.pix
             else: raw = mi._apply_frame_delta(f"{self.name}-{base}", w, h, bytes(body))
             if base not in (wire.NONE, self.have): raise wire.OutOfStep(f"frame {n} builds on {base}, here is {self.have}")
         except (wire.OutOfStep, ValueError, zlib.error) as e:
@@ -336,9 +493,9 @@ class Session:
 
     def _see(self):
         if self.held is None: return
-        from vllm import rt_frame_hints as hints
         f, raw = self.held; self.held = None
         if "image_grid_thw" not in f.item: return                                         # (pre-encoding is Qwen's: its vision tower in the engine's own process)
+        from vllm import rt_frame_hints as hints
         grid = f.item["image_grid_thw"].data.view(-1).tolist(); f.v = now(); hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
 
     def _say(self, t, t_mac, text): self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
@@ -384,7 +541,8 @@ class Session:
     def stamp(self, f):
         """When the screenshot was taken, counted from the moment the last action had been carried out on the Mac."""
         if f is None: return ""
-        at = f"The pointer is at {f.pointer[0] * self.units[0] // 999},{f.pointer[1] * self.units[1] // 999}." if f.pointer else ""
+        x, y = (f.pointer[0] * self.units[0] // 999, f.pointer[1] * self.units[1] // 999) if f.pointer else (0, 0)
+        at = (f"The pointer is at <｜point｜>[[{x},{y}]]<｜/point｜>." if self.ctx.format == "deepseek" else f"The pointer is at {x},{y}.") if f.pointer else ""
         if not self.timing or not self.need: return at
         if f.acted < self.need: return f"Taken before your last action was carried out. {at}".strip()
         if self.base[0] != self.need: self.base = (self.need, f.t)
@@ -436,9 +594,12 @@ class Session:
                     if c.turns[k].say: k += 1
                     else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut)); c.full_from = max(0, c.full_from - (k < c.full_from))
                 if c.length() <= self.full: break
-        if self.shots:                                                                       # only the newest screenshots in the prompt, the ones before collapsed (Inkling: with
-            k, cut = 0, len(c.turns)                                                         # every earlier screenshot full size it clicked a 40-px row off on 26% of aim-game
-            while cut > c.cut and k < self.shots - 1: cut -= 1; k += c.turns[cut].frame is not None      # clicks, with none 1%: 2026-12-21, inkling/out/replay_1221_222735_aim_hist)
+        if self.shots:
+            # A text-only follow-up still needs the newest screenshot.
+            k, cut = int(f is not None), len(c.turns)
+            while cut > c.cut and k < self.shots:
+                cut -= 1
+                k += c.turns[cut].frame is not None
             c.cut = cut
         t_turn = now()
         if self.o.get("ahead", True) and c.full_from == len(c.turns) and not self.shots: await self.ahead()
@@ -448,7 +609,7 @@ class Session:
                 if not t_first:
                     if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
                     t_first = now(); cached = getattr(out, "num_cached_tokens", None); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
-                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program((lambda t: ds_points(t) if c.format == "deepseek" else t)(c.lead + text if c.effort == "off" else text.partition(c.mark)[2]), out.finished, self.one)
+                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program((lambda t: ds_calls(t, out.finished) if getattr(c, "calls", False) else ds_points(re.sub(r"^«+", "«", t)) if c.format == "deepseek" else t)(c.lead + text if c.effort == "off" else text.partition(c.mark)[2]), out.finished, self.one)
                 act[2] = out.finished; self._send()
                 if self.stopped or ends: break
             await gen.aclose()
@@ -467,7 +628,11 @@ class Session:
         elif c.format == "inkling":                                                          # (as it was understood, in the template's own form; what follows the tail)
             a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]
             toks = c.enc((thought + "<|end_message|><|message_model|><|content_text|>" if c.effort != "off" else "") + a + "<|end_message|>") + [c.end]
-        elif act[3] != (ds_points(answer) if c.format == "deepseek" else answer) and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
+        elif getattr(c, "calls", False): toks = c.enc(ds_dsml(answer)) + [c.end]             # (its calls as its encoding writes them; its thinking dropped)
+        elif c.format == "deepseek":                                                         # (as it was understood: after the « the tail ends with, its points in its point format.
+            a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]     # With the tail's « and a second one in the history it wrote «« itself, 11 of 87 programs
+            toks = c.enc((thought + "</think>" if c.effort != "off" else "") + ds_history(a)) + [c.end]      # were refused for it; 2026-12-22)
+        elif act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"; evs = re.findall(r'(?:^|>)\s*([a-z]+)!((?:"[^"]*"|[^>»"])*)', body)
         draw = bool(evs) and all(n in DRAW for n, _ in evs)                                 # (drawings change nothing in the screenshots: no waiting for them)
@@ -518,10 +683,11 @@ class Session:
         async for _ in self._request(ids, at, 1): pass
 
     async def shrink_ahead(self):
-        """The history as it reads once its full screenshots are made small (every full_keep turns), read in the gaps between turns, 4 turns at a time:
-        the turn that makes them small then reads only what is new (it read all of them again first: 95-630 ms for Qwen4, 150-300 ms for Inkling).
-        Only while the gaps are longer than a reading takes (waiting for pages, scrolling): when the next frame is there at once (typing, clicking), a reading
-        in between delays that turn by more than it saves (on 2026-12-21, Inkling: 17 of 18 readings delayed a turn, 531 ms in all)."""
+        """Prepare the next small-image prefix in groups of four turns.
+
+        Use the trailing median gap and the measured prefill time to decide
+        whether to start another group. The foreground turn commits the cut.
+        """
         c = self.ctx; n = len(c.turns); full = sum(c.turns[i].small is not None for i in range(c.full_from, n))
         if not self.o.get("shrink_ahead", True) or self.shots or not full or self.said or self.fresh(self.latest): return     # (a frame is waiting: later; shots: the history's screenshots are collapsed anyway)
         if len(self.gaps) < 3 or sorted(self.gaps)[len(self.gaps) // 2] < self.prime_ms: return                 # only where the GPU would sit idle: else the next turn waits for it

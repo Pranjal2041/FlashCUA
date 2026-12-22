@@ -17,7 +17,10 @@ import wire
 ap = argparse.ArgumentParser(); ap.add_argument("files", nargs="+"); ap.add_argument("--variants", required=True); ap.add_argument("--n", type=int, default=4)
 ap.add_argument("--per", type=int, default=12, help="moments a session at most, spread evenly"); ap.add_argument("--out", default=None); ap.add_argument("--flight", type=int, default=6)
 ap.add_argument("--max-tokens", type=int, default=1500); a = ap.parse_args()
-V = json.loads(Path(a.variants).read_text()); out = open(a.out or HERE / f".run/replay_{time.strftime('%H%M%S')}.jsonl", "a")
+if min(a.per, a.n, a.flight, a.max_tokens) < 1:
+    ap.error("--per, --n, --flight and --max-tokens must be positive")
+run_dir = Path(os.getenv("LIVE_RUN", HERE / ".run"))
+V = json.loads(Path(a.variants).read_text()); out = open(a.out or run_dir / f"replay_{time.strftime('%H%M%S')}.jsonl", "a")
 
 
 def turns(d): return [e for e in d if isinstance(e, dict) and "text" in e and "thought" in e]
@@ -32,12 +35,14 @@ def moments(T, per):
         if e.get("frame") is not None and "jpg" not in e: return []                     # (not recorded with its screenshots)
         M.append((i, list(hist)))
         if kept(e): hist.append(i)
+    if per == 1: return M[:1]
     if len(M) > per: M = [M[round(k * (len(M) - 1) / (per - 1))] for k in range(per)]
     return M
 
 
-os.environ.setdefault("LIVE_KEY", (HERE / ".run/key").read_text().strip())
-net = wire.Net(str(HERE / "../.target/release/liblivenet.so")); link = net.connect((HERE / ".run/endpoint").read_text().strip())
+if not os.getenv("LIVE_KEY"):
+    os.environ["LIVE_KEY"] = (HERE / ".run/key").read_text().strip()
+net = wire.Net(str(Path(os.getenv("CARGO_TARGET_DIR", HERE.parent / ".target")) / "release/liblivenet.so")); link = net.connect((run_dir / "endpoint").read_text().strip())
 got, lock = {}, threading.Condition(); pongs = set()
 
 

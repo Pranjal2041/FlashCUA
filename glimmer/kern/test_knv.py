@@ -29,16 +29,17 @@ def pack_b(q, sc):  # [N, K/2], [N, K/16] -> [K/256][N/8 * 1024 + 2048]
     return torch.cat([a, b], -1)
 
 
-for N in (16, 64):
-    for S in (1, 4):
-        K = 256 * S
-        w = torch.randn(128, K, device=D); x = torch.randn(N, K, device=D) * torch.rand(N, 1, device=D) * 4
-        wq, ws, wv = nvfp4(w); xq, xs, xv = nvfp4(x)
-        st = torch.cat([pack_a(wq, ws), pack_b(xq, xs)], -1).contiguous()
-        out = torch.zeros(128, N, device=D)
-        r = lib.knv_run(ctypes.c_void_p(st.data_ptr()), S, ctypes.c_void_p(out.data_ptr()), N)
-        ref = wv @ xv.t()
-        err = ((out - ref).norm() / ref.norm()).item()
-        print(f"N={N:2d} K={K:4d} rc={r} rel err {err:.2e}  max |diff| {(out - ref).abs().max().item():.3e}  (|ref| max {ref.abs().max().item():.1f})", flush=True)
-        if err > 1e-3:
-            bad = ((out - ref).abs() > 1e-2 * ref.abs().max()).nonzero()[:8].tolist(); print("   wrong (row, col):", bad)
+if __name__ == "__main__":
+    for N in (16, 64):
+        for S in (1, 4):
+            K = 256 * S
+            w = torch.randn(128, K, device=D); x = torch.randn(N, K, device=D) * torch.rand(N, 1, device=D) * 4
+            wq, ws, wv = nvfp4(w); xq, xs, xv = nvfp4(x)
+            st = torch.cat([pack_a(wq, ws), pack_b(xq, xs)], -1).contiguous()
+            out = torch.zeros(128, N, device=D)
+            r = lib.knv_run(ctypes.c_void_p(st.data_ptr()), S, ctypes.c_void_p(out.data_ptr()), N)
+            ref = wv @ xv.t()
+            err = ((out - ref).norm() / ref.norm()).item()
+            print(f"N={N:2d} K={K:4d} rc={r} rel err {err:.2e}  max |diff| {(out - ref).abs().max().item():.3e}  (|ref| max {ref.abs().max().item():.1f})", flush=True)
+            if err > 1e-3:
+                bad = ((out - ref).abs() > 1e-2 * ref.abs().max()).nonzero()[:8].tolist(); print("   wrong (row, col):", bad)

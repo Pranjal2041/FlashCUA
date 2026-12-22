@@ -1,6 +1,6 @@
 #!/bin/bash
 # One task on the pretend desktop, with every prompt and picture the model got:  desklook.sh "<what to say>" [--nodock] ; pictures in .run/seen.png
-cd "$(dirname "$0")"; M=${MAC:-pranjal-mbp}; K=$(cat .run/key); E=$(cat .run/endpoint); O=${OPT:-}; [ -n "$O" ] && O=", $O"
+cd "$(dirname "$0")"; source ../tools/env.sh; M="${MAC:-${LIVE_TEST_MAC:?Set MAC to your ut host}}"; K=$(cat .run/key); E=$(cat .run/endpoint); O=${OPT:-}; [ -n "$O" ] && O=", $O"
 timeout 60 ut exec @$M "cd ~/live/mac; export LIVE_KEY=$K; L=.build/release/Live; (\$L desk $2 --seconds 14 > /tmp/desk.txt &); sleep 0.8; P=\$(grep -o '\"pid\":[0-9]*' /tmp/desk.txt | cut -d: -f2); \$L run --relay $E --window \$P --until-done --seconds ${SECONDS_:-4} --options '{\"dump\": true$O}' --log /tmp/run_desk.json --say '$1' > /dev/null; touch /tmp/desk.stop; sleep 0.4; cut -c1-130 /tmp/desk.txt" > .run/desk_events.txt; sleep 5
 python3 - <<'PY'
 import json,glob,os,base64,io

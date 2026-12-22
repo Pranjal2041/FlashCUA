@@ -1,7 +1,8 @@
 """The GPU side of the first token in a kernel trace: encoder pass, prefill pass (the largest kernels of each), idle gaps before and between."""
+from pathlib import Path
 import bisect, collections, gzip, json, re, statistics as st, sys
 run = sys.argv[1]
-ev = json.load(gzip.open(f"/data/user_data/pranjala/ultra_fast_vllm/q4/out/{run}/trace.json.gz"))["traceEvents"]
+ev = json.load(gzip.open(f"{Path(__file__).resolve().parent}/out/{run}/trace.json.gz"))["traceEvents"]
 def short(n):
     m = re.match(r"bmm_(\w+?)_Fp32.*?_t(\d+x\d+x\w+?)_", n)
     if m: return f"MoE bmm {m.group(1)} t{m.group(2)}"

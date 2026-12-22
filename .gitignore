@@ -1,6 +1,24 @@
-# Everything is ignored but the sources named here. vllm/ and the wt-* folders are repositories of their own.
+# Allow only source directories. Local checkouts, session data and credentials stay local.
 /*
 !/.gitignore
+!/.gitattributes
+!/README.md
+!/CONTRIBUTING.md
+!/tools/
+/tools/*
+!/tools/*.py
+!/tools/*.sh
+!/tools/overlays.json
+!/tools/requirements*.txt
+!/tests/
+/tests/*
+!/tests/*.py
+!/tests/*.sh
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/check.yml
 !/v0/
 /v0/.*
 !/v1/
@@ -17,6 +35,9 @@
 !/ril/*.sh
 !/ril/*.jinja
 !/ril/workload/
+!/ril/nettest/
+/ril/nettest/*
+!/ril/nettest/*.py
 !/pear_run/
 /pear_run/*
 !/pear_run/*.py
@@ -27,10 +48,13 @@
 !/kit/*.py
 !/kit/constraints.txt
 !/kit/megakernel/
+!/kit/VLLM_BASE
+!/kit/*.patch
+!/kit/rt_bench/
 __pycache__/
 *.pyc
 *.log
-# live v1: the real-time server and the Mac client (git tag live-v1)
+# Live server and Mac client
 !/live/
 /live/*
 !/live/*.py
@@ -48,20 +72,75 @@ __pycache__/
 !/live/evals/
 !/asr/
 /asr/*
+!/asr/*.py
+!/asr/*.sh
 !/asr/x2/
 /asr/x2/*
 !/asr/x2/*.py
-# Muse Glimmer 1.5 on a B300: the server, its kernels, and the vLLM changes (wt-glimmer, branch glimmer) as a patch on VLLM_BASE
+# Glimmer and its vLLM changes on VLLM_BASE
 !/glimmer/
 /glimmer/*
 !/glimmer/*.py
 !/glimmer/vllm.patch
 !/glimmer/VLLM_BASE
 !/glimmer/kern/
-# Inkling 2 Small on two B300s (LIVE_MODEL=inkling), its replays, and the comparisons with Tinker and stock vLLM (live tag live-v3)
+# Inkling 2 Small, replay, Tinker and stock vLLM comparisons
 !/inkling/
 /inkling/*
 !/inkling/*.py
 !/inkling/tinker/
 /inkling/tinker/*
 !/inkling/tinker/*.py
+!/deepseek/
+/deepseek/*
+!/deepseek/*.py
+!/deepseek/*.sh
+!/megakernel/
+/megakernel/*
+!/megakernel/*.cu
+!/megakernel/*.py
+!/megakernel/*.sh
+!/megakernel/shapes_4b_step.txt
+!/megakernel/qwen35_4b_shapes.json
+!/modal_run/
+/modal_run/*
+!/modal_run/*.py
+
+# Generated runs and local credentials, including in otherwise tracked folders.
+**/.run/
+**/.run_*/
+**/.dev/
+**/.build/
+**/.venv/
+**/out/
+**/target/
+**/__pycache__/
+*.py[cod]
+*.log
+*.swp
+.DS_Store
+.env
+.env.*
+*.env
+!/kit/rt_bench/presets/*.env
+!/pear_run/pear/scripts/install/versions.env
+*.pem
+*.p12
+*.pfx
+*.key
+.key
+.endpoint
+endpoint.json
+credentials.json
+id_rsa*
+id_ed25519*
+*.safetensors
+*.pt
+*.pkl
+*.tar
+*.tar.gz
+*.whl
+*.dylib
+*.so
+*.o
+*.a

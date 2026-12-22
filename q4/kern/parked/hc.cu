@@ -43,10 +43,10 @@ __global__ void __launch_bounds__(256, 1) hc_small(const __grid_constant__ Args 
     mbar_init(&sm.ba, 1); mbar_init(&sm.bb, 1); mbar_init(&sm.ca, 1); mbar_init(&sm.cb, 1);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     mbar_expect(&sm.ba, sizeof(sm.wa));
-    bulk_load(sm.wa, a.w_down + (size_t)cta * KA * 128, sizeof(sm.wa), &sm.ba);
+    bulk_load(sm.wa, a.w_down + (size_t)cta * KA * 128, sizeof(sm.wa), &sm.ba, evict_normal());
     if (phase_b) {
       mbar_expect(&sm.bb, sizeof(sm.wb));
-      bulk_load(sm.wb, a.w_up + (size_t)j * R * 128, sizeof(sm.wb), &sm.bb);
+      bulk_load(sm.wb, a.w_up + (size_t)j * R * 128, sizeof(sm.wb), &sm.bb, evict_normal());
     }
   }
   if (warp == 1) for (int i = lane; i < (int)sizeof(sm.xa) / 16; i += 32) reinterpret_cast<uint4*>(sm.xa)[i] = make_uint4(0, 0, 0, 0);
@@ -161,7 +161,10 @@ __global__ void __launch_bounds__(256, 1) hc_small(const __grid_constant__ Args 
       __syncwarp();
       if (elect()) {
 #pragma unroll 8
-        for (int q = 0; q < steps; q++) tc_mma(tm, desc_a(sa(w) + q * A_STEP), desc_b(sa(x) + q * B_STEP), q > 0);
+        for (int q = 0; q < steps; q++) {
+          // Both BF16 operands come from shared memory. elect() chose the issuing lane.
+          tc_mma<KBF, false>(tm, 0, desc_a(sa(w) + q * A_STEP), desc_b(sa(x) + q * B_STEP), 0, 0, q > 0, 1);
+        }
         tc_commit(done);
       }
     }

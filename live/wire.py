@@ -2,6 +2,7 @@
 import ctypes as C
 import json
 import struct
+import threading
 import zlib
 
 # up
@@ -30,7 +31,17 @@ class Film:
     def apply(self, body, prev, w, h, out):
         """body: "H265", alone, tile size, number (u16), changed tiles (bits), stream. `out`: w*h*3 bytes to fill. -> the rows (of 768 bytes) that changed"""
         import numpy as np
-        T = body[5]; n = body[6] | body[7] << 8; th, tw = h // T, w // T; k = 8 + (th * tw + 7) // 8; m = np.unpackbits(np.frombuffer(body, np.uint8, k - 8, 8), bitorder="little")[: th * tw].astype(bool).reshape(th, tw)
+        if len(body) < 8:
+            raise OutOfStep("incomplete video header")
+        T = body[5]
+        if not T or w % T or h % T:
+            raise OutOfStep("video tiles do not cover the frame")
+        n = body[6] | body[7] << 8
+        th, tw = h // T, w // T
+        k = 8 + (th * tw + 7) // 8
+        if len(body) <= k:
+            raise OutOfStep("incomplete video payload")
+        m = np.unpackbits(np.frombuffer(body, np.uint8, k - 8, 8), bitorder="little")[: th * tw].astype(bool).reshape(th, tw)
         if n != self.next: raise OutOfStep(f"picture {n} came, {self.next} was due")
         self.next = (n + 1) & 0xFFFF
         try: f = self.c.decode(self.av.Packet(bytes(body[k:])))
@@ -83,15 +94,46 @@ class Net:
 
 
 class Link:
-    def __init__(self, l, p): self.l, self.p, self.buf, self.info = l, p, C.create_string_buffer(8 << 20), l.ln_recv.argtypes[4]._type_()   # (the type the library was bound with: this file may have been reloaded)
-    def send(self, kind, data): return self.l.ln_send(self.p, kind, bytes(data), len(data))
-    def waiting(self): return self.l.ln_waiting(self.p)
-    def rtt(self): return self.l.ln_rtt_us(self.p) / 1e3
+    def __init__(self, l, p):
+        self.l, self.p = l, p
+        self.buf = C.create_string_buffer(8 << 20)
+        # wire.py may have been reloaded since the library was bound.
+        self.info = l.ln_recv.argtypes[4]._type_()
+        # ctypes releases the GIL during each call. Closing must wait for
+        # outstanding calls, while sends must be able to run during a receive.
+        self._sending = threading.Lock()
+        self._receiving = threading.Lock()
+
+    def _ptr(self):
+        if self.p is None:
+            raise ConnectionError("closed")
+        return self.p
+
+    def send(self, kind, data):
+        with self._sending:
+            return self.l.ln_send(self._ptr(), kind, bytes(data), len(data))
+
+    def waiting(self):
+        with self._sending:
+            return self.l.ln_waiting(self._ptr())
+
+    def rtt(self):
+        with self._sending:
+            return self.l.ln_rtt_us(self._ptr()) / 1e3
 
     def recv(self, ms):
-        """(kind, bytes), None if nothing came, ConnectionError once closed. One thread only."""
-        r = self.l.ln_recv(self.p, self.buf, len(self.buf), int(ms * 1e3), C.byref(self.info))
-        if r == -1: raise ConnectionError("closed")
-        return (self.info.kind, self.buf.raw[:0] + C.string_at(self.buf, self.info.len)) if r == 1 else None
+        """(kind, bytes), None if nothing came, ConnectionError once closed."""
+        with self._receiving:
+            r = self.l.ln_recv(self._ptr(), self.buf, len(self.buf), int(ms * 1e3), C.byref(self.info))
+            if r == -1:
+                raise ConnectionError("closed")
+            if r == 1:
+                # buf.raw copies the full 8 MiB even for a single control byte.
+                return self.info.kind, C.string_at(self.buf, self.info.len)
+            return None
 
-    def close(self): self.l.ln_close(self.p)
+    def close(self):
+        with self._receiving, self._sending:
+            if self.p is not None:
+                self.l.ln_close(self.p)
+                self.p = None

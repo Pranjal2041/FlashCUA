@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "vllm" / "rt_bench"))
+sys.path.insert(0, str(HERE.parent / "kit" / "rt_bench"))
 RUNS = HERE / "out" / "runs"
 GPU_KEYS = {"gpu_enc", "gpu_fwd", "gpu_smp"}
 FRAME = re.compile(r"«(.*?)»", re.S)

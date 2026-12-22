@@ -1,8 +1,9 @@
 """How many tokens of the replies (recorded and generated) a smaller draft vocabulary covers."""
+from pathlib import Path
 import collections, glob, json, sys
 from tokenizers import Tokenizer
 T = Tokenizer.from_file(sys.argv[1]); V = T.get_vocab_size(); text = {"recorded": set(), "generated": set()}
-for f in glob.glob("/data/user_data/pranjala/ultra_fast_vllm/q4/out/*/client.json"):
+for f in glob.glob(f"{Path(__file__).resolve().parent}/out/*/client.json"):
     for r in json.load(open(f))["requests"]:
         if r.get("recorded_reply"): text["recorded"].add(r["recorded_reply"])
         if r.get("reply"): text["generated"].add(r["reply"])

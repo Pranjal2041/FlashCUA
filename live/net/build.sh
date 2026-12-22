@@ -1,4 +1,14 @@
-#!/bin/bash
-# Builds the library and the test tool; the toolchain is the project's own (.rustup, .cargo).
-cd "$(dirname "$0")" && R=$(cd ../.. && pwd); export RUSTUP_HOME=$R/.rustup CARGO_HOME=$R/.cargo CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$R/.target}
-PATH=$(ls -d $RUSTUP_HOME/toolchains/*/bin):$PATH cargo build --release "$@"
+#!/usr/bin/env bash
+# Build the Linux server library and CLI. The Mac build uses SwiftPM and Cargo directly.
+set -euo pipefail
+cd "$(dirname "$0")"
+root="$(cd ../.. && pwd)"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/.target}"
+# Preserve the project-local toolchain on machines that have it.
+for bin in "$root"/.rustup/toolchains/stable-*/bin; do
+    if [[ -x "$bin/cargo" && -x "$bin/rustc" ]]; then
+        export RUSTUP_HOME="$root/.rustup" CARGO_HOME="$root/.cargo" PATH="$bin:$PATH"
+        break
+    fi
+done
+exec cargo build --release --locked "$@"

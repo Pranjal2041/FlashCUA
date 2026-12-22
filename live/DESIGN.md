@@ -1,4 +1,9 @@
-# Live computer use: design (2026-12-16; built 2026-12-17, see README.md)
+# Live computer use design notes, December 2026
+
+> Historical notes from the initial Qwen prototype. They mix plans, observations
+> and early measurements. The [current guide](README.md) describes the shipped
+> profiles, controls, and data handling. The numbers below apply to the recorded
+> experiments only.
 
 Two programs and one connection. The Mac app sees, hears and acts. The server on the Modal B300 decides. All waiting logic lives on the server,
 next to the model, so nothing in the loop ever needs an extra trip over the network.
@@ -11,7 +16,7 @@ next to the model, so nothing in the loop ever needs an extra trip over the netw
     online RIL parser -> mouse, keyboard   <==tokens==      |
                                                         vLLM (v2, starts as a copy of v1)
 
-## Rules (the user's, 2026-12-16)
+## Original design goals, 2026-12-16
 1. A frame every 100 ms. V runs on each one, whatever else the GPU is doing.
 2. P starts when its V, the previous A and any sentence are done. It takes the newest encoded frame.
 3. A is streamed. The Mac runs each piece as soon as it is complete.

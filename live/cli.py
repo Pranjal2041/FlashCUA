@@ -119,7 +119,7 @@ class Run:
 
     def open(self, relay, options):
         """Connect and have the session set up (before the task, if there is time: nothing here needs the desktop). True once the server has answered."""
-        lib = os.environ.get("LIVENET_LIB") or str(ROOT / ".target/release/liblivenet.so")
+        lib = os.environ.get("LIVENET_LIB") or str(Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")) / "release/liblivenet.so")
         self.log("open", relay=relay, options=options, wall=self.wall0)
         try: self.link = wire.Net(lib).connect(relay)
         except ConnectionError as e: self.finish("no server", str(e)); return False
@@ -228,23 +228,24 @@ def report(out, r):
         rows.append(f"<tr class='{'q' if quiet else ''}'><td>{n}</td><td>{((tf or 0) - said) / 1e3:.2f}</td><td>{shot(f, n)}</td><td>{th}<pre>{html.escape(e['text'])}</pre>"
                     + "".join(f"<div class=err>{html.escape(x)}</div>" for x in errors.get(n, [])) + f"</td><td class=st>{st}</td><td>{lat}</td><td>{done}</td><td>{tk}</td></tr>")
     ok = r.get("status") == "done"
-    (out / "index.html").write_text(f"""<!doctype html><meta charset=utf-8><title>{html.escape(r.get('task', '')[:80])}</title><style>
-body{{font:13px system-ui;margin:20px;background:#111;color:#ddd}} h1{{font-size:17px}} table{{border-collapse:collapse;width:100%}} td,th{{border-bottom:1px solid #333;padding:6px;vertical-align:top;text-align:left}}
-img{{width:320px;border-radius:4px;display:block}} .s{{position:relative;display:inline-block}} .m{{position:absolute;width:12px;height:12px;margin:-7px 0 0 -7px;border:2px solid #f33;border-radius:50%;box-shadow:0 0 0 1px #fff}} pre{{white-space:pre-wrap;margin:0;font:12px ui-monospace}} .q{{opacity:.45}} .err{{color:#f80}} .st{{font:11px ui-monospace;color:#9a9}}
+    (out / "index.html").write_text(f"""<!doctype html><meta charset=utf-8><title>{html.escape(r.get('task', '')[:80])}</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{{font:13px system-ui;margin:20px;background:#111;color:#ddd}} label{{display:inline-flex;align-items:center;white-space:nowrap;gap:3px}} pre,.st{{overflow-wrap:anywhere}} h1{{font-size:17px}} table{{border-collapse:collapse;width:100%}} td,th{{border-bottom:1px solid #333;padding:6px;vertical-align:top;text-align:left}}
+img{{width:320px;border-radius:4px;display:block}} .s{{position:relative;display:inline-block}} .m{{position:absolute;width:12px;height:12px;transform:translate(-50%,-50%);border:2px solid #f33;border-radius:50%;box-shadow:0 0 0 1px #fff}} pre{{white-space:pre-wrap;margin:0;font:12px ui-monospace}} .q{{opacity:.45}} .err{{color:#f80}} .st{{font:11px ui-monospace;color:#9a9}}
 summary{{color:#888;cursor:pointer;font-size:11px}} .b{{display:inline-block;padding:2px 8px;border-radius:9px;background:{'#164' if ok else '#633'}}} a{{color:#8bf}} .hide-q .q{{display:none}}</style>
 <h1>{html.escape(r.get('task', ''))}</h1>
 <p><span class=b>{html.escape(r.get('status', '?'))}</span> {html.escape(r.get('text') or '')}</p>
 <p>{r.get('seconds')} s · {len(rows)} actions · {r.get('steps')} steps · {r.get('errors')} errors · {r.get('frames')} pictures sent ({r.get('changed')} changed, {r.get('bytes', 0) / 1e6:.1f} MB, {r.get('skipped')} skipped)
  · round trip {r.get('rtt') or 0:.1f} ms · screen {r.get('screen')} sent as {r.get('size')} · <a href=final.png>final screen</a> · <a href=events.jsonl>events.jsonl</a> · <a href=run.json>run.json</a>
  · <label><input type=checkbox onchange="document.body.classList.toggle('hide-q',this.checked)"> hide noop!</label></p>
-<table><tr><th>#</th><th>s after the task</th><th>the screen it answered</th><th>what it wrote</th><th>steps carried out</th><th>ms to first / last token</th><th>ms to done</th><th>prompt / generated tokens</th></tr>
+<p>Frame time is relative to sending the task. Action times start at frame capture and include the network.</p>
+<table><tr><th>#</th><th>Frame (s)</th><th>Screen</th><th>Response</th><th>Steps carried out</th><th>First / final update (ms)</th><th>Completed (ms)</th><th>Prompt / generated tokens</th></tr>
 {''.join(rows)}</table>""")
 
 
 # ---- commands
 def endpoint(a):
     if a.relay: return a.relay
-    p = HERE / ".run/endpoint"
+    p = Path(os.getenv("LIVE_RUN", HERE / ".run")) / "endpoint"
     if p.exists(): return p.read_text().strip()
     sys.exit("no server: give --relay, or start one with live/serve.sh")
 

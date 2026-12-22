@@ -3,7 +3,7 @@
 import bisect, json, statistics as st, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "vllm" / "rt_bench"))
+sys.path.insert(0, str(HERE.parent / "kit" / "rt_bench"))
 import build_dashboard as b
 NAMES = ["api.http_recv_body", "api.json_parse_validate", "api.media_dispatch", "api.frame_delta", "api.image_decode", "api.chat_template",
          "api.tokenize", "api.await_media", "api.process_for_engine", "mm.fast_image_preprocess", "mm.apply_prompt_updates",

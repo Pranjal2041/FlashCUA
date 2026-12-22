@@ -1,6 +1,7 @@
 """GPU time of the vision encoder and the prefill by screenshot size, from res_sweep.py's requests and the server's event log.   python3 q4/res_table.py <run> [<run>]"""
+from pathlib import Path
 import glob, json, os, statistics as st, sys
-O = "/data/user_data/pranjala/ultra_fast_vllm/q4/out/"; per = {}; odd = []
+O = f"{Path(__file__).resolve().parent}/out/"; per = {}; odd = []
 for run in sys.argv[1:]:
     R = json.load(open(O + run + "/sweep.json")); E = []
     for f in glob.glob(O + run + "/events.*.jsonl"):

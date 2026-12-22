@@ -10,7 +10,7 @@ are held out. Writes <out>/seqs.jsonl (text with an image placeholder, image nam
 import argparse, json, os, random, re, tarfile
 from tokenizers import Tokenizer
 
-D = "/scratch/pranjala/gym-ril-rl-20261017/sft-thinking-ril-27b-20261118"
+D = os.environ.get("RIL_DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 THINK = re.compile(r"(<\|im_start\|>assistant\n<think>\n)(.*?)(\n</think>\n\n)", re.S)
 GEN = "<|im_start|>assistant\n<think>\n"
 PAD = "<|image_pad|>"

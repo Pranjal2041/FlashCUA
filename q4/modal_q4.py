@@ -1,7 +1,7 @@
 """Qwen4-35B-A3B on a Modal B300: the recorded RIL episodes replayed against one server configuration each.
 
 Q4_ONLY=a,b modal run q4/modal_q4.py     results in q4/out/<name>/
-Files of wt-qwen4/ that differ from the nightly's commit are laid over the installed package.
+Applies the pinned Python overlay from live/vllm.patch.
 """
 import io
 import json
@@ -40,9 +40,12 @@ if modal.is_local():
     image = image.add_local_file(str(HERE / "probe.py"), "/ril/probe.py")
     image = image.add_local_file(str(HERE / "res_sweep.py"), "/ril/res_sweep.py")
     image = image.add_local_dir(str(HERE / "kern"), "/kern", ignore=["__pycache__", "old", "bench", "*.log"])
-    git = lambda *a: subprocess.run(["git", "-C", str(ROOT / "wt-qwen4"), *a], capture_output=True, text=True, check=True).stdout.split()
-    for f in sorted({*git("diff", "--name-only", "--diff-filter=d", COMMIT, "--", "vllm"), *git("ls-files", "--others", "--exclude-standard", "--", "vllm")}):
-        image = image.add_local_file(str(ROOT / "wt-qwen4" / f), f"/patch/{f}")
+    import sys
+    sys.path.insert(0, str(ROOT.resolve()))
+    from tools.prepare import overlay
+    if COMMIT != (ROOT / "live/VLLM_BASE").read_text().strip():
+        raise ValueError("vLLM wheel and patch revisions disagree")
+    image = image.add_local_dir(str(overlay("live") / "vllm"), "/patch/vllm")
 app = modal.App("rt-q4", image=image)
 models = modal.Volume.from_name("rt-vllm-models")
 

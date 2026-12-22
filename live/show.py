@@ -1,5 +1,6 @@
+from pathlib import Path
 import json,sys
-for r in json.load(open("/data/user_data/pranjala/ultra_fast_vllm/live/.run/deskbench.json")):
+for r in json.load(open(f"{Path(__file__).resolve().parent}/.run/deskbench.json")):
     T=r["texts"]; k=[]
     for t in T:
         if k and k[-1][0]==t: k[-1][1]+=1

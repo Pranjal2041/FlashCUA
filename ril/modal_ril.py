@@ -37,16 +37,13 @@ image = (
     .add_local_file(str(HERE / "overlay_mtp.py"), "/ril/overlay_mtp.py")
     .add_local_file(str(HERE / "kernel_times.py"), "/ril/kernel_times.py")
 )
-# Server files changed since the kit image was built (pure Python): mounted, and copied over the image's tree when a
-# job starts. The list is the working tree's difference (committed or not) from 9595499, the commit the image was built from.
+# The kit image contains 9595499. Mount the same Python updates as v0 serving.
 if modal.is_local():
-    _git = lambda *a: subprocess.run(["git", "-C", str(HERE.parent / "vllm"), *a], capture_output=True, text=True, check=True).stdout.splitlines()
-    _changed = ["   " + f for f in (*_git("diff", "--name-only", "--diff-filter=d", "9595499", "--", "vllm"),
-                                    *_git("ls-files", "--others", "--exclude-standard", "--", "vllm"))]
-    for _line in _changed:
-        _rel = _line[3:].strip()
-        if _rel.endswith(".py"):
-            image = image.add_local_file(str(HERE.parent / "vllm" / _rel), f"/ril/patch/{_rel}")
+    import sys
+    sys.path.insert(0, str(HERE.resolve().parent))
+    from tools.prepare import overlay
+    _delta = overlay("v0") / "vllm"
+    image = image.add_local_dir(str(_delta), "/ril/patch/vllm")
 # PEAR's decode megakernel (mit-han-lab/pear, Apache-2.0, with our 148-SM fixes) on our vLLM branch: its sources beside
 # the kit, its CUDA extensions compiled on a CPU machine for the B300's architecture
 MK_ENV = {"TORCH_EXTENSIONS_DIR": "/opt/pear_ext", "CUDA_HOME": f"{WORK}/.venv/lib/python3.12/site-packages/nvidia/cu13"}
@@ -67,9 +64,7 @@ mk_image = (
 if modal.is_local():
     for _l, _r in (("workload", "/ril/workload"),): mk_image = mk_image.add_local_dir(str(HERE / _l), _r)
     for _f in ("ril_replay.py", "passthrough.jinja", "frame_codec.py", "overlay_mtp.py", "kernel_times.py"): mk_image = mk_image.add_local_file(str(HERE / _f), f"/ril/{_f}")
-    for _line in _changed:
-        _rel = _line[3:].strip()
-        if _rel.endswith(".py"): mk_image = mk_image.add_local_file(str(HERE.parent / "vllm" / _rel), f"/ril/patch/{_rel}")
+    mk_image = mk_image.add_local_dir(str(_delta), "/ril/patch/vllm")
 app = modal.App("rt-ril", image=image)
 models = modal.Volume.from_name("rt-vllm-models")
 

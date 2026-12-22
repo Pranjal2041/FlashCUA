@@ -1,5 +1,6 @@
+from pathlib import Path
 import sys, torch
-sys.path.insert(0, "/data/user_data/pranjala/ultra_fast_vllm/ril"); torch.set_num_threads(4); torch.manual_seed(0)
+sys.path.insert(0, str(Path(__file__).resolve().parent)); torch.set_num_threads(4); torch.manual_seed(0)
 import train_dflash2 as T
 T.WIN = 12
 c = dict(hidden_size=64, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2, head_dim=16, num_hidden_layers=2, vocab_size=50, dflash_config=dict(selector_rank=8, target_layer_ids=[0, 1]))

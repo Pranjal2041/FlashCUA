@@ -34,7 +34,6 @@ def main():
 
 
 """Tile shapes of the fused conv + prep kernel, timed on a B300 (outputs compared with the shipped shape)."""
-import torch
 from vllm.triton_utils import triton
 from vllm.model_executor.layers.mamba.ops import fused_conv_post_conv as M
 def main2():

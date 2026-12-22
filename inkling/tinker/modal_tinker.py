@@ -1,5 +1,5 @@
 """The live server with Tinker as its engine, on a Modal CPU container (no GPU): the Mac app connects as always (~/live/endpoint.json).
-   MAC=pranjal-mbp TINKER_API_KEY=... LIVE_KEY=... modal run inkling/tinker/modal_tinker.py [--hours 2] [--idle 30] [--sizes '[[1920,1088]]']"""
+   MAC=my-mac TINKER_API_KEY=... LIVE_KEY=... modal run inkling/tinker/modal_tinker.py [--hours 2] [--idle 30] [--sizes '[[1920,1088]]']"""
 import json
 import os
 import subprocess
@@ -12,15 +12,21 @@ import modal
 HERE = Path(__file__).parent
 if modal.is_local():
     ROOT = HERE.parent.parent
-    os.environ["V1_SRC"], os.environ["V1_ROOT"] = str(ROOT / "live/.build/src"), str(ROOT)
+    sys.path.insert(0, str(ROOT.resolve()))
+    from tools.prepare import set_live_source
+    set_live_source()
 sys.path[:0] = [str(HERE.parent), str(HERE.parent.parent / "v1")] if modal.is_local() else ["/ilive", "/v1"]
 import live_i as v1                                               # the live server's image (vLLM with branch `live`, for the frame store session.py uses)
 
 image = v1.image
 if modal.is_local():
     image = (image.add_local_file(str(ROOT / "inkling/live_i.py"), "/ilive/live_i.py")
-             .add_local_dir(str(ROOT / "live"), "/live", ignore=["net/**", ".build/**", "mac/**", "out/**", "__pycache__/**", ".run/**", "evals/**"])
-             .add_local_file(str(ROOT / ".target/release/liblivenet.so"), "/livenet.so")
+             .add_local_file(str(ROOT / "live/server.py"), "/live/server.py")
+             .add_local_file(str(ROOT / "live/session.py"), "/live/session.py")
+             .add_local_file(str(ROOT / "live/wire.py"), "/live/wire.py")
+             .add_local_file(str(ROOT / "live/ears.py"), "/live/ears.py")
+             .add_local_file(str(ROOT / "live/prompt.txt"), "/live/prompt.txt")
+             .add_local_file(str(Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")) / "release/liblivenet.so"), "/livenet.so")
              .add_local_file(str(HERE / "engine.py"), "/itk/engine.py").add_local_file(str(HERE / "serve_tinker.py"), "/itk/serve_tinker.py"))
 app = modal.App("rt-live-tinker", image=image)
 MODEL_DIR = "/models/hf/thinkingmachines__Inkling-2-Small"
@@ -40,7 +46,7 @@ def server(options: dict, hours: float, idle: float):
             time.sleep(.5)
             if p.poll() is not None: yield dict(error="the server died:\n" + tail(60)); return
             if not seen and (run / "ready").exists(): seen = True; yield dict(ready=relay, log=tail(12))
-            for f in sorted(run.glob("session*.json"))[sent:]: sent += 1; time.sleep(.6); yield dict(session=json.loads(f.read_text()), log=tail(8))
+            for f in sorted(run.glob("session*.json"))[sent:]: sent += 1; yield dict(session=json.loads(f.read_text()), log=tail(8))
             used = run / "active"
             if seen and idle and time.time() - max(x.stat().st_mtime for x in (used, run / "ready") if x.exists()) > idle * 60: yield dict(log=f"nobody connected for {idle:g} minutes"); break
         p.terminate(); yield dict(stopped=True)
@@ -48,13 +54,18 @@ def server(options: dict, hours: float, idle: float):
 
 @app.local_entrypoint()
 def serve(hours: float = 2.0, idle: float = 30.0, sizes: str = "[[1920, 1088]]"):
+    sys.path.insert(0, str(HERE.resolve().parents[1]))
+    from tools.live_control import save_session, tell_mac
+    if not (os.environ.get("MAC") and os.environ.get("LIVE_KEY")):
+        raise ValueError("Set MAC and LIVE_KEY before launching")
     d = HERE / ".run"; d.mkdir(exist_ok=True); t0 = time.time(); say = lambda s: print(f"[{time.time() - t0:5.0f} s] {s}", flush=True)
     for m in server.remote_gen({"sizes": json.loads(sizes)}, hours, idle):
         if "ready" in m:
-            mac = os.environ["MAC"]; f = d / "endpoint.json"; f.touch(mode=0o600); f.write_text(json.dumps(dict(relay=m["ready"], key=os.environ["LIVE_KEY"])))
-            home = subprocess.run(["ut", "exec", f"@{mac}", "echo $HOME"], capture_output=True, text=True).stdout.strip()
-            subprocess.run(["ut", "cp", str(f), f"{mac}:{home}/live/endpoint.json"], capture_output=True); say(f"ready, endpoint {m['ready']} written to the Mac\n{m['log']}")
-        elif "session" in m: f = d / f"session_{time.strftime('%H%M%S')}.json"; f.write_text(json.dumps(m["session"])); say(f"session saved: {f}\n{m['log']}")
+            tell_mac(m["ready"], folder=d, asr="0")
+            say(f"ready, endpoint {m['ready']} written to the Mac\n{m['log']}")
+        elif "session" in m:
+            f = save_session(d, m["session"], None)
+            say(f"session saved: {f}\n{m['log']}")
         elif "error" in m: raise SystemExit(m["error"])
         elif "stopped" in m: say("stopped"); return
         elif "log" in m: say("log\n" + m["log"])

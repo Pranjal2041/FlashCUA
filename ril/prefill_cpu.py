@@ -1,6 +1,7 @@
 """Ordinary steps: CPU launch time against GPU time of the prefill pass, and what surrounds it."""
+from pathlib import Path
 import glob, json, os, statistics as st, sys
-R = "/data/user_data/pranjala/ultra_fast_vllm/ril/out/runs/"
+R = f"{Path(__file__).resolve().parent}/out/runs/"
 for run in sys.argv[1:]:
     f = max(glob.glob(R + run + "/events.*.jsonl"), key=lambda p: (os.path.getsize(p) > 3e6, os.path.getmtime(p)))
     ev = [e for e in map(json.loads, open(f)) if "t0" in e and "n" in e]; ev.sort(key=lambda e: e["t0"])

@@ -1,5 +1,6 @@
+from pathlib import Path
 import sys, types, torch
-sys.path.insert(0, "/data/user_data/pranjala/ultra_fast_vllm/ril")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 torch.set_num_threads(4); torch.manual_seed(0)
 import train_mtp as T
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig

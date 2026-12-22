@@ -1,5 +1,6 @@
+from pathlib import Path
 import torch
-R = "/data/user_data/pranjala/ultra_fast_vllm/ril/out/runs/mk_dbg2/"
+R = f"{Path(__file__).resolve().parent}/out/runs/mk_dbg2/"
 L = lambda n: torch.load(R + n, weights_only=False)
 v, m = L("dbg_vllm_1.pt"), L("dbg_mk_1.pt")
 for j, (a, b) in enumerate(zip(v["aux"], m["aux"])):

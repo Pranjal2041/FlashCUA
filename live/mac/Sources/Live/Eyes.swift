@@ -7,7 +7,7 @@ import ScreenCaptureKit
 final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
     nonisolated(unsafe) static var w = 1280, h = 736                 // the size of the pictures sent, the whole screen squeezed to it; --size / defaults "size" WxH, multiples of 32
     static let tile = 32
-    static func use(_ s: String?) { let x = (s ?? "").split(separator: "x").compactMap { Int($0) }; if x.count == 2, x[0] % 32 == 0, x[1] % 32 == 0 { w = x[0]; h = x[1] } }
+    static func use(_ s: String?) { let x = (s ?? "").split(separator: "x").compactMap { Int($0) }; if x.count == 2, x.allSatisfy({ (32...65504).contains($0) && $0 % tile == 0 }) { w = x[0]; h = x[1] } }
     private var stream: SCStream?, newest: CVPixelBuffer?, shownAt = 0.0
     private let lock = NSLock(), q = DispatchQueue(label: "eyes", qos: .userInteractive)
     var exactOnly = false, fps = 60
@@ -15,7 +15,6 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
     var truth: String?, count = 0
     private func keep(_ p: CVPixelBuffer) { guard let truth else { return }; let i = CIImage(cvPixelBuffer: p), n = count; count += 1; try? CIContext().writeJPEGRepresentation(of: i, to: URL(fileURLWithPath: "\(truth)/\(n).jpg"), colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85]) }
     private var prev = [UInt8](repeating: 0, count: w * h * 4), have = false
-    var rate: () -> Double = { 1e9 }          // what the link carries, bit/s
     private var video: Video?, alone = true   // H.265 for large changes; `alone`: the next one must not refer to an earlier one
     /// For a new connection: the other side knows nothing yet.
     func forget() { lock.lock(); again = true; lock.unlock() }
@@ -23,34 +22,71 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var came = 0                 // pictures so far
     private(set) var area = CGRect.zero       // in global points, what the picture shows
 
-    private func wanted() { lock.lock(); open = true; lock.unlock() }
+    // A pause or display change can arrive while either ScreenCaptureKit call
+    // is suspended. Only the current start may publish a frame or its geometry.
+    private var captureID = 0
+    private func begin() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        captureID += 1
+        return captureID
+    }
+    private func install(_ source: SCStream, in frame: CGRect, for id: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard id == captureID else { return false }
+        stream = source
+        area = frame
+        open = true
+        return true
+    }
+    private func current(_ source: SCStream) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stream === source
+    }
     func start(window pid: pid_t?) async throws {
-        wanted()
+        let id = begin()
+        let frame: CGRect
         let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false); let filter: SCContentFilter
         if let pid {
             guard let win = c.windows.filter({ $0.owningApplication?.processID == pid && $0.frame.width > 200 }).max(by: { $0.frame.width < $1.frame.width }) else { throw NSError(domain: "no window of that process", code: 1) }
-            filter = SCContentFilter(desktopIndependentWindow: win); area = win.frame
+            filter = SCContentFilter(desktopIndependentWindow: win); frame = win.frame
         } else {
             let main = CGMainDisplayID(); guard let d = c.displays.first(where: { $0.displayID == main }) ?? c.displays.first else { throw NSError(domain: "no display", code: 1) }
-            filter = SCContentFilter(display: d, excludingApplications: c.applications.filter { $0.processID == getpid() }, exceptingWindows: []); area = d.frame
+            filter = SCContentFilter(display: d, excludingApplications: c.applications.filter { $0.processID == getpid() }, exceptingWindows: []); frame = d.frame
         }
         let s = SCStreamConfiguration(); s.width = Eyes.w; s.height = Eyes.h; s.scalesToFit = true; s.preservesAspectRatio = false; s.pixelFormat = kCVPixelFormatType_32BGRA; s.colorSpaceName = CGColorSpace.sRGB
         s.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps)); s.queueDepth = 4; s.showsCursor = Eyes.agent == nil; s.ignoreShadowsSingleWindow = true; s.capturesAudio = false
-        let st = SCStream(filter: filter, configuration: s, delegate: self); try st.addStreamOutput(self, type: .screen, sampleHandlerQueue: q); try await st.startCapture(); stream = st
+        let st = SCStream(filter: filter, configuration: s, delegate: self)
+        try st.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
+        guard install(st, in: frame, for: id) else { throw CancellationError() }
+        try await st.startCapture()
+        if !current(st) {
+            st.stopCapture { _ in }
+            throw CancellationError()
+        }
     }
     func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of t: SCStreamOutputType) {
         guard t == .screen, let a = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first, let st = a[.status] as? Int, st == SCFrameStatus.complete.rawValue, let p = b.imageBuffer else { return }
-        let at = (a[.displayTime] as? UInt64).map { Clock.ms($0) } ?? Clock.ms(); lock.lock(); if open { newest = p; shownAt = at; came += 1 }; lock.unlock()
+        let at = (a[.displayTime] as? UInt64).map { Clock.ms($0) } ?? Clock.ms(); lock.lock(); if open, s === stream { newest = p; shownAt = at; came += 1 }; lock.unlock()
     }
-    func stream(_ s: SCStream, didStopWithError e: Error) { FileHandle.standardError.write("capture stopped: \(e)\n".data(using: .utf8)!); if s === stream { blind() } }
+    func stream(_ s: SCStream, didStopWithError e: Error) { FileHandle.standardError.write("capture stopped: \(e)\n".data(using: .utf8)!); if current(s) { blind() } }
     /// The system has ended the capture (a display has gone, the screen is locked). The last picture is not the screen any more: none is sent, so nothing is clicked either.
     func blind() { lock.lock(); let was = open; newest = nil; again = true; lock.unlock(); if was { onBlind?() } }
     var onBlind: (() -> Void)?
     /// Nothing is captured any more; `start` begins afresh.
-    func stop() { stream?.stopCapture { _ in }; stream = nil; lock.lock(); open = false; newest = nil; again = true; lock.unlock() }
+    func stop() {
+        lock.lock()
+        captureID += 1
+        let previous = stream
+        stream = nil
+        open = false
+        newest = nil
+        again = true
+        lock.unlock()
+        previous?.stopCapture { _ in }
+    }
 
     /// What to send: nil before the first picture; `whole`: not a difference; an empty payload: nothing changed. `shown`: when the picture was on the screen.
-    func look() -> (payload: Data, whole: Bool, shown: Double, tiles: Int)? {
+    func look(rate: () -> Double = { 1e9 }) -> (payload: Data, whole: Bool, shown: Double, tiles: Int)? {
         lock.lock(); let p = newest, at = shownAt, fresh = again; if p != nil { again = false }; lock.unlock(); guard let p else { return nil }; if fresh { have = false; alone = true }
         keep(p)
         CVPixelBufferLockBaseAddress(p, .readOnly); defer { CVPixelBufferUnlockBaseAddress(p, .readOnly) }

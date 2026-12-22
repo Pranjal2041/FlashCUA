@@ -1,9 +1,10 @@
 """The live server with stock vLLM as its engine: the official vLLM v0.35.0 image (vllm/vllm-openai:v0.35.0), nothing of ours inside vLLM; live/session.py
 as it is, through the same bridge as the Tinker run (serve_vllm.py, engine_vllm.py). Two B300s.
-   MAC=pranjal-mbp LIVE_KEY=... modal run inkling/tinker/modal_stock.py [--hours 2] [--idle 30] [--sizes '[[1920,1088]]']"""
+   MAC=my-mac LIVE_KEY=... modal run inkling/tinker/modal_stock.py [--hours 2] [--idle 30] [--sizes '[[1920,1088]]']"""
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -12,8 +13,12 @@ import modal
 HERE = Path(__file__).parent; ROOT = HERE.parent.parent
 image = (modal.Image.from_registry("vllm/vllm-openai:v0.35.0").entrypoint([])
          .run_commands("python3 -m pip install -q av==19.1.0 || uv pip install --system -q av==19.1.0", "python3 -c 'import vllm, av; print(vllm.__version__)'", "ln -sf $(command -v python3) /usr/local/bin/python; python --version; python3 -c 'import sys; print(sys.executable)'")
-         .add_local_dir(str(ROOT / "live"), "/live", ignore=["net/**", ".build/**", "mac/**", "out/**", "__pycache__/**", ".run/**", "evals/**"])
-         .add_local_file(str(ROOT / ".target/release/liblivenet.so"), "/livenet.so")
+         .add_local_file(str(ROOT / "live/server.py"), "/live/server.py")
+         .add_local_file(str(ROOT / "live/session.py"), "/live/session.py")
+         .add_local_file(str(ROOT / "live/wire.py"), "/live/wire.py")
+         .add_local_file(str(ROOT / "live/ears.py"), "/live/ears.py")
+         .add_local_file(str(ROOT / "live/prompt.txt"), "/live/prompt.txt")
+         .add_local_file(str(Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")) / "release/liblivenet.so"), "/livenet.so")
          .add_local_file(str(HERE / "engine.py"), "/itk/engine.py").add_local_file(str(HERE / "engine_vllm.py"), "/itk/engine_vllm.py").add_local_file(str(HERE / "serve_vllm.py"), "/itk/serve_vllm.py"))
 app = modal.App("rt-live-stock", image=image)
 MODEL_DIR = "/models/hf/thinkingmachines__Inkling-2-Small"
@@ -41,13 +46,18 @@ def server(options: dict, hours: float, idle: float):
 
 @app.local_entrypoint()
 def serve(hours: float = 2.0, idle: float = 30.0, sizes: str = "[[1920, 1088]]"):
+    sys.path.insert(0, str(HERE.resolve().parents[1]))
+    from tools.live_control import save_session, tell_mac
+    if not (os.environ.get("MAC") and os.environ.get("LIVE_KEY")):
+        raise ValueError("Set MAC and LIVE_KEY before launching")
     d = HERE / ".run_stock"; d.mkdir(exist_ok=True); t0 = time.time(); say = lambda s: print(f"[{time.time() - t0:5.0f} s] {s}", flush=True)
     for m in server.remote_gen({"sizes": json.loads(sizes)}, hours, idle):
         if "ready" in m:
-            mac = os.environ["MAC"]; f = d / "endpoint.json"; f.touch(mode=0o600); f.write_text(json.dumps(dict(relay=m["ready"], key=os.environ["LIVE_KEY"])))
-            home = subprocess.run(["ut", "exec", f"@{mac}", "echo $HOME"], capture_output=True, text=True).stdout.strip()
-            subprocess.run(["ut", "cp", str(f), f"{mac}:{home}/live/endpoint.json"], capture_output=True); say(f"ready, endpoint {m['ready']} written to the Mac\n{m['log']}")
-        elif "session" in m: f = d / f"session_{time.strftime('%H%M%S')}.json"; f.write_text(json.dumps(m["session"])); say(f"session saved: {f}\n{m['log']}")
+            tell_mac(m["ready"], folder=d, asr="0")
+            say(f"ready, endpoint {m['ready']} written to the Mac\n{m['log']}")
+        elif "session" in m:
+            f = save_session(d, m["session"], None)
+            say(f"session saved: {f}\n{m['log']}")
         elif "error" in m: raise SystemExit(m["error"])
         elif "stopped" in m: say("stopped"); return
         elif "log" in m: say("log\n" + m["log"])

@@ -1,6 +1,7 @@
 """Good or bad, per server: valid programs, first bad step, and the checker's first report."""
+from pathlib import Path
 import json, re, sys
-R = "/data/user_data/pranjala/ultra_fast_vllm/ril/out/runs/"
+R = f"{Path(__file__).resolve().parent}/out/runs/"
 for r in sys.argv[1:]:
     try: g = json.load(open(R + r + "/client.json"))["requests"]
     except Exception as e: print(r, "no result", e); continue

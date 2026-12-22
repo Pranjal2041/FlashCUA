@@ -1,7 +1,7 @@
 """Muse Glimmer 1.5 (30B dense, NVFP4) on a Modal B300: one server configuration per run, measured with bench.py.
 
 G_ONLY=a,b+c modal run glimmer/modal_g.py      results in glimmer/out/<name>/ ("b+c": one machine, one after the other)
-Files of wt-glimmer/ that differ from the nightly's commit are laid over the installed package.
+Applies the pinned Python overlay from glimmer/vllm.patch.
 """
 import io
 import json
@@ -49,9 +49,12 @@ if modal.is_local():
                                f"{CUDA}/bin/nvcc -w -O3 -std=c++20 --shared -Xcompiler -fPIC -gencode arch=compute_103a,code=sm_103a "
                                f"-cudart shared -cudadevrt none -L{CUDA}/lib -I/kern /kern/gld.cu -o /opt/glk/libgld.so")
     image = image.add_local_dir(str(ROOT / "ril/workload"), "/ril/workload").add_local_file(str(HERE / "bench.py"), "/g/bench.py").add_local_file(str(HERE / "test_qk.py"), "/g/test_qk.py").add_local_file(str(HERE / "check_ckpt.py"), "/g/check_ckpt.py").add_local_file(str(HERE / "gemm_bench.py"), "/g/gemm_bench.py").add_local_file(str(HERE / "da_info.py"), "/g/da_info.py")
-    git = lambda *a: subprocess.run(["git", "-C", str(ROOT / "wt-glimmer"), *a], capture_output=True, text=True, check=True).stdout.split()
-    for f in sorted({*git("diff", "--name-only", "--diff-filter=d", COMMIT, "--", "vllm"), *git("ls-files", "--others", "--exclude-standard", "--", "vllm")}):
-        image = image.add_local_file(str(ROOT / "wt-glimmer" / f), f"/patch/{f}")
+    import sys
+    sys.path.insert(0, str(ROOT.resolve()))
+    from tools.prepare import overlay
+    if COMMIT != (ROOT / "glimmer/VLLM_BASE").read_text().strip():
+        raise ValueError("vLLM wheel and patch revisions disagree")
+    image = image.add_local_dir(str(overlay("glimmer") / "vllm"), "/patch/vllm")
 app = modal.App("rt-glimmer", image=image)
 models = modal.Volume.from_name("rt-vllm-models")
 

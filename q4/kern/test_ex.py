@@ -44,9 +44,9 @@ for name, mix in (("independent tokens", 0.), ("similar tokens", 2.), ("independ
               f"(token, route, expert, error) {len(bad)} of {T * 8}: {bad[:10]} | product 2 + shared {rel(val(E2s), e2 + q):.1e} | bit-equal to rep 0: router {torch.equal(rt, first[at[q4k.RTR]:][:T * 2048].view(T, 2048)[:, :256])} "
               f"product 1 {torch.equal(E1, first[at[q4k.EX1]:][:T * 8 * 1024].view(T, 8, 1024))} product 2 {torch.equal(E2s, first[at[q4k.EX2]:][:T * 2048].view(T, 2048))}", flush=True)
         F2 = first[at[q4k.EX2]:][:T * 2048].view(T, 2048); df = (E2s != F2); dv = (val(E2s) - val(F2)).abs()
+        if rep == 0: ids0, w0 = ids.clone(), w.clone()
         if rep and df.any(): print(f"   words that differ from rep 0: {int(df.sum())} of {df.numel()}, by token {df.sum(1).tolist()}, by row tile {df.view(T, 16, 128).sum((0, 2)).tolist()}, largest difference {dv.max().item():.1e} "
                                    f"(values' rms {val(F2).square().mean().sqrt().item():.1e}), part counts {sorted(set((E2s & 255).flatten().tolist()))}, ids equal {torch.equal(ids, ids0)} weights equal {torch.equal(w, w0)}", flush=True)
-        if rep == 0: ids0, w0 = ids.clone(), w.clone()
         RA, RF = A[at[q4k.RTR]:][:T * 2048].view(T, 2048), first[at[q4k.RTR]:][:T * 2048].view(T, 2048)
         if rep: print("   first sums of the shared expert: " + ", ".join(f"{n} {'equal' if torch.equal(RA[:, a:b], RF[:, a:b]) else 'differ by ' + format((val(RA[:, a:b]) - val(RF[:, a:b])).abs().max().item(), '.1e')}" for n, a, b in (("gate rows", 256, 768), ("up rows", 768, 1280), ("its gate", 1280, 1281))), flush=True)
         if rep == 0 and bad:

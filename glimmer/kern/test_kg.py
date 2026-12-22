@@ -1,11 +1,8 @@
 """kg.cu: the streaming NVFP4 GEMM: correct against fp32 math (small M), then its speed on Glimmer's shapes."""
 import ctypes, os, torch
-D = "cuda"; torch.manual_seed(0)
+from test_knv import D, nvfp4, pack_b
 lib = ctypes.CDLL(os.environ["K_LIB"])
 lib.kg_run.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-exec(open("/kern/test_knv.py").read().split("for N in (16, 64):")[0].split("lib = ctypes")[0])  # nvfp4, pack_b
-src = open("/kern/test_knv.py").read()
-exec(src[src.index("E2 = "):src.index("for N in (16, 64):")])
 SMS = torch.cuda.get_device_properties(0).multi_processor_count
 
 

@@ -3,7 +3,7 @@
 import json, statistics as st, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "vllm" / "rt_bench"))
+sys.path.insert(0, str(HERE.parent / "kit" / "rt_bench"))
 import build_dashboard as b
 GPU = ("gpu_enc", "gpu_fwd", "gpu_smp")
 names = sys.argv[1:]

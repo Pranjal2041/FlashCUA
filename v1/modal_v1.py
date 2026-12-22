@@ -76,14 +76,14 @@ B300 = dict(gpu=["B300", "B200"] if GPU == "any" else GPU, cpu=16, memory=196608
 CACHE = Path("/models/v1_kernel_cache.tar.gz" if GPU == "B300" else f"/models/v1_kernel_cache_{GPU}.tar.gz")         # kernels vLLM and FlashInfer compile on the first start
 
 
-def serving_dir() -> str:
+def serving_dir(processor: str = TOK) -> str:
     """The checkpoint with v0's tokenizer and processor files. Qwen4's own tokenizer ignores chat templates: it wraps a rendered prompt into
     another chat turn and opens a <think> block."""
     d = Path("/tmp/model/Qwen4-35B-A3B")
     d.mkdir(parents=True)
     text = lambda f: f.name.startswith(("tokeniz", "tiktoken", "encoding_", "processing_", "processor_", "preprocessor_", "video_preprocessor", "chat_template",
                                         "vocab.", "merges.", "special_tokens", "added_tokens"))
-    for src, want in ((MODEL, False), (TOK, True)):
+    for src, want in ((MODEL, False), (processor, True)):
         for f in Path(src).iterdir():
             if text(f) == want:
                 (d / f.name).symlink_to(f)

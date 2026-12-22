@@ -1,6 +1,7 @@
 """Decode: steps per reply, tokens per step, time between token deliveries, and the engine's timeline of one reply."""
+from pathlib import Path
 import glob, json, os, statistics as st, sys
-R = "/data/user_data/pranjala/ultra_fast_vllm/ril/out/runs/"
+R = f"{Path(__file__).resolve().parent}/out/runs/"
 for run in sys.argv[1:]:
     rq = json.load(open(R + run + "/client.json"))["requests"]
     f = max(glob.glob(R + run + "/events.*.jsonl"), key=lambda p: (os.path.getsize(p) > 2e6, os.path.getmtime(p)))

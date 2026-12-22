@@ -1,7 +1,8 @@
 """Decode steps from the light event log (no torch profiler): the period, the GPU's busy and idle time, the CPU's work.   python3 q4/cpu_gpu.py <run>"""
+from pathlib import Path
 import glob, json, statistics as st, sys
 for run in sys.argv[1:]:
-    best = max(glob.glob(f"/data/user_data/pranjala/ultra_fast_vllm/q4/out/{run}/events.*.jsonl"), key=lambda f: open(f).read().count("gpu.llm_forward"))
+    best = max(glob.glob(f"{Path(__file__).resolve().parent}/out/{run}/events.*.jsonl"), key=lambda f: open(f).read().count("gpu.llm_forward"))
     E = [json.loads(l) for l in open(best)]; by = {}
     for e in E: by.setdefault((e["n"], e.get("lane")), []).append(e)
     g = lambda n, lane="gpu": sorted(by.get((n, lane), []), key=lambda e: e["t0"])

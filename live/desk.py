@@ -81,7 +81,11 @@ class Hands:
     # ---- X
     def _sync(self): self.x.sync()
     def _gap(self, ms): time.sleep(ms / 1e3)
-    def _move(self, p): self.at = p; self.xtest.fake_input(self.x, self.X.MotionNotify, x=int(p[0]), y=int(p[1])); self._sync()
+    def _move(self, p):
+        # Round to the nearest X11 pixel to avoid bias toward the upper left.
+        self.at = (round(p[0]), round(p[1]))
+        self.xtest.fake_input(self.x, self.X.MotionNotify, x=self.at[0], y=self.at[1])
+        self._sync()
     def _button(self, b, down): self.xtest.fake_input(self.x, self.X.ButtonPress if down else self.X.ButtonRelease, b); self._sync()
     def _key(self, code, down): self.xtest.fake_input(self.x, self.X.KeyPress if down else self.X.KeyRelease, code); self._sync()
 

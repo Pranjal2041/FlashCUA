@@ -1,4 +1,4 @@
-"""Muse Glimmer 1.5 for the live server (live/serve.sh with LIVE_MODEL=glimmer), in modal_v1's terms: modal_g.py's image (wt-glimmer and our
+"""Muse Glimmer 1.5 for the live server (live/serve.sh with LIVE_MODEL=glimmer), in modal_v1's terms: modal_g.py's image (glimmer/vllm.patch and our
 kernels) and the settings of its fastest run."""
 import subprocess
 from pathlib import Path
@@ -19,7 +19,7 @@ RUN = {"HF_HUB_OFFLINE": "1", "VLLM_ENGINE_READY_TIMEOUT_S": "1500"}
 
 
 def setup() -> None:
-    """wt-glimmer's files over the installed vLLM."""
+    """Apply the Glimmer overlay to the installed vLLM."""
     subprocess.run(f"[ -d /patch/vllm ] && cp -r /patch/vllm/. {g.SITE}/vllm/", shell=True, check=True)
 
 
