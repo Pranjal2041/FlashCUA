@@ -151,6 +151,9 @@ class Run:
                 self.kick.clear()
                 if time.perf_counter() > end: self.finish("timeout"); break
                 if self.link.waiting(): self.stats["skipped"] += 1; self.log("skip"); continue        # (the last picture is still leaving; the next one carries its changes)
+                # A step can finish while we capture, resize or encode. Only
+                # acknowledge actions already complete when this look started.
+                acted = self.acted
                 try: cur, taken = self.desk.look()
                 except Exception:
                     if self.result is not None: break                                     # (it has ended: the desktop may be gone already)
@@ -161,9 +164,9 @@ class Run:
                     _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
                     if share == 0: payload = b""
                 p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
-                self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, self.acted, payload, x, y))
+                self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
                 self.stats["frames"] += 1; self.stats["bytes"] += len(payload)
-                self.log("frame", n=n, taken=round(tc, 2), bytes=len(payload), changed=round(share, 4), whole=b == wire.NONE, acted=self.acted, pointer=[x, y])
+                self.log("frame", n=n, taken=round(tc, 2), bytes=len(payload), changed=round(share, 4), whole=b == wire.NONE, acted=acted, pointer=[x, y])
                 if share > 0 and self.a.frames != "none": self.stats["changed"] += 1; self.saver.submit(self.save, n, cur)
                 elif self.a.frames == "all": self.saver.submit(self.save, n, cur)
                 prev, base, n = cur, n, n + 1
