@@ -123,6 +123,42 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"proves nothing", bytes(s.ctx.head))
         self.assertIn(b"proves nothing", bytes(make_session("inkling").ctx.head))
 
+    async def test_qwen_special_think_marker(self):
+        # Exercise _request without a vLLM install. A tokenizer can give the
+        # same ID to </think> but omit it when decoding with skip_special_tokens.
+        modules = {
+            "vllm.inputs.engine": SimpleNamespace(tokens_input=list, mm_input=None),
+            "vllm.multimodal.inputs": SimpleNamespace(MultiModalKwargsItems=None),
+            "vllm.sampling_params": SimpleNamespace(SamplingParams=SimpleNamespace,
+                                                   RequestOutputKind=SimpleNamespace(DELTA="delta")),
+        }
+        s = make_session()
+        s.used = 0  # A text-only follow-up to the first frame.
+        del s._request
+        seen = []
+
+        async def generate(prompt, params, request_id):
+            seen.append(params.skip_special_tokens)
+            chunks = ["click!511,413»"] if s.ctx.lead else ["«click!0,0»", "</think>", "«click!511,413»"]
+            for i, token in enumerate(chunks):
+                skip = params.skip_special_tokens and token in s.ctx.tok.all_special_tokens
+                part = SimpleNamespace(text="" if skip else token, token_ids=[i])
+                yield SimpleNamespace(outputs=[part], finished=i == len(chunks) - 1)
+
+        s.engine.generate = generate
+        with patch.dict(sys.modules, modules), patch.object(Tokenizer, "all_special_tokens", [], create=True):
+            for special, effort in [(False, "low"), (True, "low"), (True, "off")]:
+                s.ctx.tok.all_special_tokens = ["</think>"] if special else []
+                s._ctrl(0, wire.ctrl(options={"effort": effort}))
+                s._say(0, 0, "click")
+                await s.turn(None)
+                self.assertEqual(s.log[-1]["text"], "«click!511,413»")
+        self.assertEqual(seen, [True, False, True])
+        for kind, data in s.link.messages:
+            if kind == wire.TOKENS:
+                for _, _, _, text in wire.parse_tokens(data):
+                    self.assertNotIn("click!0,0", text)
+
     async def test_ahead_matches_next_turn(self):
         s = make_session()
         history(s, 16)
