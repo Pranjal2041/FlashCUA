@@ -69,8 +69,9 @@ pub fn connect(relay: &str, o: Opts) -> Result<Link, String> { let (_r, u, p) = 
 /// Takes sessions and answers probes, every connection on its own thread: one that says nothing holds up nobody else.
 pub struct Listener(std::sync::Mutex<std::sync::mpsc::Receiver<Link>>);
 impl Listener {
+    /// On every address, or only on the one in LIVE_BIND.
     pub fn new(port: u16, o: Opts) -> Result<Self, String> {
-        let l = TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?; let (tx, rx) = std::sync::mpsc::channel(); let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let l = TcpListener::bind((std::env::var("LIVE_BIND").as_deref().unwrap_or("0.0.0.0"), port)).map_err(|e| e.to_string())?; let (tx, rx) = std::sync::mpsc::channel(); let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || for t in l.incoming() {
             let Ok(t) = t else { std::thread::sleep(Duration::from_millis(20)); continue }; use std::sync::atomic::Ordering::SeqCst;
             if open.fetch_add(1, SeqCst) >= 64 { open.fetch_sub(1, SeqCst); continue }
