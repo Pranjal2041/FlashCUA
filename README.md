@@ -42,7 +42,7 @@ live/net/build.sh
 python tools/check_desktop.py --out .build/demo
 ```
 
-All four profiles should click the green stripe at **`(511, 413)`**. Open `.build/demo/qwen4/index.html` in a browser to inspect the frames and actions. Use a new output directory for each run, or omit `--out` to discard the reports.
+All profiles should click the green stripe at **`(511, 413)`**. Open `.build/demo/qwen4/index.html` in a browser to inspect the frames and actions. Use a new output directory for each run, or omit `--out` to discard the reports.
 
 ### Run Qwen4 on a live desktop
 
@@ -66,6 +66,10 @@ python live/cli.py run "Click the center of the screen, then finish." \
 For the floating **Live** panel, follow the [macOS build and connection instructions](live/README.md#macos). Type a request and press Return. Press Escape to interrupt an action. The [Live guide](live/README.md) also covers voice input, screen size and session playback.
 
 When finished, run `live/serve.sh stop`. The server runs detached and can keep billing after you close the terminal.
+
+### Run Qwen4 on your own GPU
+
+[live/local.sh](live/local.sh) runs the live server on a Linux machine with its own GPU, without Modal or vLLM. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server, which must be built from a fork for now. It has been tested on one RTX 5090. [Setup and differences](live/README.md#run-locally-with-ninfer).
 
 ## How it works
 
