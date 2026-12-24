@@ -101,11 +101,7 @@ case "run":                                                   // a session witho
     guard let s = Session(relay: relay, eyes: eyes, hands: hands) else { fail("could not connect") }
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
     let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)) } }
-    s.start()
-    var settings: [String: Any] = ["after_action": !args.contains("--free")]
-    if let value = opt("settle").flatMap(Double.init) { settings["settle_ms"] = value }
-    s.ctrl(settings)
-    if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
+    s.start(); s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
     let ears = Ears(); ears.limit = num("limit", 200)
     if let x = opt("hear") {                                   // a sound file instead of the microphone; --mac: the recognizer of this Mac, else the server's
         ears.local = args.contains("--mac"); ears.onPcm = { d, t in s.audio(d, t) }; s.onHeard = { t in print(String(format: "%7.0f  heard: %@", Clock.ms() - t0, t)) }
@@ -114,7 +110,7 @@ case "run":                                                   // a session witho
     }
     if let x = opt("lose"), let at = Double(x) { DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.loseNext = true } }
     if let x = opt("also"), let k = x.firstIndex(of: ":"), let at = Double(x[..<k]) { let w = String(x[x.index(after: k)...]); DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.say(w) } }
-    let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { usleep(20_000); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); usleep(300_000); if let f = opt("log") { save(s.snapshot(), f) }; s.close(); eyes.stop()
+    let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { usleep(20_000); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); usleep(300_000); if let f = opt("log") { save([["offset": s.offset, "rtt": s.bestRtt]] + s.snapshot(), f) }; s.close(); eyes.stop()
 
 case "hear":                                                  // speech alone:  live hear [--file x.wav] [--seconds 10] [--limit 200] [--trace]
     let ears = Ears(); ears.limit = num("limit", 200); ears.trace = args.contains("--trace"); ears.onSentence = { t, last, end in print(String(format: "SENTENCE, %.0f ms after the last sound: %@", end - last, t)) }

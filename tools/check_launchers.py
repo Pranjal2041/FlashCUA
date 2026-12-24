@@ -51,6 +51,15 @@ def check_live(mod, mounts):
     assert json.loads(get("--limit-mm-per-prompt")) == {"image": 1024}
     assert "--chat-template" not in args and "--chat-template-content-format" not in args
     assert "/live/session.py" in mounts and "/livenet.so" in mounts
+    ds_files = {"/live/deepseek/mac_policy.py", "/live/deepseek/compact_dsml.py", "/live/deepseek/live_session.py"}
+    assert {p for p in mounts if p.startswith("/live/deepseek/")} == (ds_files if name == "deepseek" else set())
+    assert "/live/compact.py" not in mounts
+    if name != "deepseek":
+        assert "compact" not in opts and "settle_ms" not in opts
+    if name != "glimmer":
+        from tools.prepare import PROFILES, digest, read_tree
+        profile = "deepseek" if name == "deepseek" else "live"
+        assert digest(read_tree(Path(os.environ["V1_SRC"]) / "vllm_patch")) == PROFILES[profile]["sha256"]
     spec = json.loads(get("--speculative-config"))
     gpu = model.B300["gpu"]
     assert ("/v" in mod["VOLUMES"]) == bool(opts["env"]["ASR_DIR"]) == (os.getenv("LIVE_ASR") != "0")
@@ -78,7 +87,6 @@ def check_live(mod, mounts):
         assert gpu == f"B300:{tp}" and get("--tensor-parallel-size") == tp
         assert spec["method"] == "dspark" and sizes == [[1600, 896]]
         assert model.serving_dir().endswith("DeepSeek-V4.1-Flash-1214") and "/dlive/live_d.py" in mounts
-        assert {"/live/compact.py", "/live/deepseek/mac_policy.py"} <= mounts
         assert opts["compact"] and opts["effort"] == "low" and opts["settle_ms"] == 100
         assert model.ENV["VLLM_RT_PREENCODE"] == "1"
         assert ("--additional-config" in args) == (tp == "4")

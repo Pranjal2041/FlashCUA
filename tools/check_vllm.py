@@ -9,7 +9,8 @@ from pathlib import Path
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ["VLLM_NO_USAGE_STATS"] = "1"
 os.environ["HF_HUB_OFFLINE"] = "1"
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "live"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "live"), str(ROOT)]
 
 import numpy as np
 import torch
@@ -18,6 +19,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import image_token_types, loa
 from vllm.models.inkling2.processing import Inkling2ImageProcessor
 
 import session
+from deepseek.live_session import ds_patches
 
 
 def inkling():
@@ -51,11 +53,11 @@ def deepseek():
             expected, rows, cols, llm_h, llm_w = reference(image)
             geometry = session.ds_geometry(w, h, rows, cols, expected.dtype)
             raw = bytearray(pixels.tobytes())
-            actual = session.ds_patches(raw, w, h, *geometry)
+            actual = ds_patches(raw, w, h, *geometry)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             if ramp in (False, "noise"):
                 normalized, *_ = reference(image, normalized=True)
-                patches = session.ds_patches(raw, w, h, *geometry[:-1], normalized.dtype)
+                patches = ds_patches(raw, w, h, *geometry[:-1], normalized.dtype)
                 torch.testing.assert_close(patches, normalized, rtol=0, atol=0)
         difference = (actual.short() - expected.short()).abs().max().item()
         tokens = num_image_tokens(llm_h, llm_w)
@@ -77,7 +79,7 @@ def replay_pixels():
                 image, patch_size=14, downsample_ratio=3, max_n_token=1024,
                 min_pixels=295936, max_wh_ratio=None, do_rescale=False, do_normalize=False)
             geometry = session.ds_geometry(w, h, rows, cols, expected.dtype)
-            actual = session.ds_patches(bytearray(image.tobytes()), w, h, *geometry)
+            actual = ds_patches(bytearray(image.tobytes()), w, h, *geometry)
             delta = (actual.short() - expected.short()).abs()
             diffs.append((delta.long().sum().item(), delta.numel(), delta.max().item()))
         if not diffs:

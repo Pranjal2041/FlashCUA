@@ -1,4 +1,4 @@
-"""Live's native DeepSeek adapter. Uses the same Session as Qwen4."""
+"""Native DeepSeek sessions using the shared Live scheduler."""
 import asyncio
 import json
 import re
@@ -10,8 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
-import compact
-import session
+from deepseek import compact_dsml as compact, live_session as session
 import wire
 from test_live import Frames, Link, Tokenizer
 from test_live_compact import CLICK, KEY, SHOT, TYPE, dotted_screen

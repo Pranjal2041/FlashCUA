@@ -7,7 +7,7 @@ import functools
 import hashlib
 import re
 
-from deepseek import mac_policy as policy
+from . import mac_policy as policy
 
 USER = "<｜User｜>"
 ASSISTANT = "<｜Assistant｜>"

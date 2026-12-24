@@ -51,6 +51,21 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Changed overlay cache"):
             prepare.overlay("example")
 
+    def test_profile_layer_does_not_mutate_shared_build(self):
+        base = prepare.overlay("example")
+        (self.root / "extra.patch").write_text(
+            "diff --git a/vllm/extra.py b/vllm/extra.py\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/vllm/extra.py\n"
+            "@@ -0,0 +1 @@\n+extra\n")
+        extra = {"vllm/extra.py": b"extra\n"}
+        shared = {self.name: b"new\n"}
+        for include_all, expected in ((True, {**shared, **extra}), (False, extra)):
+            profile = dict(prepare.PROFILES["example"], patches=["change.patch", "extra.patch"],
+                           include_all=include_all, sha256=prepare.digest(expected))
+            with patch.dict(prepare.PROFILES, layered=profile):
+                self.assertEqual(prepare.read_tree(prepare.overlay("layered")), expected)
+            self.assertEqual(prepare.read_tree(base), shared)
+
     def test_wrong_source_and_wrong_patch(self):
         (self.source / self.name).write_bytes(b"different\n")
         with self.assertRaisesRegex(ValueError, "upstream files differ"):

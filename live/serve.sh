@@ -15,8 +15,11 @@ from pathlib import Path
 import os
 L = Path(sys.argv[1]); box = modal.Dict.from_name("rt-live-box"); r = (Path(os.environ["LIVE_RUN"]) / "run_id").read_text().strip(); c = box.get(f"{r}/ctl") or {}
 if sys.argv[2] == "push":
-    files = {n: (L / n).read_text() for n in ("session.py", "wire.py", "prompt.txt", "ears.py", "compact.py")}
-    files["deepseek/mac_policy.py"] = (L.parent / "deepseek/mac_policy.py").read_text()
+    files = {n: (L / n).read_text() for n in ("session.py", "wire.py", "prompt.txt", "ears.py")}
+    # The command may run in a different shell from the worker launch.
+    if (box.get(f"{r}/options") or {}).get("compact"):
+        for name in ("deepseek/mac_policy.py", "deepseek/compact_dsml.py", "deepseek/live_session.py"):
+            files[name] = (L.parent / name).read_text()
     c.update(version=time.time(), options=json.loads(sys.argv[3]) if len(sys.argv) > 3 else c.get("options", {}), files=files)
 if sys.argv[2] == "stop": c["stop"] = True
 if sys.argv[2] == "log": c["log"] = time.time()
@@ -43,6 +46,11 @@ case "${1:-serve}" in
     exec "$MODAL" run --detach "$L/modal_live.py::serve" --hours "${HOURS:-3}" --idle "${IDLE:-20}" --n "${N:-$(case "${LIVE_MODEL:-}" in inkling|deepseek) echo 2 ;; *) echo 4 ;; esac)}" ;;
   push) ctl "$L" push ${2:+"$2"} ;;
   log|stop) ctl "$L" "$1" ;;
-  prepare) "$L/net/build.sh" -q; "$PY" "$ROOT/tools/prepare.py" "$([[ "${LIVE_MODEL:-}" = glimmer ]] && echo glimmer || echo live)" ;;
+  prepare)
+    "$L/net/build.sh" -q
+    case "${LIVE_MODEL:-}" in
+      glimmer|deepseek) "$PY" "$ROOT/tools/prepare.py" "$LIVE_MODEL" ;;
+      *) "$PY" "$ROOT/tools/prepare.py" live ;;
+    esac ;;
   *) echo "Usage: live/serve.sh [serve | prepare | push [json] | log | stop]" >&2; exit 2 ;;
 esac

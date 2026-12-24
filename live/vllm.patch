@@ -5272,7 +5272,7 @@ index ed4ea63d4..a02d3e9ae 100644
              assert self.num_verified_tokens_per_req_np is not None
              num_drafted = self.num_drafted_tokens_per_req_np.tolist()
 diff --git a/vllm/v1/worker/gpu/mm/encoder_runner.py b/vllm/v1/worker/gpu/mm/encoder_runner.py
-index 0a499cde2..7cdf0d525 100644
+index 0a499cde2..8f444aaf9 100644
 --- a/vllm/v1/worker/gpu/mm/encoder_runner.py
 +++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
 @@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
@@ -5295,7 +5295,7 @@ index 0a499cde2..7cdf0d525 100644
 +                        torch.cuda.current_stream().wait_event(done)
 +                        output.record_stream(torch.cuda.current_stream())
 +                    self.encoder_cache.encoder_outputs[mm_feature.identifier] = output
-+                    rtprof.mark("worker.preencode_hit", ident=mm_feature.identifier)
++                    rtprof.mark("worker.preencode_hit")
 +                    continue
 +                pre = getattr(self.encoder_cache, "_rt_pre", None)
 +                if pre:
@@ -5347,7 +5347,7 @@ index 0a499cde2..7cdf0d525 100644
  
      @contextmanager
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 4f15f226f..9a813e444 100644
+index 4f15f226f..c9c50202a 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
@@ -5389,43 +5389,29 @@ index 4f15f226f..9a813e444 100644
  
  
  class GPUModelRunner(LoRAModelRunnerMixin):
-@@ -1411,6 +1419,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1411,6 +1419,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
  
              if self.encoder_cache is not None:
                  self.encoder_cache.add_request(req_id, new_req_data.mm_features)
 +                if getattr(self, "_rt_image_item", None) is None:
-+                    # DeepSeek's types and LLM grid depend on BOTH grid axes.
-+                    # Remember the metadata by grid, without retaining pixels.
-+                    for feature in reversed(new_req_data.mm_features or ()):
-+                        item = feature.data
-+                        if feature.modality != "image" or item is None:
-+                            continue
-+                        if "pixel_values" in item and "image_grid_thw" in item:
-+                            self._rt_image_item = item
-+                            break
-+                        if "patches" in item and "vit_grid" in item:
-+                            if not hasattr(self, "_rt_ds_items"):
-+                                self._rt_ds_items = {}
-+                            grid = tuple(item["vit_grid"].data.tolist())
-+                            if grid not in self._rt_ds_items:
-+                                import dataclasses
-+
-+                                meta = type(item)(item)
-+                                meta["patches"] = dataclasses.replace(
-+                                    item["patches"], data=item["patches"].data.new_empty(0)
-+                                )
-+                                self._rt_ds_items[grid] = meta
-+                            # A Live request ends with the newest screenshot.
-+                            # A small-only prefill registers its own grid as well.
++                    # What an image's processed item looks like, for frames
++                    # sent ahead of their requests (rt_preencode).
++                    for feature in new_req_data.mm_features or ():
++                        if (
++                            feature.modality == "image"
++                            and feature.data is not None
++                            and "pixel_values" in feature.data
++                            and "image_grid_thw" in feature.data
++                        ):
++                            self._rt_image_item = feature.data
 +                            break
  
              self.model_state.add_request(req_index, new_req_data)
              mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
-@@ -1436,6 +1469,79 @@
-             self.model_state.apply_staged_writes()
+@@ -1437,6 +1457,66 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              if self.sampler is not None:
                  self.sampler.apply_staged_writes()
-+
+ 
 +    def rt_preencode(
 +        self, pixel_values: torch.Tensor, grid_thw: list[int], ident: str = ""
 +    ) -> None:
@@ -5439,45 +5425,32 @@ index 4f15f226f..9a813e444 100644
 +        """
 +        import dataclasses
 +
++        template = getattr(self, "_rt_image_item", None)
 +        if (
-+            self.encoder_cache is None
++            template is None
++            or self.encoder_cache is None
 +            or self.lora_config is not None
 +            or not getattr(self.model_state, "supports_mm_inputs", False)
 +        ):
 +            return
-+        template = getattr(self, "_rt_image_item", None)
-+        if template is None:
-+            # The transport sends one byte row per patch, including for BF16.
-+            # Use the same tensor layout and metadata as ordinary image input.
-+            template = getattr(self, "_rt_ds_items", {}).get(tuple(grid_thw[1:]))
-+            if template is None or not ident:
-+                return
-+            elem = template["patches"]
-+            size = 3 * 14 * 14 * elem.data.element_size()
-+            if pixel_values.shape != (grid_thw[1] * grid_thw[2], size):
-+                return
-+            patches = pixel_values.view(elem.data.dtype).view(-1, 3, 14, 14)
-+            item = type(template)(template)
-+            item["patches"] = dataclasses.replace(elem, data=patches)
-+        else:
-+            grid_like = template["image_grid_thw"].data
-+            if tuple(template["pixel_values"].data.shape) != tuple(pixel_values.shape):
-+                return
-+            item = type(template)(
-+                {
-+                    key: dataclasses.replace(
-+                        elem,
-+                        data=pixel_values
-+                        if key == "pixel_values"
-+                        else torch.as_tensor(grid_thw, dtype=grid_like.dtype).view(
-+                            grid_like.shape
-+                        )
-+                        if key == "image_grid_thw"
-+                        else elem.data,
++        grid_like = template["image_grid_thw"].data
++        if tuple(template["pixel_values"].data.shape) != tuple(pixel_values.shape):
++            return
++        item = type(template)(
++            {
++                key: dataclasses.replace(
++                    elem,
++                    data=pixel_values
++                    if key == "pixel_values"
++                    else torch.as_tensor(grid_thw, dtype=grid_like.dtype).view(
++                        grid_like.shape
 +                    )
-+                    for key, elem in template.items()
-+                }
-+            )
++                    if key == "image_grid_thw"
++                    else elem.data,
++                )
++                for key, elem in template.items()
++            }
++        )
 +        from vllm import rt_frame_hints
 +
 +        own = bool(ident) and rt_frame_hints.V_STREAM
@@ -5498,10 +5471,11 @@ index 4f15f226f..9a813e444 100644
 +        self.encoder_cache._rt_pre = {  # type: ignore[attr-defined]
 +            pixel_values.data_ptr(): (pixel_values, outputs[0])
 +        }
- 
++
      def update_requests(self, scheduler_output: SchedulerOutput) -> None:
          # Add new blocks and update num_computed_tokens for the existing requests.
-@@ -1805,12 +1911,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         reqs = scheduler_output.scheduled_cached_reqs
+@@ -1805,12 +1885,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          )
          return block_tables, slot_mappings
  
@@ -5527,7 +5501,7 @@ index 4f15f226f..9a813e444 100644
          shard_metadata = None
          global_input_batch = input_batch
          if self.batch_sharder is not None:
-@@ -1839,6 +1958,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1839,6 +1932,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
          if self.masked_token_ids is not None:
              logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
  
@@ -5540,7 +5514,7 @@ index 4f15f226f..9a813e444 100644
          # A diffusion prefill has no logit rows even when a bitmask row
          # arrived for it.
          if grammar_output is not None and logits.shape[0] > 0:
-@@ -1947,6 +2072,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1947,6 +2046,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
      ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
          # Drain transfers that still read pages this step may reuse.
          self.kv_connector.handle_preemptions(scheduler_output)
@@ -5554,7 +5528,7 @@ index 4f15f226f..9a813e444 100644
          if not dummy_run:
              self.draft_tokens_handler.begin_step(scheduler_output)
              # Update the request states.
-@@ -1955,6 +2087,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1955,6 +2061,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              self.finish_requests(scheduler_output)
              self.free_states(scheduler_output)
              self.add_requests(scheduler_output)
@@ -5578,7 +5552,7 @@ index 4f15f226f..9a813e444 100644
              self.update_requests(scheduler_output)
              if self.encoder_cache is not None:
                  # add_requests initializes RoPE positions from CPU metadata first.
-@@ -1974,6 +2123,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -1974,6 +2097,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  )
                  return self.kv_connector.add_kv_checksums(output)
  
@@ -5590,7 +5564,7 @@ index 4f15f226f..9a813e444 100644
          # Get batch descriptor and sync across DP ranks.
          num_reqs = len(scheduler_output.num_scheduled_tokens)
          num_toks = scheduler_output.total_num_scheduled_tokens
-@@ -2045,10 +2199,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2045,10 +2173,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              # Prepare all the inputs and copy to the input buffers.
              if self.observability_config.cudagraph_metrics:
                  cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
@@ -5608,7 +5582,7 @@ index 4f15f226f..9a813e444 100644
              # Mamba prefix-cache pre-copy: migrate recurrent state across block
              # boundaries before the forward. Runs only on real batches, and
              # before model_state.prepare_attn gathers num_accepted_tokens so the
-@@ -2193,10 +2354,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2193,10 +2328,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
              )
  
@@ -5631,7 +5605,7 @@ index 4f15f226f..9a813e444 100644
              # Prepare inputs_embeds (MM encoder outputs and/or prompt_embeds
              # overlay). Only first PP rank prepares them.
              if dummy_run:
-@@ -2264,6 +2436,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2264,6 +2410,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
          )
          self.step_timing.forward_start()
@@ -5647,7 +5621,7 @@ index 4f15f226f..9a813e444 100644
  
          # Run model.
          if batch_desc.cg_mode == CUDAGraphMode.FULL:
-@@ -2316,6 +2497,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2316,6 +2471,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                      model_output = self.model(**model_inputs)
  
          self.kv_connector.finish_forward()
@@ -5656,7 +5630,7 @@ index 4f15f226f..9a813e444 100644
  
          if self.is_last_pp_rank:
              if self.use_aux_hidden_state_outputs:
-@@ -2382,6 +2565,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2382,6 +2539,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              # The prior execute_model call must have failed.
              return None
  
@@ -5665,7 +5639,7 @@ index 4f15f226f..9a813e444 100644
          input_batch = self.execute_model_state.input_batch
          attn_metadata = self.execute_model_state.attn_metadata
          slot_mappings_by_layer = self.execute_model_state.slot_mappings_by_layer
-@@ -2427,9 +2612,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2427,9 +2586,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                  self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
              )
  
@@ -5679,7 +5653,7 @@ index 4f15f226f..9a813e444 100644
  
          if self.pp_handler is not None:
              # Broadcast to non-last PP ranks (handles spec decode multi-token).
-@@ -2533,7 +2719,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+@@ -2533,7 +2693,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
              spec_hidden_states = get_drafter_hidden_states(
                  self.model, draft_hidden_states
              )

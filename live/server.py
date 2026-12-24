@@ -22,6 +22,16 @@ def options(run):  # settings can change between sessions without a restart
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+def session_module(shared, frames, opts):
+    # Session classes inherit from the current version of the shared module.
+    if not frames.deepseek or not opts.get("compact"):
+        return shared
+    from deepseek import live_session
+    importlib.reload(live_session.ds.policy)
+    importlib.reload(live_session.ds)
+    return importlib.reload(live_session)
+
+
 async def warm(engine, frames, session, sizes, opts=None):
     """A few turns on synthetic screens: compiles what is compiled on first use."""
     class Quiet:
@@ -29,30 +39,10 @@ async def warm(engine, frames, session, sizes, opts=None):
         def recv(self, ms): time.sleep(ms / 1e3)
         def rtt(self): return 0
         def waiting(self): return 0
+    if frames.deepseek and opts and opts.get("compact"):
+        return await session.warm(engine, frames, sizes, opts, Quiet())
     import numpy as np
     for w, h in sizes:
-        if opts and opts.get("compact"):
-            # Exercise the full image and thumbnail paths with real tool
-            # tokens. There is no physical Mac to acknowledge warm-up actions.
-            s = session.Session(engine, Quiet(), frames, {**opts, "sizes": [[w, h]], "dump": False})
-            try:
-                frames.template(w, h)
-                times = []
-                for i, (width, height) in enumerate([(w, h), s.small or (w, h), (w, h), (w, h)]):
-                    raw = bytearray([32 * i]) * (width * height * 3)
-                    f = session.Frame(i, 0, width, height, 0, f"{s.name}-{i}",
-                                      frames.item(width, height, raw), session.now(), raw=raw)
-                    if (width, height) == (w, h):
-                        s.held = f, raw
-                        s._see()
-                    ids, at, _ = s.ctx.prompt(0, 0, f, stamp="No mouse or keyboard action yet.")
-                    t = session.now()
-                    async for _ in s._request(ids, at, 8): pass
-                    times.append(round(session.now() - t, 1))
-                print(f"warm-up {w}x{h}, 8-token requests (ms): {times}", flush=True)
-            finally:
-                s.closed = True
-            continue
         frames.template(w, h); s = session.Session(engine, Quiet(), frames, {"max_tokens": 24, "sizes": [[w, h]]}); r = np.random.default_rng(0); s._say(0, 0, "Click the middle of the screen, then type a long greeting.")
         s.resting = False; base = np.ascontiguousarray(r.integers(0, 255, (-(-h // 32), -(-w // 32), 3), np.uint8).repeat(32, 0).repeat(32, 1)[:h, :w]); t = asyncio.create_task(s.run())
         for n in range(12):
@@ -101,7 +91,12 @@ async def main(run, argv):
         import session
         frames = session.Frames(engine); sizes = [tuple(x) for x in options(run).get("sizes", [[1920, 1088]])]
         while True:                                                                    # an error here must not cost the loaded model: wait for new code
-            try: await warm(engine, frames, session, sizes, options(run)); break
+            try:
+                opts = options(run)
+                impl = session_module(session, frames, opts)
+                frames.__class__ = impl.Frames
+                await warm(engine, frames, impl, sizes, opts)
+                break
             except Exception:
                 import traceback; traceback.print_exc(); print("warm-up failed; waiting for new code", flush=True); m = Path(session.__file__).stat().st_mtime
                 while Path(session.__file__).stat().st_mtime == m: await asyncio.sleep(.3)
@@ -120,14 +115,13 @@ async def main(run, argv):
         while True:
             try: link = links.get_nowait()
             except queue.Empty: await ears_up(); await asyncio.sleep(.02); continue
-            k += 1; importlib.reload(wire); importlib.reload(session); o = options(run); print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True); frames.__class__ = session.Frames
-            if o.get("compact"):
-                import compact
-                importlib.reload(compact.policy)
-                importlib.reload(compact)
-            s = session.Session(engine, link, frames, o)
+            k += 1; importlib.reload(wire); importlib.reload(session); o = options(run); print(f"session {k}: round trip {link.rtt():.1f} ms, options {o}", flush=True)
+            impl = session_module(session, frames, o)
+            frames.__class__ = impl.Frames
+            s = impl.Session(engine, link, frames, o)
             try: ears = await hear(run, s)
             except OSError:
+                if impl is session: raise
                 print("Speech recognition unavailable", flush=True)
                 ears = None
             beat = asyncio.create_task(touch(run / "active"))
@@ -142,7 +136,9 @@ async def main(run, argv):
             if ears: ears.cancel()
             if s.dumping: await asyncio.gather(*s.dumping, return_exceptions=True)
             # Only complete logs may be picked up by the launcher.
-            log = run / (f"session{time.time_ns()}.json" if o.get("timestamp_logs") else f"session{k:05d}.json")
+            log = run / f"session{k:05d}.json"
+            if impl is not session and o.get("timestamp_logs"):
+                log = run / f"session{time.time_ns()}.json"
             tmp = log.with_suffix(".tmp")
             tmp.write_text(json.dumps(s.log))
             tmp.replace(log)

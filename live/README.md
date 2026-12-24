@@ -15,11 +15,13 @@ Live has a small Swift panel on macOS and a command-line client for Linux. A Rus
 
 ### DeepSeek on a Mac
 
-`LIVE_MODEL=deepseek` runs [the same Live session loop](session.py) as Qwen4. The four-GPU profile uses latency-specialized decode and FP8 KV. The two-GPU profile uses the standard decode backend. The [adapter](compact.py) uses the [Mac prompt and tools](../deepseek/mac_policy.py) with low reasoning effort. Live defaults to temperature 1.0 and `top_p` 1.0 for DeepSeek. It keeps the tokenizer's native compact DSML tool format and screenshot pixels. On a 1600×896 capture, the bottom right pixel is (1599, 895).
+`LIVE_MODEL=deepseek` runs [the same Live session loop](session.py) as Qwen4. The four-GPU profile uses latency-specialized decode and FP8 KV. The two-GPU profile uses the standard decode backend. The [DSML adapter](../deepseek/compact_dsml.py) uses the [Mac prompt and tools](../deepseek/mac_policy.py) with low reasoning effort. Live defaults to temperature 1.0 and `top_p` 1.0 for DeepSeek. It keeps the tokenizer's native compact DSML tool format and screenshot pixels. On a 1600×896 capture, the bottom right pixel is (1599, 895).
+
+The [DeepSeek session](../deepseek/live_session.py) inherits the Live scheduler and screenshot history. Its [vLLM patch](../deepseek/live_vllm.patch) is applied on top of the shared Live patch only for this profile.
 
 The system and conversation prefix can be prefetched while the Mac is idle. The vision encoder can process a new frame independently. DeepSeek requests the first screenshot, then chooses one action per observation. Live streams typed text to the Mac while the model writes it. Clicks and key chords are sent when the first complete invocation has been validated. Live translates these calls into the same wire commands the Mac already executes for Qwen4.
 
-The Mac polls again 100 ms after input by default. Live checks both the acknowledged action ID and the elapsed time on the Mac's clock. A poll can still show the old screen. The prompt asks DeepSeek to call `wait` for at least a second if an expected change is missing. Waiting preserves the input timestamp. A visible result can be acted on immediately. There is no repeat-click filter.
+The server waits for a frame captured at least 100 ms after input by default. Live checks both the acknowledged action ID and the elapsed time on the Mac's clock. A poll can still show the old screen. The prompt asks DeepSeek to call `wait` for at least a second if an expected change is missing. Waiting preserves the input timestamp. A visible result can be acted on immediately. There is no repeat-click filter.
 
 `press_key` taps a key or shortcut. `key_down` holds keys across screenshots, and `key_up` releases the named keys or `all`. The screenshot message lists the keys currently held. Stopping Live releases them. `point` draws a ring for five seconds without moving the cursor or clicking.
 
@@ -50,6 +52,8 @@ Preparing the sources and Linux transport is local. It can download Rust depende
 live/serve.sh prepare
 ```
 
+For DeepSeek, use `LIVE_MODEL=deepseek live/serve.sh prepare` to include the extra vision worker patch.
+
 **The following command allocates cloud GPUs.** This example requests a single B300 for Qwen4 with server speech disabled. Use the same value of `LIVE_RUN` in all shells when running multiple servers.
 
 ```bash
@@ -72,7 +76,7 @@ live/serve.sh push '{"dump":false}'
 live/serve.sh stop
 ```
 
-`push` reloads the session, wire, speech and prompt files for the next session. A supplied JSON object replaces the prior override object. A code-only push keeps the overrides. A new launch is needed for engine flags, models and kernels.
+`push` reloads the session, wire, speech and prompt files for the next session. For a DeepSeek worker, it also reloads the DeepSeek session, DSML adapter and Mac policy. A supplied JSON object replaces the prior override object. A code-only push keeps the overrides. A new launch is needed for engine flags, models and kernels.
 
 The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for a separate run ID, endpoint and logs. The key is shared from `live/.run/key`. The optional `MAC` setting names a machine registered with the external `ut` tool. It probes from that Mac and copies the endpoint to `~/live/endpoint.json`. Without `MAC`, probing runs on the launcher host.
 
@@ -104,8 +108,7 @@ For the default Qwen4 profile, use `--size 1280x736`.
 
 - Allow Screen Recording and Accessibility for the client. Start by typing a request and pressing Return. From pause this starts with the microphone off.
 - The microphone button starts voice input. Server recognition sends audio to the configured server. Setting the `voice` preference to `mac` uses the system recognizer and sends text. Voice modes may require Microphone and Speech Recognition permissions.
-- Press Escape to stop the current action and cancel a queued request. Click Pause to disconnect and stop screen capture and microphone input. The panel stays open.
-- Open Live again to bring the panel back to the top center of the main display. To quit, right-click the panel and choose **Quit Live**.
+- Escape stops the current action and cancels a queued request. Hover over the panel and use × to pause. Using × again while paused quits.
 
 ### Linux
 

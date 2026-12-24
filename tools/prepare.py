@@ -64,7 +64,7 @@ def materialize(folder, files):
     return folder
 
 
-def patch_inputs(patches):
+def patch_inputs(patches, *, include_all=False):
     """Collect the originals once, including files changed in multiple patches."""
     seen, required = set(), set()
     for patch in patches:
@@ -81,8 +81,8 @@ def patch_inputs(patches):
             seen.add(name)
         if not changed:
             raise ValueError("Empty vLLM patch")
-    # v0 is installed over the kit image. Only mount its final delta.
-    return sorted(required), sorted(changed)
+    # v0 runs on top of kit. DeepSeek Live installs the entire stack at once.
+    return sorted(required), sorted(seen if include_all else changed)
 
 
 def download(revision, name):
@@ -118,7 +118,7 @@ def overlay(profile="live"):
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Expected a pinned upstream vLLM commit")
     patches = [(ROOT / p).read_bytes() for p in spec["patches"]]
-    required, changed = patch_inputs(patches)
+    required, changed = patch_inputs(patches, include_all=spec.get("include_all", False))
     build = cache_dir() / "overlays"
     key = digest({**dict(zip(spec["patches"], patches)), "revision": revision.encode(),
                   "manifest": json.dumps(spec, sort_keys=True).encode()})
@@ -154,7 +154,7 @@ def overlay(profile="live"):
     return materialize(destination, result)
 
 
-def live_source():
+def live_source(profile="live"):
     """Stage the server's dependencies without copying runtime state."""
     sources = (
         "v1/modal_v1.py", "ril/passthrough.jinja",
@@ -166,15 +166,15 @@ def live_source():
         if path.is_symlink() or not path.is_file():
             raise FileNotFoundError(f"Missing regular source file: {path}")
         files[name] = path.read_bytes()
-    files.update({"vllm_patch/" + name: data for name, data in read_tree(overlay()).items()})
+    files.update({"vllm_patch/" + name: data for name, data in read_tree(overlay(profile)).items()})
     return materialize(cache_dir() / "live" / digest(files), files)
 
 
-def set_live_source():
+def set_live_source(profile="live"):
     # A stale V1_SRC from a historical HTTP benchmark must not silently
     # select v1's overlay for the Live engine.
     os.environ["V1_ROOT"] = str(ROOT)
-    os.environ["V1_SRC"] = str(live_source())
+    os.environ["V1_SRC"] = str(live_source(profile))
 
 
 def main():
@@ -185,7 +185,7 @@ def main():
     if args.offline:
         os.environ["UFV_OFFLINE"] = "1"
     for name in PROFILES if args.profile == "all" else [args.profile]:
-        directory = live_source() if name == "live" else overlay(name)
+        directory = live_source(name) if name in ("live", "deepseek") else overlay(name)
         print(directory)
 
 

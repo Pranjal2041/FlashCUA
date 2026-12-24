@@ -45,7 +45,9 @@ page = [x for x in page if T0 <= wall(x["t"]) <= T1]
 s = lambda t: f"{(t - t0) / 1e3:8.3f}" if t else ""
 is_compact = bool(T) and all(e.get("format") == "compact" and "raw" in e for e in T)
 runtime = ""
+timing = "Times in seconds from the first frame at the server, all on the server's clock"
 if is_compact:
+    timing = "Times are in seconds on the server clock. Zero marks the earliest recorded frame arrival, user message, or prompt start"
     effort = "off" if T[0].get("reasoning") == "none" else esc(T[0].get("reasoning"))
     runtime = f'<p><b>{esc(T[0].get("model"))}</b> · Compact DSML · Reasoning {effort}</p>'
 rows = []
@@ -59,7 +61,7 @@ for e in L:
     d = drawn(e); mac_t = f"on screen {s(d)}<br>" if d else ""
     mac_t += f"taken on Mac {s(mac(e['t_cap']))} (+{e['got'] - mac(e['t_cap']):.0f} ms to server)<br>" if mac and e.get("t_cap") is not None and e.get("got") else ""
     steps = "".join(f"<br>at Mac {s(mac(x['got']))}, posted {s(mac(x['done']))} (+{mac(x['done']) - e['end']:.0f} ms after end)" for x in did.get(e["n"], [])) if mac else ""
-    frame = f"frame {e.get('frame')} at server {s(e.get('got'))}<br>" if e.get("frame") is not None else ""
+    frame = f"frame {e.get('frame')} at server {s(e.get('got'))}<br>" if not is_compact or e.get("frame") is not None else ""
     times = mac_t + frame + (f"P start {s(e['p'])}<br>first token {s(e['first'])} (+{e['first'] - e['p']:.0f} ms)<br>"
              f"end {s(e['end'])} (+{e['end'] - e['p']:.0f} ms)<br>{e.get('tokens')} tokens, prompt {e.get('prompt')}" + (f"<br>asked again {e['redo']}x" if e.get("redo") else "") + steps)
     noop = "noop!" in e["text"] and "«" in e["text"] and e["text"].partition("«")[2].strip() == "noop!»"
@@ -88,7 +90,7 @@ th{{position:sticky;top:0;background:#eee;text-align:left}} img{{width:420px;cur
 tr.noop td{{background:#f4f4f4;color:#777}} tr.noop img{{width:200px}} tr.heard td{{background:#e8f2ff}} tr.page td{{background:#eaffea}} #z{{position:fixed;inset:0;background:#000d;display:none;overflow:auto}} #z img{{width:auto;max-width:none;cursor:zoom-out}}
 label{{margin-left:16px}}{extra_css}</style>
 <h3>{esc(src.name)}: {len(T)} turns, {sum('jpg' in e for e in T)} with their screenshot</h3>{runtime}
-<p>Times are in seconds on the server clock. Zero marks the earliest recorded frame arrival, user message, or prompt start{'' if best else ' (this session has no clock data from the Mac)'}{f"; Mac clock offset from its best ping, round trip {best['rtt']:.1f} ms" if best else ''}. Screenshot = the newest one the model got for that turn; click to enlarge. <label><input type=checkbox onchange="document.body.classList.toggle('h',this.checked)"> hide noop turns</label></p>
+<p>{timing}{'' if best else ' (this session has no clock data from the Mac)'}{f"; Mac clock offset from its best ping, round trip {best['rtt']:.1f} ms" if best else ''}. Screenshot = the newest one the model got for that turn; click to enlarge. <label><input type=checkbox onchange="document.body.classList.toggle('h',this.checked)"> hide noop turns</label></p>
 <style>body.h tr.noop{{display:none}}</style>
 <table><tr><th>time (s)</th><th>screenshot it got</th><th>told with it</th><th>reasoning</th><th>action</th><th>timing</th></tr>{''.join(r for _, r in rows)}</table>
 <div id=z onclick="this.style.display='none'"><img id=zi></div>
