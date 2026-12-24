@@ -113,6 +113,28 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(s.link.messages[0][1])["units"], list(units))
         self.assertEqual(make_session("inkling", sizes=[[1600, 896]]).units, (1599, 895))
 
+    async def test_waits_use_original_completion_window(self):
+        # At turn 11 the original session has aged out the first acknowledgment.
+        # The shared prompt then uses the first post-action capture plus 50 ms.
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            with self.subTest(name=name):
+                s = make_session(name)
+                s.need, s.base = 1, (1, 1400.0)
+                for n in range(1, 11):
+                    s._ctrl(0, wire.ctrl(did=n, got=1000 + n * 200, done=1050 + n * 200))
+                f = frame(11)
+                f.t = 3200.0
+                self.assertNotIn(1, s.done_at)
+                self.assertIn("Taken 1.85 s after your last action.", s.stamp(f))
+
+    async def test_compact_requires_deepseek(self):
+        import server
+
+        for name in ("qwen4", "inkling", "glimmer"):
+            with self.subTest(name=name):
+                self.assertIs(server.session_module(session, Frames(name), {"compact": True}), session)
+        self.assertIs(server.session_module(session, Frames("deepseek"), {}), session)
+
     async def test_qwen_reference_prompt(self):
         # Computed from the exact system text at 9c58fd2, before Inkling and DeepSeek.
         s = make_session()
@@ -153,7 +175,10 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 s._say(0, 0, "click")
                 await s.turn(None)
                 self.assertEqual(s.log[-1]["text"], "«click!511,413»")
-        self.assertEqual(seen, [True, False, True])
+            # An explicit request to keep special tokens still takes priority.
+            async for _ in s._request([1], [], 1, keep_special=True):
+                pass
+        self.assertEqual(seen, [True, False, True, False])
         for kind, data in s.link.messages:
             if kind == wire.TOKENS:
                 for _, _, _, text in wire.parse_tokens(data):

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "live"), str(ROOT / "tests")]
+sys.path[:0] = [str(ROOT / "live"), str(ROOT / "tests"), str(ROOT)]
 
 
 def pair(lib):
@@ -44,6 +44,7 @@ def pair(lib):
 async def exercise(name, size, units, out):
     import cli
     import session
+    from server import session_module
     import wire
     from desk import Desk, Hands
     from test_live import Frames
@@ -59,9 +60,16 @@ async def exercise(name, size, units, out):
         desk.root.fill_rectangle(desk.root.create_gc(foreground=color), 0, target[1] - 24 + 16*i, desk.W, 16)
     desk.x.sync()
     task = "Click the green stripe and finish."
-    frames = Frames(name)
-    s = session.Session(frames.engine, server, frames, dict(
-        dump=False, sizes=[list(size)], prime=False, ahead=False, shrink_ahead=False, small=[]))
+    compact = name == "deepseek-compact"
+    opts = dict(dump=False, sizes=[list(size)], prime=False, ahead=False, shrink_ahead=False, small=[])
+    if compact:
+        from test_shared_deepseek import DSFrames, SHOT, CLICK
+        frames = DSFrames()
+        opts.update(compact=True, settle_ms=100)
+    else:
+        frames = Frames(name)
+    impl = session_module(session, frames, opts)
+    s = impl.Session(frames.engine, server, frames, opts)
     assert s.units == units
     x = round(target[0] * units[0] / (desk.W - 1))
     y = round(target[1] * units[1] / (desk.H - 1))
@@ -69,10 +77,18 @@ async def exercise(name, size, units, out):
     if name == "deepseek":
         point = f"<｜point｜>[[{point}]]<｜/point｜>"
     replies = iter([f"click!{point}»", 'done!"Stripe selected"»'])
+    if compact:
+        replies = iter([SHOT, CLICK.replace("[57, 26]", f"[{x}, {y}]"), "Stripe selected"])
     received = []
 
     async def scripted(ids, images, budget):
-        assert budget > 1 and images
+        assert budget > 1
+        if not images:
+            assert compact and not received
+            text = "ok</think>" + next(replies)
+            output = SimpleNamespace(text=text, token_ids=s.ctx.enc(text))
+            yield SimpleNamespace(outputs=[output], finished=True, num_cached_tokens=0)
+            return
         f = images[-1][1]
         raw = frames.stored[f.ident]
         assert (f.w, f.h) == size
@@ -81,7 +97,8 @@ async def exercise(name, size, units, out):
         i = (row * f.w + col) * 3
         assert raw[i:i + 3] == colors[1].to_bytes(3, "big")
         received.append(f.n)
-        text = ("" if s.ctx.lead else "ok" + s.ctx.mark + "«") + next(replies)
+        prefix = "ok</think>" if compact else ("" if s.ctx.lead else "ok" + s.ctx.mark + "«")
+        text = prefix + next(replies)
         # Exercise split tokens and an action that arrives in fragments.
         for offset in range(0, len(text), 3):
             chunk = text[offset:offset + 3]
@@ -108,7 +125,11 @@ async def exercise(name, size, units, out):
     assert result["status"] == "done" and result["text"] == "Stripe selected", result
     assert result["errors"] == 0 and len(received) == 2 and received[1] > received[0]
     turns = [t for t in s.log if "first" in t]
-    assert turns[0]["say"] == task and turns[0]["text"] == f"«click!{x},{y}»"
+    assert turns[0]["say"] == task
+    if compact:
+        assert [t["tool"] for t in turns] == ["screenshot", "left_click", "done"]
+        assert turns[0]["frame"] is None and turns[-1]["since_input_ms"] >= 100
+    assert turns[int(compact)]["text"] == f"«click!{x},{y}»"
     cursor = desk.pointer()
     assert cursor == target, (name, cursor, target)
     print(f"{name} {size[0]}x{size[1]}   input {x},{y}   target {target}   cursor {cursor}   {result['status']}")
@@ -120,6 +141,7 @@ async def check(out):
         ("inkling", (1280, 736), (1279, 735)),
         ("deepseek", (1600, 896), (999, 999)),
         ("glimmer", (1344, 896), (999, 999)),
+        ("deepseek-compact", (1600, 896), (1599, 895)),
     ]:
         await exercise(name, size, units, Path(out))
 
