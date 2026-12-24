@@ -3,6 +3,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE
+!/NOTICE
 !/docs/
 /docs/*
 !/docs/aim-trainer.gif
@@ -77,6 +79,7 @@ __pycache__/
 !/asr/
 /asr/*
 !/asr/*.py
+!/asr/earlybird.LICENSE
 !/asr/*.sh
 !/asr/x2/
 /asr/x2/*
