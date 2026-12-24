@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import wire
 
 sys.dont_write_bytecode = True
+LOCAL = os.environ.get("LIVE_ENGINE") == "ninfer"      # local.sh: a ninfer server on this machine in place of vLLM
+if LOCAL: import ninfer
 
 
 def options(run):  # settings can change between sessions without a restart
@@ -22,8 +24,18 @@ def options(run):  # settings can change between sessions without a restart
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+def vllm_client(argv):
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.entrypoints.launchers.api_server.entry import build_async_engine_client_from_engine_args
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    args = AsyncEngineArgs.add_cli_args(FlexibleArgumentParser()).parse_args(argv)
+    return build_async_engine_client_from_engine_args(AsyncEngineArgs.from_cli_args(args))
+
+
 def session_module(shared, frames, opts):
     # Session classes inherit from the current version of the shared module.
+    if LOCAL:
+        return importlib.reload(ninfer)
     if not frames.deepseek or not opts.get("compact"):
         return shared
     from deepseek import live_session
@@ -84,13 +96,9 @@ async def main(run, argv):
     threading.Thread(target=accept, daemon=True).start()
     while not (run / "go").exists(): await asyncio.sleep(.1)
     t0 = time.time()
-    from vllm.engine.arg_utils import AsyncEngineArgs
-    from vllm.entrypoints.launchers.api_server.entry import build_async_engine_client_from_engine_args
-    from vllm.utils.argparse_utils import FlexibleArgumentParser
-    args = AsyncEngineArgs.add_cli_args(FlexibleArgumentParser()).parse_args(argv)
-    async with build_async_engine_client_from_engine_args(AsyncEngineArgs.from_cli_args(args)) as engine:
+    async with (ninfer.client() if LOCAL else vllm_client(argv)) as engine:
         import session
-        frames = session.Frames(engine); sizes = [tuple(x) for x in options(run).get("sizes", [[1920, 1088]])]
+        frames = (ninfer if LOCAL else session).Frames(engine); sizes = [tuple(x) for x in options(run).get("sizes", [[1920, 1088]])]
         while True:                                                                    # an error here must not cost the loaded model: wait for new code
             try:
                 opts = options(run)
@@ -99,6 +107,7 @@ async def main(run, argv):
                 await warm(engine, frames, impl, sizes, opts)
                 break
             except Exception:
+                if LOCAL: raise                                                        # (no loaded model to lose here)
                 import traceback; traceback.print_exc(); print("warm-up failed; waiting for new code", flush=True); m = Path(session.__file__).stat().st_mtime
                 while Path(session.__file__).stat().st_mtime == m: await asyncio.sleep(.3)
                 await asyncio.sleep(.3); importlib.reload(wire); importlib.reload(session); frames = session.Frames(engine)
