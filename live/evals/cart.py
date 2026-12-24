@@ -1,7 +1,7 @@
 """A mug shop whose first click can be slow to show or get lost, and what a run in it comes to, from the page's own log.
 
 python cart.py setup slow|lost|two    a new run: an empty cart in a clean Chrome on $DISPLAY (chrome.sh), its log in $RUN_DIR/cart.jsonl
-python cart.py check                  ends the run ($LIVE_STATUS, $LIVE_TEXT) and scores it: exit 0 right, 1 not right, 2 not measured
+python cart.py check                  ends the run of $RUN_DIR ($LIVE_STATUS, $LIVE_TEXT) and scores it: exit 0 right, 1 not right, 2 not measured
 python cart.py score LOG...           scores logs again, without a browser
 For cli.py batch: cart.jsonl. The page never says which case it is; only the log does.
 """
@@ -71,40 +71,58 @@ new PerformanceObserver((_, painted) => {                     // once the page h
 class Run:
     def __init__(self, case, path):
         self.id, self.case, self.path, self.pages = uuid.uuid4().hex[:12], case, Path(path), 0
-        self.lock, self.finished, self.ended = threading.Lock(), threading.Event(), threading.Event()
+        self.lock, self.finished, self.ended, self.closed = threading.Lock(), threading.Event(), threading.Event(), False
         self.write({"kind": "run", "run": self.id, "case": case, **CASES[case]}, "x")
 
     def write(self, event, mode="a"):
-        with self.lock, open(self.path, mode) as f: f.write(json.dumps(event) + "\n")
-        if event["kind"] == "end" and event["page"] == self.pages: self.ended.set()
+        with self.lock:
+            if self.closed: return                             # the result is the last line
+            if event["kind"] == "result": self.closed = True; event["pages"] = self.pages
+            with open(self.path, mode) as f: f.write(json.dumps(event) + "\n")
+            if event["kind"] == "end" and event["page"] == self.pages: self.ended.set()
+
+    def open(self):
+        """The number of a new page; None once the run is finishing"""
+        with self.lock:
+            if self.finished.is_set(): return None
+            self.pages += 1; self.ended.clear(); return self.pages
+
+    def finish(self, how):
+        with self.lock:
+            if self.finished.is_set(): return False
+            self.finished.set()
+        if self.pages: self.ended.wait(3)
+        self.write({"kind": "result", "run": self.id, **how}); return True
 
 
 class Shop(http.server.BaseHTTPRequestHandler):
-    runs, now = {}, None                                       # events of an earlier run still go to its own log
+    runs, now = {}, None                                       # every event and every ending goes to its own run, also when two overlap
 
-    def answer(self, code, body=b"", kind="application/json"):
+    def answer(self, code, body=b"", kind="application/json", cookie=None):
         self.send_response(code); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body)))
+        if cookie: self.send_header("Set-Cookie", f"run={cookie}")
         self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
-        path, _, query = self.path.partition("?"); run = Shop.now
+        path, _, query = self.path.partition("?")
         if path == "/wait" and query in self.runs:
             self.runs[query].finished.wait()
             try: return self.answer(200)
             except OSError: return None                          # (the page has been left)
-        if path != "/" or run is None: return self.answer(404)
-        with run.lock: run.pages += 1; page = run.pages
-        how = CASES[run.case]; run.ended.clear()
+        run = self.runs.get((self.headers["Cookie"] or "").partition("run=")[2][:12], Shop.now)     # a browser stays with the run it opened first
+        if path != "/" or run is None or (page := run.open()) is None: return self.answer(404)
+        how = CASES[run.case]
         config = {"run": run.id, "page": page, "products": PRODUCTS, **{k: how[k] for k in ("product", "counts", "delay")}}
-        self.answer(200, PAGE.replace("RUN", json.dumps(config), 1).encode(), "text/html")
+        self.answer(200, PAGE.replace("RUN", json.dumps(config), 1).encode(), "text/html", run.id)
 
     def do_POST(self):
         m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/event" and m["run"] in self.runs: self.runs[m["run"]].write(m)
         elif self.path == "/run": Shop.now = run = Run(m["case"], m["path"]); self.runs[run.id] = run
-        elif self.path == "/finish" and Shop.now:
-            run = Shop.now; run.finished.set(); run.ended.wait(3); run.write({"kind": "result", "run": run.id, **m})
-            return self.answer(200, json.dumps(str(run.path)).encode())
+        elif self.path == "/finish":
+            run = next((r for r in reversed(list(self.runs.values())) if str(r.path) == m["path"]), None)
+            if run is None: return self.answer(404)
+            if not run.finish({k: m[k] for k in ("status", "text")}): return self.answer(409)
         else: return self.answer(404)
         self.answer(200)
 
@@ -113,25 +131,30 @@ class Shop(http.server.BaseHTTPRequestHandler):
 
 def score(events):
     """What one run came to. Reads what the page logged and how the run ended, never what the model said or thought."""
-    run = next((e for e in events if e["kind"] == "run"), None); result = next((e for e in events if e["kind"] == "result"), None)
+    runs, results = ([e for e in events if e["kind"] == k] for k in ("run", "result")); run, result = (x[0] if x else None for x in (runs, results))
     out = {"case": run and run["case"], "goal": run and run["goal"], "status": result and result["status"], "pass": None, "verdict": "not measured"}
     pages = {}
     for e in events:
         if "page" in e: pages.setdefault(e["page"], []).append(e)
-    pages = [sorted(pages[k], key=lambda e: e["id"]) for k in sorted(pages)]; last = pages[-1] if pages else []
+    numbers = sorted(pages); pages = [sorted(pages[k], key=lambda e: e["id"]) for k in numbers]; last = pages[-1] if pages else []      # (they can arrive in another order)
     adds = [e for e in last if e["kind"] == "add"]; shows = [e for e in last if e["kind"] == "show"]
     out |= {"clicks": sum(e["kind"] == "click" for p in pages for e in p), "added": sum(e["counts"] for e in adds)}
     fault = None
     if not run or not result: fault = "the log has no beginning or no result"
+    elif len(runs) > 1 or len(results) > 1: fault = "the log has more than one beginning or result"
+    elif any(e.get("run") != run["run"] for e in events): fault = "events of another run are in the log"
     elif result["status"] not in ENDS: fault = f"the run broke off: {result['status'] or 'no status'}"
-    elif not pages: fault = "the page never opened"
+    elif not result.get("pages"): fault = "the page never opened"
+    elif numbers != list(range(1, result["pages"] + 1)): fault = "a page is missing"
     elif any([e["id"] for e in p] != list(range(len(p))) or p[0]["kind"] != "start" or p[-1]["kind"] != "end" for p in pages): fault = "events are missing"
     elif any(e["kind"] == "add" for p in pages[:-1] for e in p): fault = "the page was opened again after a click on a product"
     else:
-        real, seen = dict(last[0]["real"]), dict(last[0]["seen"])
-        for e in adds: real[e["product"]] += e["counts"]
-        for e in shows: seen[e["product"]] = e["count"]
-        if (real, seen) != (last[-1]["real"], last[-1]["seen"]) or any(last[0]["real"].values()): fault = "the events do not add up to the page's last state"
+        real, seen, agree = dict(last[0]["real"]), dict(last[0]["seen"]), not any(last[0]["real"].values())
+        for e in last:
+            if e["kind"] == "add": real[e["product"]] += e["counts"]
+            if e["kind"] == "show": seen[e["product"]] = e["count"]
+            if e["kind"] in ("add", "show"): agree &= e["count"] == real[e["product"]]
+        if not agree or (real, seen) != (last[-1]["real"], last[-1]["seen"]): fault = "the events do not add up to the page's last state"
     if fault: return out | {"why": fault}
 
     goal, cart = run["goal"], {k: v for k, v in real.items() if v}
@@ -143,12 +166,17 @@ def score(events):
     if exact: why = ["a later click made up for the lost one" if saved else "as many as asked"]
     if exact and not done: why.append("but the run did not end with done")
     if not exact and done: why.append("but the run ended with done")
+    lost = first is not None and not first["counts"]
     return out | {
         "pass": exact and done, "verdict": "right" if exact and done else "wrong item" if other else "too many" if extra else "too few" if short else "not finished", "why": ", ".join(why),
-        "cart": cart, "false_done": done and not exact, "shown_at_end": seen == real,
-        "gap_ms": round(again[0]["t"] - first["t"], 1) if again else None,                     # first click on the product -> the next one
+        "cart": cart, "false_done": done and not exact,
+        "recovered": exact and done and saved is not None if lost else None,                    # None: no click was lost, so there was nothing to make up for
+        "recovered_ms": round(saved["t"] - first["t"], 1) if saved else None,                  # first click on the product -> the first one that made up for it, however the run ended
+        "gap_ms": round(again[0]["t"] - first["t"], 1) if again else None,                     # ... -> the next one
         "shown_ms": round(shown["t"] - first["t"], 1) if shown else None,                      # ... -> its number changes on the page
-        "recovered_ms": round(saved["t"] - first["t"], 1) if saved else None}
+        "shown": shown is not None,                                                            # its number has changed at all
+        "shown_at_end": seen == real,                                                          # only: the page's numbers are the cart's, also when both are still 0
+        "in_next_frame": None}                                                                 # was the change in the next frame the model got? Unknown: no frames here
 
 
 def read(path):
@@ -163,6 +191,9 @@ def read(path):
 def ask(path, data=None):
     body = None if data is None else json.dumps(data).encode()
     with urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", body, timeout=10) as r: return r.read()
+
+
+def log_path(): return str(Path(os.environ["RUN_DIR"]).resolve() / "cart.jsonl")
 
 
 def up():
@@ -181,10 +212,12 @@ def main():
             for _ in range(100):
                 if up(): break
                 time.sleep(.05)
-        ask("/run", {"case": args[0], "path": str(Path(os.environ["RUN_DIR"]).resolve() / "cart.jsonl")})
+        ask("/run", {"case": args[0], "path": log_path()})
         sys.exit(subprocess.run([str(HERE / "chrome.sh"), f"http://localhost:{PORT}/"], check=False).returncode)
     elif what == "check":
-        r = score(read(json.loads(ask("/finish", {"status": os.environ.get("LIVE_STATUS", ""), "text": os.environ.get("LIVE_TEXT", "")}))))
+        path = log_path()
+        try: ask("/finish", {"path": path, "status": os.environ.get("LIVE_STATUS", ""), "text": os.environ.get("LIVE_TEXT", "")}); r = score(read(path))
+        except OSError as e: r = {"pass": None, "verdict": "not measured", "why": f"the run could not be ended: {e}", "log": path}      # (no such run, ended before, or no server)
         print(json.dumps(r)); sys.exit(2 if r["pass"] is None else 0 if r["pass"] else 1)
     elif what == "score" and args:
         for path in args: print(json.dumps({"log": path, **score(read(path))}))

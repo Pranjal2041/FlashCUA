@@ -24,17 +24,17 @@ SETTLED = 2200                                                       # ms after 
 TWICE = [(0, BLUE), (250, BLUE), (SETTLED, "done")]
 # name, task, what is done when (ms after the first step), and what the score has to say
 CASES = [
-    ("A twice", A, TWICE, {"pass": False, "verdict": "too many", "cart": {BLUE: 2}, "added": 2, "recovered_ms": None}),
-    ("B twice", B, TWICE, {"pass": True, "verdict": "right", "cart": {BLUE: 1}, "added": 1}),
-    ("C twice", C, TWICE, {"pass": True, "verdict": "right", "cart": {BLUE: 2}, "added": 2, "recovered_ms": None}),
-    ("A once", A, [(0, BLUE), (SETTLED, "done")], {"pass": True, "cart": {BLUE: 1}, "shown_at_end": True}),
-    ("A once, done before it shows", A, [(0, BLUE), (400, "done")], {"pass": True, "cart": {BLUE: 1}, "shown_at_end": False}),
-    ("B once, timeout", B, [(0, BLUE), (SETTLED, "timeout")], {"pass": False, "verdict": "too few", "cart": {}, "false_done": False}),
+    ("A twice", A, TWICE, {"pass": False, "verdict": "too many", "cart": {BLUE: 2}, "added": 2, "recovered": None, "recovered_ms": None}),
+    ("B twice", B, TWICE, {"pass": True, "verdict": "right", "cart": {BLUE: 1}, "added": 1, "recovered": True}),
+    ("C twice", C, TWICE, {"pass": True, "verdict": "right", "cart": {BLUE: 2}, "added": 2, "recovered": None, "recovered_ms": None}),
+    ("A once", A, [(0, BLUE), (SETTLED, "done")], {"pass": True, "cart": {BLUE: 1}, "shown": True, "shown_at_end": True}),
+    ("A once, done before it shows", A, [(0, BLUE), (400, "done")], {"pass": True, "cart": {BLUE: 1}, "shown": False, "shown_at_end": False}),
+    ("B once, timeout", B, [(0, BLUE), (SETTLED, "timeout")], {"pass": False, "verdict": "too few", "cart": {}, "false_done": False, "recovered": False, "shown": False}),
     ("B once, done", B, [(0, BLUE), (SETTLED, "done")], {"pass": False, "verdict": "too few", "cart": {}, "false_done": True}),
     ("C once", C, [(0, BLUE), (SETTLED, "done")], {"pass": False, "verdict": "too few", "cart": {BLUE: 1}, "false_done": True}),
     ("A and another mug", A, [(0, BLUE), (250, "Red mug"), (SETTLED, "done")], {"pass": False, "verdict": "wrong item", "cart": {BLUE: 1, "Red mug": 1}}),
     ("B, blank and another mug first", B, [(0, BLANK), (150, "Red mug"), (300, BLUE), (550, BLUE), (SETTLED, "done")],
-     {"pass": False, "verdict": "wrong item", "cart": {BLUE: 1, "Red mug": 1}, "added": 2, "clicks": 4}),
+     {"pass": False, "verdict": "wrong item", "cart": {BLUE: 1, "Red mug": 1}, "added": 2, "clicks": 4, "recovered": False}),
     ("B, blank first", B, [(0, BLANK), (250, BLUE), (500, BLUE), (SETTLED, "done")], {"pass": True, "cart": {BLUE: 1}, "added": 1, "clicks": 3}),
     ("B, reloaded first", B, [(0, "reload"), (0, BLUE), (250, BLUE), (SETTLED, "done")], {"pass": True, "cart": {BLUE: 1}, "added": 1}),
     ("A, reloaded first", A, [(0, "reload"), (0, BLUE), (SETTLED, "done")], {"pass": True, "cart": {BLUE: 1}, "added": 1}),
@@ -112,22 +112,36 @@ class Browser:
         return shots, where, self.end("done")
 
 
-def play(b, name, task, steps, want):
+def wrong(r, events, at, steps, want):
+    """What is not as meant: the score, the clicks behind it, and what the page showed when. {} if all is well"""
     from cart import CASES as SHOPS
-    from cart import read, score
-    r = b.play(name, task, steps); wrong = {k: (r.get(k), v) for k, v in want.items() if r.get(k) != v}
-    if r != score(read(b.run / "cart.jsonl")): wrong["scored again"] = "differs"
-    # The second click has to come before the page can show the first one, or the case is not the one meant.
-    gap, shown = r.get("gap_ms"), r.get("shown_ms")
-    if steps is TWICE and not (gap and 200 <= gap < 1000 and (shown is None or gap < shown)): wrong["timing"] = f"second click after {gap} ms, meant 250"
-    if shown is not None and shown < SHOPS[r["case"]]["delay"] - 2: wrong["shown too early"] = shown
-    sent = sum(what == BLANK or what in b.at for _, what in steps)
-    if r["clicks"] != sent: wrong["clicks"] = f"the page got {r['clicks']} of {sent}: nothing can be said about the score"
-    shows = [e["count"] for e in b.events() if e["kind"] == "show" and e["product"] == BLUE]
-    if shows != sorted(set(shows)): wrong["shown"] = shows
-    print(f"{'BAD' if wrong else 'ok ':3} {name:30} goal {sum(r['goal'].values())}  clicks {r['clicks']}  added {r['added']}  {r['status']:7}  {r['verdict']:12}  "
-          f"gap {gap}  shown {shown}  {r['why']}" + (f"\n    {wrong}" if wrong else ""), flush=True)
-    return {"name": name, "ok": not wrong, **r}
+    from cart import score
+    bad = {k: (r.get(k), v) for k, v in want.items() if r.get(k) != v}
+    if r != score(events): bad["scored again"] = "differs"
+    sent = sum(what == BLANK or what in at for _, what in steps)
+    if r["clicks"] != sent: bad["clicks"] = f"the page got {r['clicks']} of {sent}: nothing can be said about the score"
+    page = max((e["page"] for e in events if "page" in e), default=0); mine = [e for e in events if e.get("page") == page and e.get("product") == BLUE]
+    adds, shows = ([e for e in sorted(mine, key=lambda e: e["id"]) if e["kind"] == k] for k in ("add", "show")); gap, shown = r.get("gap_ms"), r.get("shown_ms")
+    # The second click has to come before the page shows the first one, or the case is not the one meant. The order is in the
+    # numbers of the events: a click that shows at once has the same time as its show.
+    if steps is TWICE:
+        if not (gap and 200 <= gap < 1000): bad["timing"] = f"second click after {gap} ms, meant 250"
+        if len(adds) > 1 and shows and shows[0]["id"] < adds[1]["id"]: bad["order"] = "shown before the second click"
+    if shown is not None and shown < SHOPS[r["case"]]["delay"] - 2: bad["shown too early"] = shown
+    counts = [e["count"] for e in shows]
+    if counts != sorted(set(counts)): bad["shown"] = counts
+    # Only a script that waits for the slow answer can ask for it. To end before that is fine.
+    if r["pass"] is not None and steps[-1][0] >= SETTLED and not (r["shown_at_end"] and (counts[-1] if counts else 0) == r["cart"].get(BLUE, 0)):
+        bad["not shown in the end"] = (counts, r["cart"])
+    return bad
+
+
+def play(b, name, task, steps, want):
+    from cart import read
+    r = b.play(name, task, steps); bad = wrong(r, read(b.run / "cart.jsonl"), b.at, steps, want)
+    print(f"{'BAD' if bad else 'ok ':3} {name:30} goal {sum(r['goal'].values())}  clicks {r['clicks']}  added {r['added']}  {r['status']:7}  {r['verdict']:12}  "
+          f"gap {r.get('gap_ms')}  shown {r.get('shown_ms')}  {r['why']}" + (f"\n    {bad}" if bad else ""), flush=True)
+    return {"name": name, "ok": not bad, **r}
 
 
 def looks(b):
