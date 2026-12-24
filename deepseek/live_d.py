@@ -56,7 +56,7 @@ def engine_args(tp):
 
 
 ARGS = engine_args(TP)
-ENV = {}
+ENV = {"VLLM_RT_PREENCODE": "1", "VLLM_RT_TENSOR_DELTA": "1"}
 RUN = {"HF_HUB_OFFLINE": "1", "VLLM_ENGINE_READY_TIMEOUT_S": "2400", "PYTHONPATH": "/v1"}
 
 

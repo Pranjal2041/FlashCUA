@@ -395,9 +395,11 @@ class Context:
 
 
 class Session:
+    context_type = Context
+
     def __init__(self, engine, link, frames, o):
         self.engine, self.link, self.frames, self.o, self.loop = engine, link, frames, o, asyncio.get_running_loop()
-        self.ctx = Context(frames)
+        self.ctx = self.context_type(frames)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
@@ -408,12 +410,16 @@ class Session:
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
-    def _settings(self):
+    def _history_settings(self, shots):
         # Options can change within a session. Preserve the history and its
         # resolution boundary, but recompute prefixes for the new prompt.
         self.next = self.shrunk = self.ahead_done = None
-        o, G, I, D = self.o, self.frames.glimmer, self.frames.inkling, self.frames.deepseek; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.shots = int(o.get("shots", 1 if D else 0)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 308] if G else [480, 280] if I else [714, 420] if D else [448, 256])) or None
+        o, G, I, D = self.o, self.frames.glimmer, self.frames.inkling, self.frames.deepseek; self.keep = tuple(o.get("keep", KEEP)); self.full = int(o.get("full", FULL)); self.shots = int(o.get("shots", shots)); self.full_keep = int(o.get("full_keep", 16)); self.one = bool(o.get("one", True)); self.keep_waits = bool(o.get("keep_waits", True)); self.small = tuple(o.get("small", [448, 308] if G else [480, 280] if I else [714, 420] if D else [448, 256])) or None
         if self.small: self.frames.template(*self.small)                                     # (made here, so that the thread that shrinks only reads it)
+
+    def _settings(self):
+        o, G, I, D = self.o, self.frames.glimmer, self.frames.inkling, self.frames.deepseek
+        self._history_settings(1 if D else 0)
         self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
         s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {**({"temperature": 0.6, "top_p": 0.95} if I else {"temperature": 1.0, "top_p": 1.0} if D else {"temperature": 1.0, "top_p": 0.95, "top_k": 64 if G else 20}), **o.get("sampling", {})}     # (the model card's, for thinking; Inkling's card gives none)
         t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
@@ -454,7 +460,14 @@ class Session:
         except RuntimeError: pass
 
     def _pixels(self, t, b):
-        n, t_cap, base, w, h, acted, px, py, body = wire.parse_frame(b); mi = self.frames.mi; key = f"{self.name}-{n}"
+        n, t_cap, base, w, h, acted, px, py, body = wire.parse_frame(b)
+        key = f"{self.name}-{n}"
+        raw = self._decode(t, n, base, w, h, body, key)
+        if raw is None: return
+        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py), raw=raw if self.frames.raw else None); self.loop.call_soon_threadsafe(self._frame, f, raw)
+
+    def _decode(self, t, n, base, w, h, body, key):
+        mi = self.frames.mi
         header = bytes(body[:4])
         whole = header == b"KEY1" or (header == b"H265" and len(body) > 4 and body[4] and base == wire.NONE)
         if self.lost and not whole: return                                          # a fresh picture is on its way; nothing is done on a doubtful one
@@ -482,7 +495,7 @@ class Session:
         mi._store_raw_frame(key, w, h, raw); self.pix = raw
         self.view += len(body) > 0
         if len(body) > 20000: self.link.send(wire.LOG, wire.ctrl(seen=[n, t, now()]))
-        f = Frame(n, t_cap, w, h, acted, key, self.frames.item(w, h, raw), t, self.view, None if px == wire.OFF else (px, py), raw=raw if self.frames.raw else None); self.loop.call_soon_threadsafe(self._frame, f, raw)
+        return raw
 
     def _frame(self, f, raw):
         # V on every frame. One GPU queue still: while P or A runs it waits for their end, where it costs the action nothing and the next P starts at the same moment.
@@ -505,14 +518,19 @@ class Session:
         self.link.send(wire.LOG, wire.ctrl(heard=m["sentence"], last=m["last"], end=m["end"])); self.log.append(dict(m, got=now())); self._say(now(), m["end"], m["sentence"])
 
     def _ctrl(self, t, b):
-        import json
-        m = json.loads(b)
+        self._control(t, json.loads(b))
+
+    def _control(self, t, m, *, keep_ack=None):
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
         if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []     # (the Mac lets go of everything held and takes the drawings away)
         if "after_action" in m: self.after = bool(m["after_action"])
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
-        if "did" in m and "done" in m: self.done_at[int(m["did"])] = max(float(m["done"]), self.done_at.get(int(m["did"]), 0.0)); [self.done_at.pop(k) for k in [k for k in self.done_at if k < int(m["did"]) - 8]]
+        if "did" in m and "done" in m:
+            n = int(m["did"])
+            self.done_at[n] = max(float(m["done"]), self.done_at.get(n, 0.0))
+            for k in list(self.done_at):
+                if k < n - 8 and k != keep_ack: del self.done_at[k]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
         self.wake.set()
@@ -522,21 +540,30 @@ class Session:
         """Is there a frame to act on: one not used yet, and taken after the last action was carried out?"""
         return f is not None and f.n > self.used and (not self.after or f.acted >= self.need or now() - self.need_at > 1500)
 
+    def _select_turn(self, f, t, fresh):
+        if f is None or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
+            return False, None
+        return True, f if fresh else None
+
     async def run(self):
         while not self.closed:
             f, t = self.latest, now(); fresh = self.fresh(f)
             if self.o.get("prime", True) and self.resting and not self.said and f is not None and f.n > self.primed and not self.held: await self.prime(f); continue
-            if f is None or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
+            ready, frame = self._select_turn(f, t, fresh)
+            if not ready:
                 self.wake.clear()
                 try: await asyncio.wait_for(self.wake.wait(), max(.001, (self.hold - t) / 1e3) if t < self.hold and fresh and not self.resting else .5)
                 except asyncio.TimeoutError: pass
                 continue
             self.busy = True
             if fresh and self.last_end: self.gaps = (self.gaps + [f.at - self.last_end])[-8:]      # (how long the GPU sits idle between turns)
-            try: await self.turn(f if fresh else None)
+            try: await self.turn(frame)
             finally: self.busy = False; self._see(); self.last_end = now()
-            await self.shrink_ahead()
-            await self.prepare()
+            await self._prefetch()
+
+    async def _prefetch(self):
+        await self.shrink_ahead()
+        await self.prepare()
 
     def stamp(self, f):
         """When the screenshot was taken, counted from the moment the last action had been carried out on the Mac."""
@@ -561,11 +588,11 @@ class Session:
             async for _ in self._request(ids[:seen], at, 1): pass
         finally: self.busy = False; self._see()
 
-    def _request(self, ids, at, max_tokens):
+    def _request(self, ids, at, max_tokens, *, keep_special=False, keep_pixels=False):
         from vllm.inputs.engine import mm_input
         from vllm.multimodal.inputs import MultiModalKwargsItems
         from vllm.sampling_params import RequestOutputKind, SamplingParams
-        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=not self.frames.inkling)      # (Inkling: its reply's parts are told apart by special tokens)
+        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=not (self.frames.inkling or keep_special))      # (Inkling: its reply's parts are told apart by special tokens)
         if at:
             items = [None if f.sent else f.item for _, f in at]; pl = [dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=o) for o, f in at]
             p = mm_input(ids, MultiModalKwargsItems({"image": items}), {"image": [f.ident for _, f in at]}, {"image": pl})
@@ -573,17 +600,24 @@ class Session:
             from vllm.inputs.engine import tokens_input
             p = tokens_input(ids)
         for _, f in at:
-            if f.sent and not self.o.get("dump", True): f.item = None                             # (the engine has it: the pixels need not be kept for as long as the conversation)
+            if f.sent and not keep_pixels and not self.o.get("dump", True): f.item = None                             # (the engine has it: the pixels need not be kept for as long as the conversation)
             f.sent = True
         return self.engine.generate(p, sp, f"{self.name}-{self.nreq}")
 
     def _send(self):
         self.link.send(wire.TOKENS, wire.tokens([(n, f, fin, t.encode()) for n, f, fin, t in self.acts[-3:]]))
 
-    async def turn(self, f):
-        c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False; redo = 0
-        if f is not None: self.used = f.n
-        small = self.loop.run_in_executor(None, self._shrink, f, None if f.raw is not None else f.item["pixel_values"].data) if f is not None and self.small and f.item is not None else None     # (made while the turn runs)
+    def _track_held(self, command):
+        for m in re.finditer(r"(?:^|[>«])\s*(keydown|keyup|mousedown|mouseup|done|fail)!([^>»]*)", command):    # what is held down from now on
+            keys = [k.strip().strip('"').lower() for k in m[2].split(",") if k.strip()]
+            if m[1] == "keydown": self.pressed += [k for k in keys if k not in self.pressed]
+            elif m[1] == "keyup": self.pressed = [k for k in self.pressed if k == "the mouse button" or (keys and k not in keys)]
+            elif m[1] == "mousedown": self.pressed = [k for k in self.pressed if k != "the mouse button"] + ["the mouse button"]
+            elif m[1] == "mouseup": self.pressed = [k for k in self.pressed if k != "the mouse button"]
+            else: self.pressed = []
+
+    def _compact_history(self):
+        c = self.ctx
         n_img = c.shown(c.cut); full = sum(c.turns[i].small is not None for i in range(c.full_from, len(c.turns)))
         if full >= self.full_keep:                                                      # the full screenshots in the history become small, all at once
             c.full_from = len(c.turns)
@@ -596,6 +630,12 @@ class Session:
                     if c.turns[k].say: k += 1
                     else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut)); c.full_from = max(0, c.full_from - (k < c.full_from))
                 if c.length() <= self.full: break
+
+    async def turn(self, f):
+        c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False
+        if f is not None: self.used = f.n
+        small = self.loop.run_in_executor(None, self._shrink, f, None if f.raw is not None else f.item["pixel_values"].data) if f is not None and self.small and f.item is not None else None     # (made while the turn runs)
+        self._compact_history()
         if self.shots:
             # A text-only follow-up still needs the newest screenshot.
             k, cut = int(f is not None), len(c.turns)
@@ -605,6 +645,10 @@ class Session:
             c.cut = cut
         t_turn = now()
         if self.o.get("ahead", True) and c.full_from == len(c.turns) and not self.shots: await self.ahead()
+        await self._generate_turn(f, say, heard, small, t_turn)
+
+    async def _generate_turn(self, f, say, heard, small, t_turn):
+        c, redo = self.ctx, 0
         while True:
             t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
             async for out in gen:
@@ -639,13 +683,7 @@ class Session:
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"; evs = re.findall(r'(?:^|>)\s*([a-z]+)!((?:"[^"]*"|[^>»"])*)', body)
         draw = bool(evs) and all(n in DRAW for n, _ in evs)                                 # (drawings change nothing in the screenshots: no waiting for them)
-        for m in re.finditer(r"(?:^|[>«])\s*(keydown|keyup|mousedown|mouseup|done|fail)!([^>»]*)", "«" + body):    # what is held down from now on
-            keys = [k.strip().strip('"').lower() for k in m[2].split(",") if k.strip()]
-            if m[1] == "keydown": self.pressed += [k for k in keys if k not in self.pressed]
-            elif m[1] == "keyup": self.pressed = [k for k in self.pressed if k == "the mouse button" or (keys and k not in keys)]
-            elif m[1] == "mousedown": self.pressed = [k for k in self.pressed if k != "the mouse button"] + ["the mouse button"]
-            elif m[1] == "mouseup": self.pressed = [k for k in self.pressed if k != "the mouse button"]
-            else: self.pressed = []
+        self._track_held("«" + body)
         if not idle and not draw: self.need, self.need_at = self.n, t_end
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True

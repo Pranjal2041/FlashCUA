@@ -8,12 +8,24 @@ Live has a small Swift panel on macOS and a command-line client for Linux. A Rus
 | --- | --- | --- | --- | --- |
 | `qwen4` (default) | One B300 or B200 | 1280×736 and 1920×1088 | 0–1279, 0–735 | MTP, 5 draft tokens, 6-token verify kernel |
 | `inkling` | Two B300s | 1280×736 | Pixels of the first configured size | DSpark, 7 draft tokens |
-| `deepseek` | Four B300s by default, two with `DS_TP=2` | 1600×896 | 0–999 on each axis | DSpark |
+| `deepseek` | Four B300s by default, two with `DS_TP=2` | 1600×896 | Pixels of the first configured size | DSpark |
 | `glimmer` | One B300 | 1344×896 | 0–999 on each axis | DFlash, 15 draft tokens |
 
-`SIZES` is a JSON list of `[width, height]` pairs, for example `SIZES='[[1280,736]]'`. It does not change the capture size on a client. Set the client's size separately, using multiples of 32. For Inkling, keep its size equal to the first configured pair. For Qwen4, the historical system prompt names 1280×720 and the client maps to a 1280×736 frame. The mapping is retained for compatibility. Changing the prompt or coordinate system is a separate experiment.
+`SIZES` is a JSON list of `[width, height]` pairs, for example `SIZES='[[1280,736]]'`. It does not change the capture size on a client. Set the client's size separately, using multiples of 32. For Inkling and DeepSeek, keep its size equal to the first configured pair. For Qwen4, the historical system prompt names 1280×720 and the client maps to a 1280×736 frame. The mapping is retained for compatibility. Changing the prompt or coordinate system is a separate experiment.
 
-DeepSeek uses the specialized decode backend and FP8 KV cache at TP4. Its TP2 profile uses the standard backend. The default prompt asks for point tags. `{"calls":true}` selects the experimental tool-call format. The image path pads a scaled frame to the patch grid. When resizing, Live uses bilinear interpolation and the upstream processor uses bicubic. [The CPU comparison](../tools/check_vllm.py) checks the padding and reports the channel differences on sample screens.
+### DeepSeek on a Mac
+
+`LIVE_MODEL=deepseek` runs [the same Live session loop](session.py) as Qwen4. The four-GPU profile uses latency-specialized decode and FP8 KV. The two-GPU profile uses the standard decode backend. The [DSML adapter](../deepseek/compact_dsml.py) uses the [Mac prompt and tools](../deepseek/mac_policy.py) with low reasoning effort. Live defaults to temperature 1.0 and `top_p` 1.0 for DeepSeek. It keeps the tokenizer's native compact DSML tool format and screenshot pixels. On a 1600×896 capture, the bottom right pixel is (1599, 895).
+
+The [DeepSeek session](../deepseek/live_session.py) inherits the Live scheduler and screenshot history. Its [vLLM patch](../deepseek/live_vllm.patch) is applied on top of the shared Live patch only for this profile.
+
+The system and conversation prefix can be prefetched while the Mac is idle. The vision encoder can process a new frame independently. DeepSeek requests the first screenshot, then chooses one action per observation. Live streams typed text to the Mac while the model writes it. Clicks and key chords are sent when the first complete invocation has been validated. Live translates these calls into the same wire commands the Mac already executes for Qwen4.
+
+The server waits for a frame captured at least 100 ms after input by default. Live checks both the acknowledged action ID and the elapsed time on the Mac's clock. A poll can still show the old screen. The prompt asks DeepSeek to call `wait` for at least a second if an expected change is missing. Waiting preserves the input timestamp. A visible result can be acted on immediately. There is no repeat-click filter.
+
+`press_key` taps a key or shortcut. `key_down` holds keys across screenshots, and `key_up` releases the named keys or `all`. The screenshot message lists the keys currently held. Stopping Live releases them. `point` draws a ring for five seconds without moving the cursor or clicking.
+
+The [processor comparison](../tools/check_vllm.py) checks patch values against the pinned vLLM processor. Live uses bicubic padding on the same grid. On a black menu bar, it masks an isolated purple recording dot on the model copy only. The original pixels stay available to decode the next frame delta.
 
 ## Set up the server
 
@@ -40,10 +52,18 @@ Preparing the sources and Linux transport is local. It can download Rust depende
 live/serve.sh prepare
 ```
 
+For DeepSeek, use `LIVE_MODEL=deepseek live/serve.sh prepare` to include the extra vision worker patch.
+
 **The following command allocates cloud GPUs.** This example requests a single B300 for Qwen4 with server speech disabled. Use the same value of `LIVE_RUN` in all shells when running multiple servers.
 
 ```bash
 N=1 HOURS=1 IDLE=20 GPU=B300 LIVE_ASR=0 LIVE_MODEL=qwen4 live/serve.sh
+```
+
+To run DeepSeek and probe the network from the Mac, use the Mac's registered host name and set Live to 1600×896.
+
+```bash
+N=1 MAC=my-mac LIVE_MODEL=deepseek live/serve.sh
 ```
 
 With `N` omitted, the launcher probes four candidates for Qwen4 or Glimmer and two for Inkling or DeepSeek. Each candidate requests the GPU count in the table. Only the worker with the lowest measured round trip proceeds to model loading. Probing can itself incur charges. `WHICH` selects comma-separated Modal regions and defaults to `us-east`. The default duration is three hours. The function timeout is four hours including startup. `IDLE` is in minutes and zero disables the idle limit.
@@ -56,7 +76,7 @@ live/serve.sh push '{"dump":false}'
 live/serve.sh stop
 ```
 
-`push` reloads the session, wire, speech and prompt files for the next session. A supplied JSON object replaces the prior override object. A code-only push keeps the overrides. A new launch is needed for engine flags, models and kernels.
+`push` reloads the session, wire, speech and prompt files for the next session. For a DeepSeek worker, it also reloads the DeepSeek session, DSML adapter and Mac policy. A supplied JSON object replaces the prior override object. A code-only push keeps the overrides. A new launch is needed for engine flags, models and kernels.
 
 The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for a separate run ID, endpoint and logs. The key is shared from `live/.run/key`. The optional `MAC` setting names a machine registered with the external `ut` tool. It probes from that Mac and copies the endpoint to `~/live/endpoint.json`. Without `MAC`, probing runs on the launcher host.
 
@@ -76,7 +96,15 @@ LIVE_SIGN_IDENTITY=- bash bundle.sh
 
 The example creates a local ad hoc signed `Live.app`. Set `LIVE_SIGN_IDENTITY` to a signing identity for a stable local identity across rebuilds. Without the variable, the script looks for an Apple Development or Developer ID Application identity, then falls back to ad hoc signing. The optional `MAC=my-mac live/push_mac.sh` helper transfers the client sources and builds them in `~/live` using `ut`.
 
-The panel reads `~/live/endpoint.json`, a private JSON object with string fields `relay`, `key` and optionally `asr` (`"0"` or `"1"`). If configuring manually, copy the printed relay and the key from `live/.run/key` over a trusted channel and restrict the file to its owner. Run `.build/release/Live app --size 1280x736 --tick 100` for explicit settings. Saved preferences can override the defaults when flags are omitted. A 100 ms tick is the screen sampling period, not a measured answer time.
+The panel reads `~/live/endpoint.json`, a private JSON object with string fields `relay`, `key` and optionally `asr` (`"0"` or `"1"`). If configuring manually, copy the printed relay and the key from `live/.run/key` over a trusted channel and restrict the file to its owner. Saved preferences can override the defaults when flags are omitted. The `--tick` value sets the screen sampling period in milliseconds.
+
+Launch the app with the capture size for your server. For the default DeepSeek profile, run this from `live/mac` with Live closed.
+
+```bash
+open Live.app --args app --size 1600x896 --tick 100
+```
+
+For the default Qwen4 profile, use `--size 1280x736`.
 
 - Allow Screen Recording and Accessibility for the client. Start by typing a request and pressing Return. From pause this starts with the microphone off.
 - The microphone button starts voice input. Server recognition sends audio to the configured server. Setting the `voice` preference to `mac` uses the system recognizer and sends text. Voice modes may require Microphone and Speech Recognition permissions.
@@ -88,17 +116,19 @@ The panel reads `~/live/endpoint.json`, a private JSON object with string fields
 
 ## Context and timing
 
-The Live engine uses a 131,072-token limit by default. The server can prefill a frame while waiting for a request. The turn loop normally waits for the client to report an applied action before using a new frame. It can proceed after a 1.5-second fallback if the acknowledgment has not arrived.
+The Live engine uses a 131,072-token limit by default. Qwen4 can prefill a frame while waiting for a request. Its default loop allows a frame after 1.5 seconds without an acknowledgment. The DeepSeek Mac profile requires an acknowledgment for input and stops with a visible error if it cannot get a fresh observation within eight seconds.
 
 - Each captured turn can prepare a smaller image during generation. By default the session switches the previous batch to small images after 16 eligible screenshots. Waits are retained unless `keep_waits` is disabled.
 - `shrink_ahead` prepares the future small-image prefix in groups of four turns and handles any final remainder. It waits for at least three gap samples and compares recent gaps against measured prefill time. It skips preparation when a fresh frame or instruction is queued. The foreground turn commits the change. This predicts idle time and cannot guarantee a latency reduction.
-- `keep` defaults to `[120,240]`. The normal history path collapses older screenshots in batches. The `full` threshold of 115,000 estimated tokens can force earlier shortening. DeepSeek defaults to `shots=1`, keeping the newest screenshot even on a text-only follow-up.
+- `keep` defaults to `[120,240]`. The normal history path collapses older screenshots in batches. The `full` threshold of 115,000 estimated tokens can force earlier shortening. DeepSeek keeps the conversation across follow-ups on the same connection. It uses 714×420 thumbnails (182 tokens) after each group of 16 full screens, instead of 882 tokens per 1600×896 image. Its history is bounded by image and token budgets. There is no fixed number of calls per request.
 - For a controlled comparison, use `{"shrink_ahead":false}`. This leaves the older prefix prefill (`ahead`) and history collapse preparation (`prepare` in the code) separate. Inspect the `shrunk` and `prepared` records in session logs to see what actually ran.
+
+DeepSeek logs `tool`, `effort`, `system_sha256`, `since_input_ms`, `sends`, `images`, `full_images`, `cut` and `cached` for each turn. The `v` timestamp records an early vision submission. Only a matching worker event (`worker.preencode_hit` with profiling enabled) proves reuse. `first` measures the first generated token, which may precede a usable action. `first_send` records the first command bytes sent to the client. Use the Mac's own frame and action completion times for end-to-end measurements.
 
 ## Privacy and deployment
 
 Treat this as a research system for trusted environments. The rendezvous sends the shared key over an unencrypted TCP relay. The direct QUIC implementation does not authenticate a public server certificate. Restrict network access to trusted peers. Do not expose the controller, reload interface, or development servers to untrusted clients.
 
-The server saves session JSON with instructions, actions, timings, and by default screenshots and rendered prompts. `{"dump":false}` disables screenshot and prompt dumps for subsequent sessions. Other session records remain. The Linux client writes its own screenshots and reports. Generated HTML can contain sensitive content. Keep these files private. Only run trusted replay data, shell setup and check commands, and serialized Python inputs.
+The server saves instructions, actions, and timings in session JSON. By default, it also saves screenshots, rendered prompts, and each compact DeepSeek turn's reasoning. Set `{"dump":false}` to omit those three items from subsequent sessions. The Linux client writes its own screenshots and reports. Generated HTML can contain sensitive content. Keep these files private. Only run trusted replay data, shell setup and check commands, and serialized Python inputs.
 
-For local review, use `python live/viewer.py PATH_TO_SESSION OUTPUT.html`. The [design notes](DESIGN.md) document historical experiments.
+For local review, run `python live/viewer.py PATH_TO_SESSION OUTPUT.html`. The viewer shows the reasoning effort and image count for compact DeepSeek sessions. Expand a turn to see the raw tool call and any saved message history. The [design notes](DESIGN.md) document historical experiments.

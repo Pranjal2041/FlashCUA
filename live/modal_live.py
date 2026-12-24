@@ -21,7 +21,7 @@ if modal.is_local():
     if model not in ("qwen4", "glimmer", "inkling", "deepseek"):
         raise ValueError(f"Unsupported LIVE_MODEL: {model}")
     if model != "glimmer":
-        set_live_source()
+        set_live_source("deepseek" if model == "deepseek" else "live")
 GLIMMER = os.environ.get("LIVE_MODEL") == "glimmer" if modal.is_local() else Path("/glive/live_g.py").exists()     # LIVE_MODEL=glimmer: Muse Glimmer 1.5
 INKLING = os.environ.get("LIVE_MODEL") == "inkling" if modal.is_local() else Path("/ilive/live_i.py").exists()     # LIVE_MODEL=inkling: Inkling 2 Small on two B300s
 DEEPSEEK = os.environ.get("LIVE_MODEL") == "deepseek" if modal.is_local() else Path("/dlive/live_d.py").exists()     # LIVE_MODEL=deepseek: DeepSeek-V4.1-Flash-1214 on four B300s by default
@@ -38,6 +38,7 @@ else:
     sys.path.insert(0, str(HERE / "../v1") if modal.is_local() else "/v1")
     import modal_v1 as v1                                         # the same image, checkpoint and settings; vLLM with live/vllm.patch
 
+DEEPSEEK_FILES = ("deepseek/mac_policy.py", "deepseek/compact_dsml.py", "deepseek/live_session.py")
 image = v1.image
 if modal.is_local() and GLIMMER:
     image = image.add_local_file(str(HERE / "../glimmer/modal_g.py"), "/glive/modal_g.py").add_local_file(str(HERE / "../glimmer/live_g.py"), "/glive/live_g.py")
@@ -45,6 +46,8 @@ if modal.is_local() and INKLING:
     image = image.add_local_file(str(HERE / "../inkling/live_i.py"), "/ilive/live_i.py")
 if modal.is_local() and DEEPSEEK:
     image = image.add_local_file(str(HERE / "../deepseek/live_d.py"), "/dlive/live_d.py")
+    for name in DEEPSEEK_FILES:
+        image = image.add_local_file(str(ROOT / name), "/live/" + name)
 if modal.is_local():
     for name in ("server.py", "wire.py", "session.py", "ears.py", "prompt.txt"):
         image = image.add_local_file(str(HERE / name), "/live/" + name)
@@ -88,7 +91,10 @@ def launch_options():
     maxlen = os.getenv("MAXLEN")
     if maxlen and int(maxlen) <= 0:
         raise ValueError("MAXLEN must be positive")
-    return {"sizes": sizes, "env": env, "processor": processor, "maxlen": maxlen}
+    opts = {"sizes": sizes, "env": env, "processor": processor, "maxlen": maxlen}
+    if DEEPSEEK:
+        opts.update(compact=True, effort="low", settle_ms=100, max_model_len=int(maxlen or 131072))
+    return opts
 
 
 def engine_args(maxlen=None):
@@ -152,7 +158,7 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
             if c.get("version") != ver:                            # new code or settings for the next session
                 ver = c["version"]
                 for name, text in c.get("files", {}).items():
-                    if name not in ("session.py", "wire.py", "prompt.txt", "ears.py"):
+                    if name not in ("session.py", "wire.py", "prompt.txt", "ears.py") and not (DEEPSEEK and name in DEEPSEEK_FILES):
                         raise ValueError(f"Unexpected Live reload file: {name}")
                     x = Path("/tmp/live", name)
                     if x.read_text() != text:
