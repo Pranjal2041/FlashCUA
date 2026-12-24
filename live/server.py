@@ -74,6 +74,7 @@ async def hear(run, s):
 
 async def main(run, argv):
     net = wire.Net(os.environ["LIVENET"]); listener = net.listen(int(os.environ.get("LIVE_PORT", "9000"))); links = queue.Queue(); serving = False
+    if not listener: sys.exit(f"cannot listen on port {os.environ.get('LIVE_PORT', '9000')}")
     def accept():
         while True:
             l = net.accept(listener, 1000)
