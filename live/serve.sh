@@ -14,7 +14,10 @@ import sys, json, time, modal
 from pathlib import Path
 import os
 L = Path(sys.argv[1]); box = modal.Dict.from_name("rt-live-box"); r = (Path(os.environ["LIVE_RUN"]) / "run_id").read_text().strip(); c = box.get(f"{r}/ctl") or {}
-if sys.argv[2] == "push": c.update(version=time.time(), options=json.loads(sys.argv[3]) if len(sys.argv) > 3 else c.get("options", {}), files={n: (L / n).read_text() for n in ("session.py", "wire.py", "prompt.txt", "ears.py")})
+if sys.argv[2] == "push":
+    files = {n: (L / n).read_text() for n in ("session.py", "wire.py", "prompt.txt", "ears.py", "compact.py")}
+    files["deepseek/mac_policy.py"] = (L.parent / "deepseek/mac_policy.py").read_text()
+    c.update(version=time.time(), options=json.loads(sys.argv[3]) if len(sys.argv) > 3 else c.get("options", {}), files=files)
 if sys.argv[2] == "stop": c["stop"] = True
 if sys.argv[2] == "log": c["log"] = time.time()
 box[f"{r}/ctl"] = c; print(sys.argv[2], "ok")

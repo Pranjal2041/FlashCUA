@@ -6,7 +6,7 @@
     ],
     "revision": "d9229f8a3953a27f7bb3deb98adfd6c85f834785",
     "base_sha256": "c40d000663722cf876ec4a7a4e2c40cd11670136e386974a75866130294f8752",
-    "sha256": "ff1732e61b88887f8b203f97be307de2d58e94ae39cb8a21edb633ad304a3bde"
+    "sha256": "e35f553d3f5e60608b51539b8b559c91af4a25098999325f7e0045f181b55fa5"
   },
   "glimmer": {
     "base": "glimmer/VLLM_BASE",

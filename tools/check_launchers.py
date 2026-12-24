@@ -78,6 +78,9 @@ def check_live(mod, mounts):
         assert gpu == f"B300:{tp}" and get("--tensor-parallel-size") == tp
         assert spec["method"] == "dspark" and sizes == [[1600, 896]]
         assert model.serving_dir().endswith("DeepSeek-V4.1-Flash-1214") and "/dlive/live_d.py" in mounts
+        assert {"/live/compact.py", "/live/deepseek/mac_policy.py"} <= mounts
+        assert opts["compact"] and opts["effort"] == "low" and opts["settle_ms"] == 100
+        assert model.ENV["VLLM_RT_PREENCODE"] == "1"
         assert ("--additional-config" in args) == (tp == "4")
         if tp == "4":
             assert json.loads(get("--additional-config"))["decode_backend"] == "latency_specialized"

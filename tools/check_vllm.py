@@ -40,9 +40,11 @@ def deepseek():
     for w, h in [(1280, 736), (1600, 896), (714, 420), (1920, 1088), (801, 1231)]:
         # A constant field gives an exact test of every padding pixel. Ramps
         # in red and green also catch row/column swaps and coordinate shifts.
-        for ramp in (False, True):
+        for ramp in (False, True, "noise"):
             pixels = np.zeros((h, w, 3), dtype=np.uint8)
-            if ramp:
+            if ramp == "noise":
+                pixels = np.random.default_rng(51).integers(0, 256, pixels.shape, dtype=np.uint8)
+            elif ramp:
                 pixels[:, :, 0] = np.linspace(0, 255, w, dtype=np.uint8)
                 pixels[:, :, 1] = np.linspace(0, 255, h, dtype=np.uint8)[:, None]
             image = Image.fromarray(pixels)
@@ -50,9 +52,8 @@ def deepseek():
             geometry = session.ds_geometry(w, h, rows, cols, expected.dtype)
             raw = bytearray(pixels.tobytes())
             actual = session.ds_patches(raw, w, h, *geometry)
-            # Live bilinear and vLLM bicubic interpolation can round differently.
-            torch.testing.assert_close(actual, expected, rtol=0, atol=1 if ramp else 0)
-            if not ramp:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            if ramp in (False, "noise"):
                 normalized, *_ = reference(image, normalized=True)
                 patches = session.ds_patches(raw, w, h, *geometry[:-1], normalized.dtype)
                 torch.testing.assert_close(patches, normalized, rtol=0, atol=0)
@@ -61,7 +62,7 @@ def deepseek():
         assert len(image_token_types(llm_h, llm_w)) == tokens
         assert tokens == {(1280, 736): 578, (1600, 896): 882, (714, 420): 182}.get((w, h), tokens)
         print(f"DeepSeek {w}x{h}   grid {cols}x{rows}, LLM {llm_w}x{llm_h}, {tokens} tokens, "
-              f"padding exact, maximum ramp difference {difference}/255")
+              f"padding exact, maximum noise difference {difference}/255")
 
 
 def replay_pixels():

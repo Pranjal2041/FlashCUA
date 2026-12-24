@@ -45,6 +45,8 @@ if modal.is_local() and INKLING:
     image = image.add_local_file(str(HERE / "../inkling/live_i.py"), "/ilive/live_i.py")
 if modal.is_local() and DEEPSEEK:
     image = image.add_local_file(str(HERE / "../deepseek/live_d.py"), "/dlive/live_d.py")
+    image = image.add_local_file(str(ROOT / "deepseek/mac_policy.py"), "/live/deepseek/mac_policy.py")
+    image = image.add_local_file(str(HERE / "compact.py"), "/live/compact.py")
 if modal.is_local():
     for name in ("server.py", "wire.py", "session.py", "ears.py", "prompt.txt"):
         image = image.add_local_file(str(HERE / name), "/live/" + name)
@@ -88,7 +90,10 @@ def launch_options():
     maxlen = os.getenv("MAXLEN")
     if maxlen and int(maxlen) <= 0:
         raise ValueError("MAXLEN must be positive")
-    return {"sizes": sizes, "env": env, "processor": processor, "maxlen": maxlen}
+    opts = {"sizes": sizes, "env": env, "processor": processor, "maxlen": maxlen}
+    if DEEPSEEK:
+        opts.update(compact=True, effort="low", settle_ms=100, max_model_len=int(maxlen or 131072))
+    return opts
 
 
 def engine_args(maxlen=None):
@@ -152,8 +157,10 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
             if c.get("version") != ver:                            # new code or settings for the next session
                 ver = c["version"]
                 for name, text in c.get("files", {}).items():
-                    if name not in ("session.py", "wire.py", "prompt.txt", "ears.py"):
+                    if name not in ("session.py", "wire.py", "prompt.txt", "ears.py", "compact.py", "deepseek/mac_policy.py"):
                         raise ValueError(f"Unexpected Live reload file: {name}")
+                    if name in ("compact.py", "deepseek/mac_policy.py") and not DEEPSEEK:
+                        continue
                     x = Path("/tmp/live", name)
                     if x.read_text() != text:
                         publish(x, text)

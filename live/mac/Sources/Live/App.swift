@@ -51,7 +51,7 @@ import SwiftUI
         ears.local = UserDefaults.standard.string(forKey: "voice") == "mac"; ears.onPcm = { d, t in Task { @MainActor in guard self.listening else { return }; self.level = min(1, Model.loudness(d) / 5000); if let s = self.session { for (d, t) in self.early { s.audio(d, t) }; self.early = []; s.audio(d, t) } else { self.early.append((d, t)); if self.early.count > 500 { self.early.removeFirst() } } } }
         key = StopKey { [weak self] in self?.stop() }
         eyes.onBlind = { [weak self] in Task { @MainActor in self?.seeAgain() } }
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); if opt("shots") == nil, let p = LiveApp.panel, !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(p.frame) }) { LiveApp.home() } } }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.seeAgain(); LiveApp.reveal() } }
         ears.onDead = { [weak self] d in Task { @MainActor in guard let self, self.running, self.listening else { return }; self.micSays(d ? (Model.lidClosed ? "The microphone is off: the Mac's lid is closed. Open it, or choose another microphone. Typing works." : "The microphone gives no sound at all. Typing works.") : nil) } }
         ears.onDevice = { [weak self] in Task { @MainActor in guard let self, self.running, self.listening, self.testSound == nil else { return }; self.deaf(); self.hear() } }
     }
@@ -173,8 +173,11 @@ import SwiftUI
             guard let s, self.session === s else { return }
             if text != "«noop!»" { self.action = text }
             if fin {
-                self.state = ["done!", "fail!", "answer!"].contains { text.contains($0) } ? .ready : .working
-                if let e = Model.ending(text) { self.failed = e.1; self.result = e.0 }
+                if let e = Model.ending(text) {
+                    self.state = .ready
+                    self.failed = e.1
+                    self.result = e.0
+                } else { self.state = .working }
             }
         } }
         s.onWords = { [weak s] w in Task { @MainActor in
@@ -226,7 +229,7 @@ import SwiftUI
         else if mic { mute() }
         else { mic = true; hear() }
     }
-    func close() { if state == .off { NSApp.terminate(nil) } else { toggle() } }
+    func pause() { if state != .off { toggle() } }
     func stop() {
         // Escape is global, including while the panel is paused. Only a
         // connection failure schedules a retry and can enter .lost.
@@ -274,12 +277,11 @@ final class StopKey {
 }
 
 /// The pill at the top of the screen, in glass, as small as it can be: what to do (typed, or said), the microphone, and stop while it works.
-/// It widens while you type. Under it, for a while, what was asked or what it answers. The × (on hover) pauses, and quits when paused.
+/// It widens while you type. Under it, for a while, what was asked or what it answers. Pause leaves the input available. Quit is in the context menu.
 struct Pill: View {
     @ObservedObject var m: Model
-    var preview = false                                       // (pictures of it: as if the pointer were on it, and the field in use)
-    @FocusState private var focused: Bool
-    @State private var hover = false
+    var preview = false                                       // Preview with the field in use.
+    @State private var focused = false
     private var editing: Bool { focused || (preview && !m.typed.isEmpty) }
     private var wide: Bool { editing || !m.typed.isEmpty }
     private var working: Bool { m.state == .working }
@@ -290,8 +292,14 @@ struct Pill: View {
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 8) {
                 HStack(alignment: m.typed.count > 44 ? .bottom : .center, spacing: 10) {
-                    TextField("", text: $m.typed, prompt: Text("Control computer").foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(1...8).focused($focused).focusEffectDisabled().onSubmit { focused = false; m.send() }
+                    CommandEditor(text: $m.typed, focused: $focused) { m.send() }
+                        .frame(maxWidth: .infinity)
+                        .overlay(alignment: .leading) {
+                            if m.typed.isEmpty {
+                                Text("Control computer").font(.system(size: 14)).foregroundStyle(.white.opacity(0.55))
+                                    .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                        }
                     Button { focused = false; m.micButton(); LiveApp.giveBackKeys() } label: {
                         ZStack {
                             if m.listening { Circle().fill(.white.opacity(0.16)).frame(width: 26, height: 26).scaleEffect(0.75 + m.level * 0.6) }
@@ -304,17 +312,17 @@ struct Pill: View {
                     }
                 }
                 .padding(.leading, 16).padding(.trailing, working ? 7 : 10).padding(.vertical, 7).frame(width: wide ? 430 : 250).frame(minHeight: 40)
-                .contentShape(shape).onTapGesture { LiveApp.panel?.makeKey(); focused = true }
+                .contentShape(shape).onTapGesture { LiveApp.panel?.focusCommand() }
                 .background(shape.fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: shape)
                 .overlay(shape.strokeBorder(Color(red: 0.15, green: 0.45, blue: 0.86), lineWidth: 2).opacity(editing ? 1 : 0))
                 .overlay(alignment: .topLeading) {
-                    if hover || preview {
-                        Button { m.close() } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.8)).frame(width: 22, height: 22).contentShape(Circle()) }
-                            .buttonStyle(.plain).background(Circle().fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: Circle()).offset(x: -7, y: -7).help(m.state == .off ? "Quit Live" : "Pause: nothing leaves this Mac")
+                    if m.state != .off {
+                        Button { m.pause() } label: { Image(systemName: "pause.fill").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.8)).frame(width: 22, height: 22).contentShape(Circle()) }
+                            .buttonStyle(.plain).background(Circle().fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: Circle()).offset(x: -7, y: -7).help("Pause Live").accessibilityLabel("Pause Live")
                             .transition(.opacity)
                     }
                 }
-                .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }.help(m.ms)
+                .help(m.ms)
                 if !m.result.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: m.failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(m.failed ? Color.orange : Color.green)
@@ -342,12 +350,56 @@ struct Pill: View {
     }
 }
 
-final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
+final class KeyPanel: NSPanel {
+    weak var command: CommandTextView?
+    override var canBecomeKey: Bool { true }
+    func focusCommand() {
+        guard let command else { return }
+        makeKey()
+        makeFirstResponder(command)
+    }
+    override func resignKey() {
+        if firstResponder === command { makeFirstResponder(nil) }
+        super.resignKey()
+    }
+    // Escape stops the task via StopKey. Do not also dismiss the accessory panel.
+    override func cancelOperation(_ sender: Any?) { LiveApp.giveBackKeys() }
+}
+
+@MainActor final class LiveDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if sender.isHidden { sender.unhideWithoutActivation() }
+        LiveApp.reveal(recenter: true)
+        return false
+    }
+
+    func applicationDidUnhide(_ notification: Notification) { LiveApp.reveal() }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        LiveApp.model.pause()
+        return false
+    }
+}
+
 @MainActor enum LiveApp {
+    private static let delegate = LiveDelegate()
+    private static var showPanel = true
     static let model = Model(); static var panel: KeyPanel?
     /// The pill's place: the middle of its top edge, which stays where it is while it grows and shrinks.
     static var anchor = CGPoint.zero
-    static func home() { let s = NSScreen.screens[0].visibleFrame; anchor = CGPoint(x: s.midX, y: s.maxY - 2); place() }
+    static func home() {
+        guard let s = NSScreen.screens.first?.visibleFrame else { return }
+        anchor = CGPoint(x: s.midX, y: s.maxY - 2)
+        place()
+    }
+
+    static func reveal(recenter: Bool = false) {
+        guard showPanel, let p = panel, !NSApp.isHidden else { return }
+        // The result bubble may still be visible after the input has moved offscreen.
+        let input = CGPoint(x: p.frame.midX, y: p.frame.maxY - 34)
+        if recenter || !NSScreen.screens.contains(where: { $0.visibleFrame.contains(input) }) { home() }
+        p.orderFrontRegardless()
+    }
     static func place() { if let p = panel { fit(p.frame.size) } }
     /// The window as large as what is in it, no larger (around it, clicks go to what is below), its top edge where it was.
     /// It grows at once, and shrinks only once the pill has (its animations take up to 0.4 s): smaller at once, it would cut the pill.
@@ -359,20 +411,36 @@ final class KeyPanel: NSPanel { override var canBecomeKey: Bool { true } }
     }
     private static var shrink: DispatchWorkItem?
     /// After typing into the pill, the keyboard goes back to the app in front (where the agent types next).
-    static func giveBackKeys() { guard let p = panel, p.isKeyWindow else { return }; p.orderOut(nil); p.orderFrontRegardless() }
+    static func giveBackKeys() {
+        guard let p = panel, p.isKeyWindow else { return }
+        p.makeFirstResponder(nil)
+        p.orderOut(nil)
+        p.orderFrontRegardless()
+    }
     /// The pill's window: as large as the pill, at the top in the middle, on every space, and beside whatever app is in front (with Stage Manager on,
     /// a window of an app not on the stage is made all but transparent: the pill vanished as soon as another app came to the front).
     static func makePanel(level: NSWindow.Level = .statusBar) -> KeyPanel {
         let p = KeyPanel(contentRect: .init(x: 0, y: 0, width: 278, height: 68), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false); let v = NSHostingView(rootView: Pill(m: model)); v.sizingOptions = []
         p.contentView = v; p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.level = level; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]; p.isMovableByWindowBackground = true; p.hidesOnDeactivate = false; p.becomesKeyOnlyIfNeeded = true
+        // The immediate order-out / order-in handoff must not animate the window away.
+        p.animationBehavior = .none
+        p.isReleasedWhenClosed = false
+        p.delegate = delegate
         panel = p; home(); p.appearance = NSAppearance(named: .darkAqua)
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { _ in MainActor.assumeIsolated { anchor = CGPoint(x: p.frame.midX, y: p.frame.maxY) } }
         return p
     }
     static func run() {
         let app = NSApplication.shared; app.setActivationPolicy(.accessory); model.testWindow = opt("window").flatMap { pid_t($0) }; model.testSound = opt("hear")
+        showPanel = opt("shots") == nil && !args.contains("--fuzz")
+        app.delegate = delegate
+        for event in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: event, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { reveal() }
+            }
+        }
         let p = makePanel(); let v = p.contentView!
-        if opt("shots") == nil && !args.contains("--fuzz") { p.orderFrontRegardless() }; panel = p; model.start()
+        reveal(); model.start()
         if args.contains("--fuzz"), let w = model.testWindow, let i = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]])?.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == w && (($0[kCGWindowBounds as String] as? [String: Double])?["Width"] ?? 0) > 200 }), let r = CGRect(dictionaryRepresentation: i[kCGWindowBounds as String] as! CFDictionary) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Fuzz.run(pid: w, area: r, count: Int(num("count", 3000))) { exit(0) } }
         }
