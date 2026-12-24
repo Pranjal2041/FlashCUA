@@ -2,6 +2,8 @@
 numpy==2.3.5
 pillow==13.0.0
 msgspec==0.23.0
+# Required for live/ninfer.py.
+aiohttp==3.14.5
 # Required for the Linux virtual desktop and video decoder checks.
 python-xlib==0.33
 mss==10.2.0
