@@ -127,6 +127,55 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(1, s.done_at)
                 self.assertIn("Taken 1.85 s after your last action.", s.stamp(f))
 
+    async def test_answer_without_program_keeps_elapsed_time(self):
+        # An answer can be cut off while thinking, or be only a sentence.
+        # Neither carries anything out, so the time since the click goes on.
+        def arrive(s, n, t, acted):
+            f = frame(n)
+            f.t, f.acted = t, acted
+            s._frame(f, None)
+            return f
+
+        async def answer(s, text, f):
+            s.response = text
+            await s.turn(f)
+
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            with self.subTest(name=name):
+                s = make_session(name, effort="low", ahead=False, shrink_ahead=False, small=[])
+                s.busy = True  # These frames carry no pixels to encode.
+                click = f"thinking{s.ctx.mark}«click!511,413»"
+                cut, sentence = "thinking", f"thinking{s.ctx.mark}The page is loading."
+
+                # Before any action there is no time to report, only the reminder.
+                s._say(0, 0, "click")
+                await answer(s, cut, arrive(s, 0, 500, 0))
+                f = arrive(s, 1, 700, 1)
+                self.assertEqual(s.stamp(f), session.NOTHING.strip())
+
+                await answer(s, click, f)
+                s._ctrl(0, wire.ctrl(did=2, got=1090, done=1100))
+                f = arrive(s, 2, 1200, 2)
+                self.assertEqual(s.stamp(f), "Taken 0.10 s after your last action.")
+
+                for n, text, t, age in [(3, cut, 3300, "2.20"), (4, sentence, 5400, "4.30")]:
+                    await answer(s, text, f)
+                    # The next turn still waits for a frame that acknowledges this answer.
+                    self.assertEqual(s.need, n)
+                    self.assertFalse(s.fresh(arrive(s, 2 * n, t - 50, n - 1)))
+                    f = arrive(s, 2 * n + 1, t, n)
+                    self.assertTrue(s.fresh(f))
+                    self.assertEqual(s.stamp(f), f"Taken {age} s after your last action.{session.NOTHING}")
+
+                # Once the completion time has aged out, the first capture after the click counts.
+                del s.done_at[2]
+                self.assertEqual(s.stamp(f), f"Taken 4.25 s after your last action.{session.NOTHING}")
+
+                # The next action restarts the time and clears the reminder.
+                await answer(s, click, f)
+                s._ctrl(0, wire.ctrl(did=5, got=5490, done=5500))
+                self.assertEqual(s.stamp(arrive(s, 20, 5600, 5)), "Taken 0.10 s after your last action.")
+
     async def test_compact_requires_deepseek(self):
         import server
 
@@ -284,6 +333,27 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<｜point｜>[[200,401]]<｜/point｜>", prompt)
         self.assertIn("<｜Assistant｜></think>", prompt)
         self.assertTrue(prompt.endswith("<｜Assistant｜><think>"))
+
+    async def test_deepseek_calls_answer_without_call(self):
+        # The reminder names tool calls, not RIL, with and without a time before it.
+        s = make_session("deepseek", calls=True, effort="low", ahead=False, shrink_ahead=False, small=[])
+        s.busy = True  # These frames carry no pixels to encode.
+        click = "ok</think><｜DSML｜ calls>\n" + session._ds_call("click", (200, 401)) + "\n</｜DSML｜ calls>"
+        s._say(0, 0, "click")
+        for n, (response, result) in enumerate([
+            ("thinking", None),
+            (click, session.DS_CALLS_NOTHING),
+            ("thinking", "Taken 0.05 s after your last action."),
+            (click, f"Taken 0.15 s after your last action. {session.DS_CALLS_NOTHING}"),
+        ]):
+            with self.subTest(turn=n):
+                s.response = response
+                s._frame(frame(n), None)
+                await s.turn(s.latest)
+                prompt = bytes(c for c in s.requests[-1][0] if c < 256).decode()
+                self.assertNotIn(session.NOTHING.strip(), prompt)
+                if result:
+                    self.assertTrue(prompt.endswith(f"<tool_result>{result}</tool_result><｜Assistant｜><think>"), prompt[-300:])
 
     async def test_deepseek_no_new_picture(self):
         s = make_session("deepseek")
