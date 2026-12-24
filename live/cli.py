@@ -47,6 +47,7 @@ class Run:
         self.t0 = time.perf_counter(); self.wall0 = time.time(); self.ev = open(out / "events.jsonl", "w"); self.evl = threading.Lock()
         self.acts, self.order, self.acted, self.units = {}, 1, 0, None; self.over = threading.Event(); self.result = None; self.resync = False
         self.saver = ThreadPoolExecutor(2); self.rtt, self.stats = None, dict(frames=0, changed=0, bytes=0, skipped=0, steps=0, errors=0)
+        self.settle, self.drawn = 0.0, 0.0                                     # settle: s that the server wants between an action and the next picture; drawn: when that is over
         self.kick = threading.Event(); self.on_end = None                     # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
 
     def ms(self, t=None): return ((time.perf_counter() if t is None else t) - self.t0) * 1e3
@@ -79,7 +80,7 @@ class Run:
                 if self.rtt is None or rtt < self.rtt: self.rtt = rtt; self.link.send(wire.CTRL, wire.ctrl(clock=time.time() * 1e3 - self.ms(), offset=d["at"] - (t + d["pong"]) / 2, rtt=rtt))
                 self.log("pong", rtt=round(rtt, 2))
             elif "units" in d:
-                self.units = d["units"]; self.log("units", units=d["units"])
+                self.units = d["units"]; self.settle = d.get("after_input_ms", 0) / 1e3; self.log("units", units=d["units"])
                 if self.hands: self.hands.units = tuple(float(x) for x in d["units"])
             elif "turn" in d: self.log("turn", **d["turn"])
             elif "resync" in d: self.resync = True; self.log("resync", **d)
@@ -109,6 +110,7 @@ class Run:
         self.link.send(wire.CTRL, wire.ctrl(did=n, got=rec["got"], done=rec["done"])); self.log("step", act=n, **rec)
 
     def carried(self, k, done):
+        if self.acts[k]["text"] != "«noop!»": self.drawn = done + self.settle
         self.acted = k; a = self.acts.pop(k, None) or {}; self.log("carried", act=k, done=round(self.ms(done), 2)); self.kick.set()
         e = ending(a.get("text", ""))
         if e: self.finish(*e)
@@ -149,6 +151,7 @@ class Run:
             while not self.over.is_set():
                 if not self.kick.wait(max(0, nxt - time.perf_counter())): nxt += .1     # (kicked: a picture at once, the ticks keep their time)
                 self.kick.clear()
+                time.sleep(max(0, self.drawn - time.perf_counter()))
                 if time.perf_counter() > end: self.finish("timeout"); break
                 if self.link.waiting(): self.stats["skipped"] += 1; self.log("skip"); continue        # (the last picture is still leaving; the next one carries its changes)
                 try: cur, taken = self.desk.look()
