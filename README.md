@@ -105,3 +105,7 @@ If you use FlashCUA in your research, please cite the [blog post](https://cmu-l3
   url    = {https://cmu-l3.github.io/blog/2026/flashcua/}
 }
 ```
+
+## License
+
+FlashCUA is licensed under the [Apache License, Version 2.0](LICENSE). Third-party code and separately distributed model weights retain their own licenses. See [NOTICE](NOTICE) for third-party credits and license files.
