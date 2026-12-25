@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import ClassVar
 
 HERE = Path(__file__).resolve().parent
 PRODUCTS = ["Red mug", "Blue mug", "Green mug", "White mug", "Black mug"]
@@ -96,11 +97,11 @@ class Run:
 
 
 class Shop(http.server.BaseHTTPRequestHandler):
-    runs, now = {}, None                                       # every event and every ending goes to its own run, also when two overlap
+    runs: ClassVar = {}                                        # every browser, event and ending belongs to one run, also when several overlap
 
-    def answer(self, code, body=b"", kind="application/json", cookie=None):
+    def answer(self, code, body=b"", kind="application/json", headers=()):
         self.send_response(code); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body)))
-        if cookie: self.send_header("Set-Cookie", f"run={cookie}")
+        for h in headers: self.send_header(*h)
         self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
@@ -109,16 +110,17 @@ class Shop(http.server.BaseHTTPRequestHandler):
             self.runs[query].finished.wait()
             try: return self.answer(200)
             except OSError: return None                          # (the page has been left)
-        run = self.runs.get((self.headers["Cookie"] or "").partition("run=")[2][:12], Shop.now)     # a browser stays with the run it opened first
+        if path == "/open" and query in self.runs: return self.answer(302, headers=[("Set-Cookie", f"run={query}"), ("Location", "/")])      # setup's browser gets its run; the address it ends up at is the same for all
+        run = self.runs.get((self.headers["Cookie"] or "").partition("run=")[2][:12])
         if path != "/" or run is None or (page := run.open()) is None: return self.answer(404)
         how = CASES[run.case]
         config = {"run": run.id, "page": page, "products": PRODUCTS, **{k: how[k] for k in ("product", "counts", "delay")}}
-        self.answer(200, PAGE.replace("RUN", json.dumps(config), 1).encode(), "text/html", run.id)
+        self.answer(200, PAGE.replace("RUN", json.dumps(config), 1).encode(), "text/html")
 
     def do_POST(self):
         m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/event" and m["run"] in self.runs: self.runs[m["run"]].write(m)
-        elif self.path == "/run": Shop.now = run = Run(m["case"], m["path"]); self.runs[run.id] = run
+        elif self.path == "/run": run = Run(m["case"], m["path"]); self.runs[run.id] = run; return self.answer(200, run.id.encode())
         elif self.path == "/finish":
             run = next((r for r in reversed(list(self.runs.values())) if str(r.path) == m["path"]), None)
             if run is None: return self.answer(404)
@@ -212,8 +214,8 @@ def main():
             for _ in range(100):
                 if up(): break
                 time.sleep(.05)
-        ask("/run", {"case": args[0], "path": log_path()})
-        sys.exit(subprocess.run([str(HERE / "chrome.sh"), f"http://localhost:{PORT}/"], check=False).returncode)
+        run = ask("/run", {"case": args[0], "path": log_path()}).decode()
+        sys.exit(subprocess.run([str(HERE / "chrome.sh"), f"http://localhost:{PORT}/open?{run}"], check=False).returncode)
     elif what == "check":
         path = log_path()
         try: ask("/finish", {"path": path, "status": os.environ.get("LIVE_STATUS", ""), "text": os.environ.get("LIVE_TEXT", "")}); r = score(read(path))

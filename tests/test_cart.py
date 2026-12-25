@@ -102,32 +102,40 @@ class CartTest(unittest.TestCase):
     def test_two_runs_at_once(self):
         """Each ending goes to its own run, and so does everything a browser does; no run can lend its events to another."""
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Shop", (cart.Shop,), {"runs": {}})); self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start(); both = [(1000.0, BLUE), (1250.0, BLUE)]
-        def page(cookie=None):
-            r = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{server.server_port}/", headers={"Cookie": cookie} if cookie else {}), timeout=5)
-            with r: return json.JSONDecoder().raw_decode(r.read().decode().split("const R = ")[1])[0], r.headers["Set-Cookie"]
+        threading.Thread(target=server.serve_forever, daemon=True).start(); both = [(1000.0, BLUE), (1250.0, BLUE)]; home = f"http://localhost:{server.server_port}/"
+        def command(folder, *args, status="done"):
+            """A cart.py command as cli.py batch runs it -> (exit code, what it printed, the address it gave to the browser)"""
+            with patch.dict(os.environ, RUN_DIR=str(folder), LIVE_STATUS=status, LIVE_TEXT=""), patch.object(sys, "argv", ["cart.py", *args]), \
+                    patch.object(cart.subprocess, "run", return_value=MagicMock(returncode=0)) as chrome, contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as end: cart.main()
+            return end.exception.code, out.getvalue(), chrome.call_args and chrome.call_args.args[0][1]
+        def check(folder, status="done"): code, said, _ = command(folder, "check", status=status); return code, json.loads(said)
+        def browser(): return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor())       # a new one: no cookies
+        def visit(who, address):
+            with who.open(address, timeout=5) as r: self.assertEqual(r.geturl(), home); return json.JSONDecoder().raw_decode(r.read().decode().split("const R = ")[1])[0]
         def play(shown, case, clicks):
             for e in log(case, clicks)[1:-1]: cart.ask("/event", {**e, "run": shown["run"], "page": shown["page"]})
-        def check(name, status="done"):
-            with patch.dict(os.environ, RUN_DIR=str(tmp / name), LIVE_STATUS=status, LIVE_TEXT=""), patch.object(sys, "argv", ["cart.py", "check"]), \
-                    contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as end: cart.main()
-            return end.exception.code, json.loads(out.getvalue())
-        with tempfile.TemporaryDirectory() as tmp, patch.object(cart, "PORT", server.server_port), patch.object(cart.Shop, "now", None):
-            tmp = Path(tmp).resolve(); shown = {}
-            for name, case in (("a", "slow"), ("b", "lost")):
-                (tmp / name).mkdir(); cart.ask("/run", {"case": case, "path": str(tmp / name / "cart.jsonl")}); shown[name] = page()
-            self.assertEqual([shown[k][0]["counts"] for k in "ab"], [True, False])
-            again, _ = page(shown["a"][1]); self.assertEqual((again["run"], again["page"]), (shown["a"][0]["run"], 2))      # reloaded while B is on
-            play(shown["a"][0], "slow", []); play(again, "slow", both); play(shown["b"][0], "lost", both)
-            self.assertEqual([(code, r["case"], r["verdict"]) for code, r in (check("a"), check("b"))], [(1, "slow", "too many"), (0, "lost", "right")])
-            a, b = (cart.read(tmp / k / "cart.jsonl") for k in "ab")
-            for log_, pages in ((a, 2), (b, 1)): self.assertEqual([(e["kind"], e.get("pages")) for e in log_ if e["kind"] in ("run", "result")], [("run", None), ("result", pages)])
-            self.check([a[0], *b[1:-1], a[-1]], **{"pass": None}, why="events of another run are in the log")
-            # Ended before, never begun, a page that opens or writes too late, no server: not measured (2), never a wrong answer (1), and the logs stay as they are.
-            self.assertEqual(check("b", "timeout")[0], 2); self.assertEqual(check("c")[0], 2); play(again, "slow", both)
-            with self.assertRaises(urllib.error.HTTPError): page(shown["a"][1])
-            self.assertEqual([cart.read(tmp / k / "cart.jsonl") for k in "ab"], [a, b])
-            with patch.object(cart, "PORT", 9): self.assertEqual(check("a")[0], 2)
+        def runs(folder): return [json.loads(line)["run"] for line in (folder / "cart.jsonl").read_text().splitlines()]
+
+        for order in ("begin A, open A, begin B, open B", "begin A, begin B, open B, open A", "begin B, begin A, open B, open A"):
+            with self.subTest(order), tempfile.TemporaryDirectory() as tmp, patch.object(cart, "PORT", server.server_port):
+                a, b = (Path(tmp).resolve() / k for k in "ab"); at, who, shown = {}, {"A": browser(), "B": browser()}, {}
+                for step in order.split(", "):
+                    what, k = step.split(); folder = {"A": a, "B": b}[k]
+                    if what == "begin": folder.mkdir(); code, _, at[k] = command(folder, "setup", {"A": "slow", "B": "lost"}[k]); self.assertEqual(code, 0)
+                    else: shown[k] = visit(who[k], at[k])
+                self.assertEqual([runs(a)[0], runs(b)[0]], [shown["A"]["run"], shown["B"]["run"]])                             # each browser is in its own run
+                play(shown["B"], "lost", []); play(shown["A"], "slow", []); again = visit(who["A"], home)                       # B looks on and is closed; A is reloaded
+                self.assertEqual((again["run"], again["page"]), (shown["A"]["run"], 2)); play(again, "slow", both)
+                self.assertEqual([(code, r["case"], r["verdict"], r["clicks"]) for code, r in (check(a), check(b))], [(1, "slow", "too many", 2), (1, "lost", "too few", 0)])
+                self.assertEqual([set(runs(a)), set(runs(b))], [{shown["A"]["run"]}, {shown["B"]["run"]}]); logs = [cart.read(k / "cart.jsonl") for k in (a, b)]
+                self.assertEqual([[e["pages"] for e in x if e["kind"] == "result"] for x in logs], [[2], [1]])
+                self.check([logs[0][0], *logs[1][1:-1], logs[0][-1]], **{"pass": None}, why="events of another run are in the log")
+                # Ended before, never begun, a page that opens or writes too late, no server: not measured (2), never a wrong answer (1), and the logs stay as they are.
+                self.assertEqual(check(b, "timeout")[0], 2); self.assertEqual(check(a.parent / "c")[0], 2); play(again, "slow", both)
+                for late in (who["A"], browser()):                                                                             # (a browser no setup has opened gets no run at all)
+                    with self.assertRaises(urllib.error.HTTPError): visit(late, home)
+                self.assertEqual([cart.read(k / "cart.jsonl") for k in (a, b)], logs)
+                with patch.object(cart, "PORT", 9): self.assertEqual(check(a)[0], 2)
 
     def test_what_the_browser_check_lets_through(self):
         cases = {c[0]: c[2:] for c in check_cart.CASES}; twice = [(1000.0, BLUE), (1250.0, BLUE)]; at = dict.fromkeys(cart.PRODUCTS)
