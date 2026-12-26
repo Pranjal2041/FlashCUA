@@ -82,14 +82,12 @@ class Template:
                 ids.extend(x.reply)
         return ids, at, len(ids) - len(c.tail) if tail else len(ids)
 
-    def length(self):
+    def turn_length(self, i):
         c = self.ctx
-        count = len(c.head)
-        for i, x in enumerate(c.turns):
-            f = c.pic(i)
-            count += len(self.prefix(x.say, x.stamp, f is not None)) + len(c.tail) + len(x.reply)
-            if f is not None:
-                count += len(self.gone) if i < c.cut else c.fr.template(f.w, f.h)[2].length
+        x, f = c.turns[i], c.pic(i)
+        count = len(self.prefix(x.say, x.stamp, f is not None)) + len(c.tail) + len(x.reply)
+        if f is not None:
+            count += len(self.gone) if i < c.cut else c.fr.template(f.w, f.h)[2].length
         return count
 
     def public_ids(self, ids):

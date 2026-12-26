@@ -5,6 +5,7 @@ A sentence goes in whole: with the next frame after an action, or, if it comes w
 """
 import asyncio
 import dataclasses
+import functools
 import json
 import re
 import threading
@@ -329,6 +330,8 @@ class Context:
         self.fr = frames; t = self.tok = frames.engine.renderer.get_tokenizer(); self.enc = lambda s: t.encode(s, add_special_tokens=False); self.turns, self.cut, self.full_from = [], 0, 0
 
     def start(self, system, words=False, format="qwen4", role="tool", effort="off"):
+        # A new timestamp makes each screenshot's text unique. Cache text only, never frames.
+        self._words = functools.lru_cache(maxsize=4096)(self._encode_words)
         e = self.enc; self.format = format; self.lead = "" if words or effort != "off" else "«"; self.effort = effort; self.htail = None; calls = getattr(self, "calls", False); self.nl = e("\n"); first = "<|im_start|>user\n"; GONE = "This screenshot has been collapsed."
         self.end, self.eom, self.user, self.mark, self.pad, vs, ve = e("<|im_end|>")[0], "<|im_end|>\n", "<|im_start|>user", "</think>", e("<|image_pad|>")[0], "<|vision_start|>", "<|vision_end|>"
         if format == "inkling":                                                              # Inkling 2's chat_template.jinja: messages of typed parts; it opens its own reply
@@ -339,7 +342,7 @@ class Context:
             self.end, self.eom, self.mark, self.pad, self.nl = e("<|content_model_end_sampling|>")[0], "<|end_message|>", "<|content_text|>", self.tok.convert_tokens_to_ids("<|unused_200054|>"), []
             self.lead = "" if words or self.effort != "off" else "«"; GONE = "<|content_text|>" + GONE + "<|end_message|>"; vs, ve = "", ""
             self.tail = e("<|message_model|>" + ("<|content_text|>" + self.lead if self.effort == "off" else "<|content_thinking|>"))
-            self.words_cache = {}; self.open = {True: e(first), False: e(then)}; self.gone = {True: e(first + GONE), False: e(then + GONE)}; self.close = e("<|end_message|>")
+            self.open = {True: e(first), False: e(then)}; self.gone = {True: e(first + GONE), False: e(then + GONE)}; self.close = e("<|end_message|>")
             return
         if format == "deepseek":                                                             # DeepSeek V4.1's encoding/encoding.py: chat mode answers right after </think>
             budget = {"low": 50, "medium": 75, "high": 75, "max": 100}.get(effort, effort); effort_text = "" if effort == "off" else f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
@@ -356,23 +359,37 @@ class Context:
         else:                                                                                # the RIL-trained Qwen3.8-27B
             then = first = "<|im_start|>user\n<tool_response>\n"; self.sep = False; self.head = e(f"<|im_start|>system\n{system}<|im_end|>\n"); self.after = "\n</tool_response>"
             self.tail = e("<|im_start|>assistant\n<think>\n\n</think>\n\n" + self.lead)
-        self.words_cache = {}; self.open = {True: e(first + vs), False: e(then + vs)}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e(ve + self.after)
+        self.open = {True: e(first + vs), False: e(then + vs)}; self.gone = {True: e(first + GONE + self.after), False: e(then + GONE + self.after)}; self.close = e(ve + self.after)
 
     def shown(self, cut): return sum(x.frame is not None for x in self.turns[cut:])
 
-    def length(self): return len(self.head) + sum(len(x.reply) + 60 + (self.fr.template(p.w, p.h)[2].length if (p := self.pic(i)) is not None and i >= self.cut else 0) for i, x in enumerate(self.turns))
+    def length(self):
+        """Token count of the retained history, including text on collapsed screenshots."""
+        return len(self.head) + sum(map(self.turn_length, range(len(self.turns))))
 
-    def words_of(self, first, frame, say, stamp):
+    def turn_length(self, i):
+        x, f = self.turns[i], self.pic(i)
+        count = len(self._words(i == 0, f is not None, x.say, x.stamp))
+        count += len(self.tail if self.htail is None else self.htail) + len(x.reply) + len(self.nl)
+        if f is None: return count
+        if i < self.cut: return count + len(self.gone[i == 0])
+        return count + len(self.open[i == 0]) + self.fr.template(f.w, f.h)[2].length + len(self.close)
+
+    def _encode_words(self, first, picture, say, stamp):
+        ids = self.enc(self.words_of(first, picture, say, stamp))
+        return ids if picture else self.enc(self.user) + ids
+
+    def words_of(self, first, picture, say, stamp):
         """what follows the screenshot in its message, up to the end of what the model is given"""
         if self.format == "deepseek":                                                        # (a user message: the screenshot, then its words after a blank line)
             if getattr(self, "calls", False):                                               # (what the last call did, as its result)
                 stamp = stamp.replace(NOTHING.lstrip(), DS_CALLS_NOTHING); stamp = f"<tool_result>{stamp}</tool_result>" if stamp and not first else stamp
-            text = ("\n\n" if getattr(self, "calls", False) else "\n").join(x for x in (stamp, say) if x); return text if frame is None else ("\n\n" + text if text else "")
+            text = ("\n\n" if getattr(self, "calls", False) else "\n").join(x for x in (stamp, say) if x); return text if not picture else ("\n\n" + text if text else "")
         if self.format == "inkling":                                                         # (a screenshot is a message of its own; the words, if any, the next one)
             text = "\n".join(x for x in (stamp, say) if x)
-            return f"{text}<|end_message|>" if frame is None else (f"<|message_user|><|content_text|>{text}<|end_message|>" if text else "")
+            return f"{text}<|end_message|>" if not picture else (f"<|message_user|><|content_text|>{text}<|end_message|>" if text else "")
         a = (f"\n{say}" if self.format in ("qwen4", "glimmer") else f"\nUser: {say}") if say else ""; b = f"\n{stamp}" if stamp else ""
-        if self.sep and not first and frame is not None: return f"{b}\n<|im_end|>\n" + (f"<|im_start|>user\n{say}<|im_end|>\n" if say else "")      # a tool's message, then the user's own
+        if self.sep and not first and picture: return f"{b}\n<|im_end|>\n" + (f"<|im_start|>user\n{say}<|im_end|>\n" if say else "")      # a tool's message, then the user's own
         return f"{b}{a}{self.eom}"
 
     def pic(self, i, small_all=False):
@@ -384,12 +401,11 @@ class Context:
         ids, at, seen = list(self.head), [], 0
         def turn(i, f, say, stamp, shown, last=False):
             nonlocal seen
-            if f is None: ids.extend(self.enc(self.user))
-            elif shown: ids.extend(self.open[i == 0]); at.append((len(ids), f)); ids.extend(self.fr.template(f.w, f.h)[1]); ids.extend(self.close); seen = len(ids)
-            else: ids.extend(self.gone[i == 0])
-            k = (i == 0, f is None, say, stamp); w = self.words_cache.get(k)
-            if w is None: w = self.words_cache[k] = self.enc(self.words_of(i == 0, f, say, stamp))       # (a history of hundreds of turns: each tokenized once)
-            ids.extend(w); ids.extend(self.tail if last or self.htail is None else self.htail)
+            if f is not None:
+                if shown: ids.extend(self.open[i == 0]); at.append((len(ids), f)); ids.extend(self.fr.template(f.w, f.h)[1]); ids.extend(self.close); seen = len(ids)
+                else: ids.extend(self.gone[i == 0])
+            ids.extend(self._words(i == 0, f is not None, say, stamp))
+            ids.extend(self.tail if last or self.htail is None else self.htail)
         for i, x in enumerate(self.turns[:upto]): turn(i, self.pic(i, small_all), x.say, x.stamp, i >= cut); ids.extend(x.reply); ids.extend(self.nl)
         if tail: turn(upto, frame, say, stamp, True, True)
         return ids, at, seen
@@ -643,12 +659,18 @@ class Session:
             if n_img >= self.keep[1]: c.cut = self._cut(); self.next = None                  # (prepared in the gaps, so the prefix is already in the cache)
         if c.length() > self.full:                                                           # many small turns: the oldest go, except what the user said
             c.cut = self._cut(); self.next = None
+            size = c.length()
             for floor in (self.keep[0], 1):                                                  # (long turns, too few to go by the floor: it gives way, or the engine's limit is reached)
                 k = 0
-                while c.length() > self.full // 2 and k < len(c.turns) - floor:
+                while size > self.full // 2 and k < len(c.turns) - floor:
                     if c.turns[k].say: k += 1
-                    else: del c.turns[k]; c.cut = max(0, c.cut - (k < c.cut)); c.full_from = max(0, c.full_from - (k < c.full_from))
-                if c.length() <= self.full: break
+                    else:
+                        size -= c.turn_length(k)
+                        del c.turns[k]
+                        c.cut -= k < c.cut
+                        c.full_from -= k < c.full_from
+                        if k == 0: size = c.length()  # The new first turn can have a different prefix.
+                if size <= self.full: break
 
     async def turn(self, f):
         c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False

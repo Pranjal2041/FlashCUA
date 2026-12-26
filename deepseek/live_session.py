@@ -44,8 +44,8 @@ class Frame(session.Frame):
 
 
 class Context(session.Context):
-    def length(self):
-        return self.native.length()
+    def turn_length(self, i):
+        return self.native.turn_length(i)
 
     def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True, small_all=False):
         return self.native.prompt(upto, cut, frame, say, stamp, tail, small_all)
