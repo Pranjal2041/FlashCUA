@@ -167,12 +167,13 @@ class Context(session.Context):
 
     def length(self):
         """As in session.Context, but estimated."""
-        tokens = estimate(self.head)
-        for i, turn in enumerate(self.turns):
-            tokens += estimate(turn.reply) + 60
-            picture = self.pic(i)
-            if picture is not None and i >= self.cut:
-                tokens += image_tokens(picture.w, picture.h)
+        return estimate(self.head) + sum(map(self.turn_length, range(len(self.turns))))
+
+    def turn_length(self, i):
+        tokens = estimate(self.turns[i].reply) + 60
+        picture = self.pic(i)
+        if picture is not None and i >= self.cut:
+            tokens += image_tokens(picture.w, picture.h)
         return tokens
 
     def prompt(self, upto, cut, frame=None, say="", stamp="", **options):
