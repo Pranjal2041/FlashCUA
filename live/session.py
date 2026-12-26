@@ -396,6 +396,7 @@ class Context:
 
 class Session:
     context_type = Context
+    keep_think_marker = False
 
     def __init__(self, engine, link, frames, o):
         self.engine, self.link, self.frames, self.o, self.loop = engine, link, frames, o, asyncio.get_running_loop()
@@ -435,6 +436,9 @@ class Session:
         if self.ctx.calls:
             s = ds_calls_prompt(s)
         s = s.replace("{SIZE}", f"{W}x{H}").replace("{COORDINATES}", GRID if W == 1000 else PIXELS.replace("{W}", str(W - 1)).replace("{H}", str(H - 1))); f = o.get("format", "glimmer" if G else "inkling" if I else "deepseek" if D else "qwen4"); self.ctx.start(s, self.words, f, o.get("role", "tool"), o.get("effort", "low" if f in ("qwen4", "glimmer") else "off"))     # (Inkling: its answer straight away; "low" thinks 15-160 tokens first)
+        # Qwen's action parser needs the delimiter even if the tokenizer treats it as special.
+        self.keep_think_marker = (f == "qwen4" and self.ctx.effort != "off"
+                                  and self.ctx.mark in getattr(self.ctx.tok, "all_special_tokens", ()))
 
     # ---- what arrives (its own thread; everything that touches the engine is handed to the loop)
     def _receive(self):
@@ -592,7 +596,10 @@ class Session:
         from vllm.inputs.engine import mm_input
         from vllm.multimodal.inputs import MultiModalKwargsItems
         from vllm.sampling_params import RequestOutputKind, SamplingParams
-        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=not (self.frames.inkling or keep_special))      # (Inkling: its reply's parts are told apart by special tokens)
+        self.nreq += 1
+        keep_special = keep_special or self.frames.inkling or self.keep_think_marker
+        sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens,
+                            output_kind=RequestOutputKind.DELTA, skip_special_tokens=not keep_special)
         if at:
             items = [None if f.sent else f.item for _, f in at]; pl = [dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=o) for o, f in at]
             p = mm_input(ids, MultiModalKwargsItems({"image": items}), {"image": [f.ident for _, f in at]}, {"image": pl})
