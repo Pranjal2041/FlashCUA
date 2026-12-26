@@ -188,6 +188,19 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(text(prompt), "".join(ids))
                 self.assertEqual([f.ident for f in images(prompt)], [f.ident for _, f in shown])
 
+    async def test_trim_uses_the_same_estimate_as_the_prompt(self):
+        s = make_session(ScriptedEngine(), system="test", keep=[2, 4])
+        c = s.ctx
+        turns = [session.Turn(screenshot(i, 64, 32), "Go" if i == 0 else "", ["«noop!»"])
+                 for i in range(32)]
+        # Set the trim target to the first instruction and four recent turns, two with images.
+        c.turns, c.cut = [turns[0], *turns[-4:]], 3
+        s.full = 2 * c.length()
+        c.turns, c.cut = turns, 0
+        s._compact_history()
+        self.assertEqual([t.frame.n for t in c.turns], [0, 28, 29, 30, 31])
+        self.assertEqual(c.length(), s.full // 2)
+
     async def test_long_session(self):
         """ninfer takes every prompt, and nearly always goes on from the one before it."""
         for w, h, turns, collapse in [(1280, 736, 230, 216), (1920, 1088, 130, 120)]:

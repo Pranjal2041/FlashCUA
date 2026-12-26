@@ -110,9 +110,10 @@ class Run:
         self.link.send(wire.CTRL, wire.ctrl(did=n, got=rec["got"], done=rec["done"])); self.log("step", act=n, **rec)
 
     def carried(self, k, done):
-        if self.acts[k]["text"] != "«noop!»": self.drawn = done + self.settle
-        self.acted = k; a = self.acts.pop(k, None) or {}; self.log("carried", act=k, done=round(self.ms(done), 2)); self.kick.set()
-        e = ending(a.get("text", ""))
+        text = self.acts.pop(k, {}).get("text", "")
+        if text and text != "«noop!»": self.drawn = done + self.settle
+        self.acted = k; self.log("carried", act=k, done=round(self.ms(done), 2)); self.kick.set()
+        e = ending(text)
         if e: self.finish(*e)
 
     # ---- up
