@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 
 import torch
@@ -406,7 +407,7 @@ class Session:
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
-        self.done_at = {}                                                                    # act -> when the Mac had carried out its last step (the Mac's clock, as a frame's capture time)
+        self.done_at = OrderedDict()  # action number -> completion time on the client's clock
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
         self.since = None                                                                  # the action the elapsed time counts from, while the newest answers had no program (else: need)
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
@@ -526,7 +527,7 @@ class Session:
     def _ctrl(self, t, b):
         self._control(t, json.loads(b))
 
-    def _control(self, t, m, *, keep_ack=None):
+    def _control(self, t, m):
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
         if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []     # (the Mac lets go of everything held and takes the drawings away)
         if "after_action" in m: self.after = bool(m["after_action"])
@@ -535,8 +536,11 @@ class Session:
         if "did" in m and "done" in m:
             n = int(m["did"])
             self.done_at[n] = max(float(m["done"]), self.done_at.get(n, 0.0))
-            for k in list(self.done_at):
-                if k < n - 8 and k != keep_ack: del self.done_at[k]
+            if len(self.done_at) > 1000:
+                # Waits have their own receipts but still time the last input.
+                keep = self._timed()
+                oldest = next(k for k in self.done_at if k != keep)
+                del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
         self.wake.set()

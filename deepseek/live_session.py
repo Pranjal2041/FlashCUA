@@ -130,8 +130,7 @@ class Session(session.Session):
         super()._say(t, t_mac, text)
 
     def _control(self, t, m):
-        # Waits can outlast the rolling window of recent completions.
-        super()._control(t, m, keep_ack=self.need)
+        super()._control(t, m)
         if "stop" in m:
             self.sentences.clear()
             self.need = 0

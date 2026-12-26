@@ -236,8 +236,11 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s.log[-1]["since_input_ms"], 105 * (n - 1))
             s._ctrl(0, wire.ctrl(did=n + 1, done=frame.t + 37))
         self.assertEqual(s.need, 2)
+        for n in range(24, 1024):
+            s._ctrl(0, wire.ctrl(did=n, done=2300 + n * 105))
         self.assertEqual(s.done_at[2], 2300)
-        self.assertLessEqual(len(s.done_at), 10)
+        self.assertEqual(len(s.done_at), 1000)
+        self.assertTrue(s.fresh(screen(1024, t=2300 + 1024 * 105)))
 
     async def test_ahead_and_history_after_240_images(self):
         s = make()
