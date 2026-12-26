@@ -365,7 +365,7 @@ class Context:
         """what follows the screenshot in its message, up to the end of what the model is given"""
         if self.format == "deepseek":                                                        # (a user message: the screenshot, then its words after a blank line)
             if getattr(self, "calls", False):                                               # (what the last call did, as its result)
-                stamp = stamp.replace(NOTHING, DS_CALLS_NOTHING); stamp = f"<tool_result>{stamp}</tool_result>" if stamp and not first else stamp
+                stamp = stamp.replace(NOTHING.lstrip(), DS_CALLS_NOTHING); stamp = f"<tool_result>{stamp}</tool_result>" if stamp and not first else stamp
             text = ("\n\n" if getattr(self, "calls", False) else "\n").join(x for x in (stamp, say) if x); return text if frame is None else ("\n\n" + text if text else "")
         if self.format == "inkling":                                                         # (a screenshot is a message of its own; the words, if any, the next one)
             text = "\n".join(x for x in (stamp, say) if x)
@@ -408,6 +408,7 @@ class Session:
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
         self.done_at = {}                                                                    # act -> when the Mac had carried out its last step (the Mac's clock, as a frame's capture time)
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
+        self.since = None                                                                  # the action the elapsed time counts from, while the newest answers had no program (else: need)
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
@@ -504,7 +505,8 @@ class Session:
     def _frame(self, f, raw):
         # V on every frame. One GPU queue still: while P or A runs it waits for their end, where it costs the action nothing and the next P starts at the same moment.
         self.latest = f; self.held = (f, raw)
-        if f.acted >= self.need and self.base[0] != self.need: self.base = (self.need, f.t)
+        act = self._timed()
+        if f.acted >= act and self.base[0] != act: self.base = (act, f.t)
         if not self.busy or self.o.get("v_along"): self.loop.call_soon(self._see)                               # (after everything that has arrived: of several frames only the newest counts)
         self.wake.set()
 
@@ -569,20 +571,26 @@ class Session:
         await self.shrink_ahead()
         await self.prepare()
 
+    def _timed(self):
+        """The last action that had a program. An answer without one carries nothing out, so it does not restart the clock."""
+        return self.need if self.since is None else self.since
+
     def stamp(self, f):
         """When the screenshot was taken, counted from the moment the last action had been carried out on the Mac."""
         if f is None: return ""
         x, y = (f.pointer[0] * self.units[0] // 999, f.pointer[1] * self.units[1] // 999) if f.pointer else (0, 0)
         at = (f"The pointer is at <｜point｜>[[{x},{y}]]<｜/point｜>." if self.ctx.format == "deepseek" else f"The pointer is at {x},{y}.") if f.pointer else ""
         if not self.timing or not self.need: return at
-        if f.acted < self.need: return f"Taken before your last action was carried out. {at}".strip()
-        if self.base[0] != self.need: self.base = (self.need, f.t)
+        act = self._timed()
+        if f.acted < act: return f"Taken before your last action was carried out. {at}".strip()
+        if self.base[0] != act: self.base = (act, f.t)
         e = self.errors.get(self.need)
         held = f" Held down: {', '.join(self.pressed)}." if self.pressed else ""
         # Use the client clock for both events. Without a matching completion
         # time, estimate from the first post-action capture plus 50 ms.
-        d = self.done_at.get(self.need); age = max(0.0, (f.t - d) / 1e3) if d is not None and f.t >= d - 50 else (f.t - self.base[1]) / 1e3 + .05
-        return f"Taken {age:.2f} s after your last action.{held}" + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")
+        d = self.done_at.get(act); age = max(0.0, (f.t - d) / 1e3) if d is not None and f.t >= d - 50 else (f.t - self.base[1]) / 1e3 + .05
+        taken = f"Taken {age:.2f} s after your last action.{held}" if act else ""            # (no action yet: only that the answer had no program)
+        return (taken + (NOTHING if e == [NOTHING] else f" Error in it: {'; '.join(e)}. It and what came after it was not carried out." if e else "") + (f" {at}" if at else "")).strip()
 
     async def prime(self, f):
         """Nothing to do: P runs on every frame all the same, so that a sentence finds the newest screen already read and only has to be added to it."""
@@ -691,7 +699,12 @@ class Session:
         idle = body == "noop!»"; evs = re.findall(r'(?:^|>)\s*([a-z]+)!((?:"[^"]*"|[^>»"])*)', body)
         draw = bool(evs) and all(n in DRAW for n, _ in evs)                                 # (drawings change nothing in the screenshots: no waiting for them)
         self._track_held("«" + body)
-        if not idle and not draw: self.need, self.need_at = self.n, t_end
+        if not idle and not draw:
+            # The next frame still waits for this answer's acknowledgment. Only
+            # an answer with a program restarts the elapsed time.
+            if "«" in act[3]: self.since = None
+            elif self.since is None: self.since = self.need
+            self.need, self.need_at = self.n, t_end
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
