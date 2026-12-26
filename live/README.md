@@ -80,6 +80,30 @@ live/serve.sh stop
 
 The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for a separate run ID, endpoint and logs. The key is shared from `live/.run/key`. The optional `MAC` setting names a machine registered with the external `ut` tool. It probes from that Mac and copies the endpoint to `~/live/endpoint.json`. Without `MAC`, probing runs on the launcher host.
 
+## Run locally with ninfer
+
+[local.sh](local.sh) runs the live server on a Linux machine with its own GPU. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server that you start yourself. The script never starts, stops or reconfigures it. Input is typed text, without speech recognition.
+
+Build ninfer from the branch `flashcua-live` of a fork (`git clone -b flashcua-live https://github.com/enie123/ninfer.git`). The branch adds the route `/v1/chat/serialized`, which upstream ninfer does not have. Run ninfer on the same machine and as the same user as `local.sh`, and not in a container, because screenshots reach it through shared memory.
+
+Serve Qwen4-35B-A3B with vision, for example with `--vision --spec dflash2 --draft-tokens 7 --max-context 131072 --kv-dtype k8v4`. A context below 16,384 tokens is refused. The build needs the tools that the [quickstart](../README.md#build-and-check-the-source) lists. Then run:
+
+```bash
+live/local.sh setup      # once: installs packages into .venv and builds the Rust link
+live/local.sh
+.venv/bin/python live/cli.py run "Open the settings" --xvfb 1280x736      # in another shell
+```
+
+`live/local.sh help` lists the environment variables, for example for another ninfer address or session options. Clients can only connect from this machine unless you set `LIVE_BIND`. The Linux client finds the server through `live/.run/endpoint`, which is removed when the server stops. The logs of each start are in their own `live/.run/local-*` folder.
+
+[ninfer.py](ninfer.py) replaces the vLLM parts of the session. The prompt has the same layout as on Modal. These things differ:
+
+- **ninfer tokenizes the prompt.** A request is a list of text, tokens of earlier answers, and screenshots by name. The pixels of a screenshot go to ninfer once, through a file in `/dev/shm` that only your user can read.
+- **A grammar limits each answer to one valid RIL event.** It replaces the ban on `<tool_call>`.
+- **The history is shorter.** ninfer takes at most 32,768 image tokens in a prompt. Screenshots become small in batches of 8. The oldest are collapsed near that limit, or earlier while the session is idle.
+- **The next screenshot is taken 40 ms after an action** (`settle_ms`), so that the program can draw what the action did. Without a network in between, the model otherwise often sees the old screen and repeats a click or a text.
+- **Nothing is prepared ahead.** ninfer keeps its state at marks in the prompt. While idle, a changing screen is read at most twice a second.
+
 ## Clients
 
 ### macOS
