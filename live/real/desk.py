@@ -156,17 +156,19 @@ def session(task, relay, options, limit, say, check):
         while True:
             with cv:
                 while not q: cv.wait()
-                n, e = q.pop(0)
+                n, e, got = q.pop(0)
             if e is None: st["acted"] = n
             else:
-                try: hands.run(e)
-                except Exception as x: link.send(wire.CTRL, wire.ctrl(error=repr(x)[:100], act=n))
+                try: hands.run(e); done = now()
+                except Exception as x: done = now(); link.send(wire.CTRL, wire.ctrl(error=repr(x)[:100], act=n))
+                link.send(wire.CTRL, wire.ctrl(did=n, got=round(got, 2), done=round(done, 2)))           # when it was done, sent before a frame counts it as carried out (as in cli.py)
 
     def listen():
         while True:
             try: m = link.recv(100)
             except ConnectionError: st["lost"] = not st.get("closing"); st["over"] = st["over"] or now(); return
             if m is None: continue
+            got = now()
             if m[0] == wire.TOKENS:
                 for n, f, fin, t in wire.parse_tokens(m[1]):
                     if n < st["next"]: continue
@@ -175,10 +177,10 @@ def session(task, relay, options, limit, say, check):
                         if a.get("bad"): continue
                         p = hands.problem(e)
                         if p: a["bad"] = True; link.send(wire.CTRL, wire.ctrl(error=p, act=n)); continue              # (what follows builds on it)
-                        with cv: q.append((n, e)); cv.notify()
+                        with cv: q.append((n, e, got)); cv.notify()
                     a["used"] = len(t); a["fin"] = fin; a["text"] = t
                 while (a := acts.get(st["next"])) and a["fin"]:
-                    with cv: q.append((st["next"], None)); cv.notify()
+                    with cv: q.append((st["next"], None, got)); cv.notify()
                     if any(x in a["text"] for x in ("done!", "fail!", "answer!")) and not pending: st["over"] = now()
                     st["next"] += 1
             else:
