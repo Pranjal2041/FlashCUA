@@ -44,8 +44,8 @@ def pair(lib):
 
 async def exercise(name, size, units, out):
     import cli
-    import session
-    from server import session_module
+    from backends import Delta, load
+    backend = load("ninfer" if name == "ninfer" else "vllm")
     import wire
     from desk import Desk, Hands
     from test_live import Frames
@@ -68,12 +68,13 @@ async def exercise(name, size, units, out):
         frames = DSFrames()
         opts.update(compact=True, settle_ms=100)
     elif name == "ninfer":
-        import ninfer
-        frames = ninfer.Frames(ninfer.Engine("", ""))
+        cls, frames = backend.bind(backend.Engine("", ""), opts)
     else:
         frames = Frames(name)
-    impl = ninfer if name == "ninfer" else session_module(session, frames, opts)
-    s = impl.Session(frames.engine, server, frames, opts)
+    if name != "ninfer":
+        with patch.object(backend, "Frames", return_value=frames):
+            cls, frames = backend.bind(frames.engine, opts)
+    s = cls(frames.engine, server, frames, opts)
     assert s.units == units
     x = round(target[0] * units[0] / (desk.W - 1))
     y = round(target[1] * units[1] / (desk.H - 1))
@@ -90,8 +91,7 @@ async def exercise(name, size, units, out):
         if not images:
             assert compact and not received
             text = "ok</think>" + next(replies)
-            output = SimpleNamespace(text=text, token_ids=s.ctx.enc(text))
-            yield SimpleNamespace(outputs=[output], finished=True, num_cached_tokens=0)
+            yield Delta(text, s.ctx.enc(text), True, num_cached_tokens=0)
             return
         f = images[-1][1]
         raw = f.raw if name == "ninfer" else frames.stored[f.ident]
@@ -106,8 +106,7 @@ async def exercise(name, size, units, out):
         # Exercise split tokens and an action that arrives in fragments.
         for offset in range(0, len(text), 3):
             chunk = text[offset:offset + 3]
-            output = SimpleNamespace(text=chunk, token_ids=s.ctx.enc(chunk))
-            yield SimpleNamespace(outputs=[output], finished=offset + 3 >= len(text), num_cached_tokens=0)
+            yield Delta(chunk, s.ctx.enc(chunk), offset + 3 >= len(text), num_cached_tokens=0)
             await asyncio.sleep(0)
 
     s._request = scripted

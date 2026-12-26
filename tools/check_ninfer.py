@@ -30,7 +30,7 @@ from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "live"), str(ROOT / "ril")]
-import ninfer
+from backends import ninfer
 import wire
 from frame_codec import delta_frame
 from session import now
@@ -63,7 +63,7 @@ async def check_typing(engine):
         free.append(await typing_speed(engine, None))
         held.append(await typing_speed(engine, ninfer.GRAMMAR))
     print(f"typed text   {max(held):.0f} tokens/s with the grammar, {max(free):.0f} without")
-    assert max(held) > max(free) / 3, "the grammar slows typed text down: see GRAMMAR in live/ninfer.py"
+    assert max(held) > max(free) / 3, "the grammar slows typed text down: see GRAMMAR in live/backends/ninfer.py"
 
 
 class Game:

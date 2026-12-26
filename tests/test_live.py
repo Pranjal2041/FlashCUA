@@ -17,6 +17,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
 import session
+from backends import Delta, vllm
+from models import deepseek
 import wire
 
 
@@ -38,13 +40,20 @@ class Renderer:
 
 class Frames:
     def __init__(self, name="qwen4"):
-        self.glimmer = name == "glimmer"
-        self.inkling = name == "inkling"
-        self.deepseek = name == "deepseek"
-        self.raw = self.inkling or self.deepseek
+        self.model = name
+        self.raw = name in ("inkling", "deepseek")
         self.engine = SimpleNamespace(renderer=Renderer())
         self.stored = {}
-        self.mi = SimpleNamespace(_frame_buffer=bytearray, _store_raw_frame=self.store)
+
+    buffer = bytearray
+    rgb = staticmethod(vllm.Frames.rgb)
+
+    def tokens(self, w, h):
+        return self.template(w, h)[1]
+
+    @property
+    def tokenizer(self):
+        return self.engine.renderer.get_tokenizer()
 
     def store(self, key, w, h, data):
         self.stored[key] = bytes(data)
@@ -74,14 +83,13 @@ class Link:
 def make_session(name="qwen4", **options):
     frames = Frames(name)
     with patch.object(session.Session, "_receive", lambda _: None):
-        s = session.Session(frames.engine, Link(), frames, {"dump": False, **options})
+        s = vllm.Session(frames.engine, Link(), frames, {"dump": False, **options})
     s.requests = []
     s.response = "thinking</think>«click!511,413»"
 
     async def generate(ids, at, max_tokens):
         s.requests.append((list(ids), [(o, f.ident) for o, f in at], max_tokens))
-        output = SimpleNamespace(text=s.response, token_ids=list(s.response.encode()))
-        yield SimpleNamespace(num_cached_tokens=0, outputs=[output], finished=True)
+        yield Delta(s.response, list(s.response.encode()), True, num_cached_tokens=0)
 
     s._request = generate
     return s
@@ -224,12 +232,11 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(s.stamp(arrive(s, 20, 5600, 5)), "Taken 0.10 s after your last action.")
 
     async def test_compact_requires_deepseek(self):
-        import server
-
-        for name in ("qwen4", "inkling", "glimmer"):
-            with self.subTest(name=name):
-                self.assertIs(server.session_module(session, Frames(name), {"compact": True}), session)
-        self.assertIs(server.session_module(session, Frames("deepseek"), {}), session)
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            frames = Frames(name)
+            with self.subTest(name=name), patch.object(vllm, "Frames", return_value=frames):
+                cls, _ = vllm.bind(frames.engine, {"compact": name != "deepseek"})
+                self.assertIs(cls, vllm.Session)
 
     async def test_qwen_reference_prompt(self):
         # Computed from the exact system text at 9c58fd2, before Inkling and DeepSeek.
@@ -408,13 +415,13 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(original=original):
                 previous = ""
                 for i in range(1, len(original) + 1):
-                    emitted = session.ds_points(original[:i])
+                    emitted = deepseek.ds_points(original[:i])
                     self.assertTrue(emitted.startswith(previous), (emitted, previous))
                     self.assertTrue(expected.startswith(emitted), (i, emitted))
                     previous = emitted
                 self.assertEqual(previous, expected)
-                encoded = session.ds_history(expected)
-                self.assertEqual(session.ds_points(encoded), expected)
+                encoded = deepseek.ds_history(expected)
+                self.assertEqual(deepseek.ds_points(encoded), expected)
                 if "type!" in expected:
                     self.assertEqual(encoded, expected)
                 else:
@@ -422,10 +429,10 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_deepseek_calls_and_results(self):
         s = make_session("deepseek", calls=True, effort="low")
-        call = "<｜DSML｜ calls>\n" + session._ds_call("double_click", (200, 401)) + "\n</｜DSML｜ calls>"
-        self.assertEqual(session.ds_calls(call[:call.index("</｜DSML｜ invoke>")]), "")
-        self.assertEqual(session.ds_calls(call), "«double!200,401»")
-        self.assertEqual(session.ds_calls("complete", True), '«done!"complete"»')
+        call = "<｜DSML｜ calls>\n" + deepseek._ds_call("double_click", (200, 401)) + "\n</｜DSML｜ calls>"
+        self.assertEqual(deepseek.ds_calls(call[:call.index("</｜DSML｜ invoke>")]), "")
+        self.assertEqual(deepseek.ds_calls(call), "«double!200,401»")
+        self.assertEqual(deepseek.ds_calls("complete", True), '«done!"complete"»')
         s.response = "look</think>" + call
         await s.turn(frame(1))
         self.assertEqual(s.log[-1]["text"], "«double!200,401»")
@@ -443,13 +450,13 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         # The reminder names tool calls, not RIL, with and without a time before it.
         s = make_session("deepseek", calls=True, effort="low", ahead=False, shrink_ahead=False, small=[])
         s.busy = True  # These frames carry no pixels to encode.
-        click = "ok</think><｜DSML｜ calls>\n" + session._ds_call("click", (200, 401)) + "\n</｜DSML｜ calls>"
+        click = "ok</think><｜DSML｜ calls>\n" + deepseek._ds_call("click", (200, 401)) + "\n</｜DSML｜ calls>"
         s._say(0, 0, "click")
         for n, (response, result) in enumerate([
             ("thinking", None),
-            (click, session.DS_CALLS_NOTHING),
+            (click, deepseek.DS_CALLS_NOTHING),
             ("thinking", "Taken 0.05 s after your last action."),
-            (click, f"Taken 0.15 s after your last action. {session.DS_CALLS_NOTHING}"),
+            (click, f"Taken 0.15 s after your last action. {deepseek.DS_CALLS_NOTHING}"),
         ]):
             with self.subTest(turn=n):
                 s.response = response
@@ -512,7 +519,7 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
             raw = bytearray([0, 127, 255] * 64 * 32)
             f = session.Frame(1, 0, 64, 32, 0, "frame", s.frames.item(64, 32, raw), 0,
                               raw=raw if s.frames.raw else None)
-            g = s._shrink(f, None if f.raw else f.item["pixel_values"].data)
+            g = s._shrink(f, f.item)
             self.assertEqual((g.ident, g.w, g.h, g.sent), ("frame-s", 32, 16, False))
             self.assertEqual(g.item["pixel_values"].data.tolist(), [0, 127, 255] * 32 * 16)
             self.assertEqual((f.w, f.h), (64, 32))

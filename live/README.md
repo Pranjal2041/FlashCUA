@@ -1,6 +1,6 @@
 # Live computer use
 
-Live has a small Swift panel on macOS and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) feeds the newest available image and context to vLLM through [session.py](session.py). Live handles one active session. A new connection can replace an older connection.
+Live has a small Swift panel on macOS and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
 
 ## Profiles
 
@@ -96,7 +96,7 @@ live/local.sh
 
 `live/local.sh help` lists the environment variables, for example for another ninfer address or session options. Clients can only connect from this machine unless you set `LIVE_BIND`. The Linux client finds the server through `live/.run/endpoint`, which is removed when the server stops. The logs of each start are in their own `live/.run/local-*` folder.
 
-[ninfer.py](ninfer.py) replaces the vLLM parts of the session. The prompt has the same layout as on Modal. These things differ:
+The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](models/qwen.py) as the Modal server. The local profile has these defaults.
 
 - **ninfer tokenizes the prompt.** A request is a list of text, tokens of earlier answers, and screenshots by name. The pixels of a screenshot go to ninfer once, through a file in `/dev/shm` that only your user can read.
 - **A grammar limits each answer to one valid RIL event.** It replaces the ban on `<tool_call>`.

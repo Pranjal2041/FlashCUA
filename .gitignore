@@ -69,6 +69,12 @@ __pycache__/
 !/live/prompt.txt
 !/live/vllm.patch
 !/live/VLLM_BASE
+!/live/backends/
+/live/backends/*
+!/live/backends/*.py
+!/live/models/
+/live/models/*
+!/live/models/*.py
 !/live/mac/
 /live/mac/.build/
 /live/mac/Live.app/

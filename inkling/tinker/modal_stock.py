@@ -13,13 +13,12 @@ import modal
 HERE = Path(__file__).parent; ROOT = HERE.parent.parent
 image = (modal.Image.from_registry("vllm/vllm-openai:v0.35.0").entrypoint([])
          .run_commands("python3 -m pip install -q av==19.1.0 || uv pip install --system -q av==19.1.0", "python3 -c 'import vllm, av; print(vllm.__version__)'", "ln -sf $(command -v python3) /usr/local/bin/python; python --version; python3 -c 'import sys; print(sys.executable)'")
-         .add_local_file(str(ROOT / "live/server.py"), "/live/server.py")
-         .add_local_file(str(ROOT / "live/session.py"), "/live/session.py")
-         .add_local_file(str(ROOT / "live/wire.py"), "/live/wire.py")
-         .add_local_file(str(ROOT / "live/ears.py"), "/live/ears.py")
-         .add_local_file(str(ROOT / "live/prompt.txt"), "/live/prompt.txt")
          .add_local_file(str(Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")) / "release/liblivenet.so"), "/livenet.so")
          .add_local_file(str(HERE / "engine.py"), "/itk/engine.py").add_local_file(str(HERE / "engine_vllm.py"), "/itk/engine_vllm.py").add_local_file(str(HERE / "serve_vllm.py"), "/itk/serve_vllm.py"))
+if modal.is_local():
+    sys.path.insert(0, str(ROOT.resolve()))
+    from live.runtime_files import mount
+    image = mount(image, rgb=True)
 app = modal.App("rt-live-stock", image=image)
 MODEL_DIR = "/models/hf/thinkingmachines__Inkling-2-Small"
 KW = dict(tensor_parallel_size=2, max_model_len=131072, limit_mm_per_prompt={"image": 256}, max_num_seqs=1, max_num_batched_tokens=4096, gpu_memory_utilization=0.93)

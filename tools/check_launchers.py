@@ -7,6 +7,7 @@ import json
 import os
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -217,6 +218,40 @@ def check_dev(mod):
         assert len(commands) == 3
 
 
+def check_server_files(script, sources):
+    """Import only what the launcher ships and reload it between connections."""
+    if script == LIVE:
+        adapter = "backends.vllm"
+    elif script == "inkling/tinker/modal_tinker.py":
+        adapter = "engine"
+    elif script == "inkling/tinker/modal_stock.py":
+        adapter = "engine_vllm"
+    else:
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for remote, source in sources.items():
+            dest = Path(tmp) / remote.lstrip("/")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+        subprocess.run([sys.executable, "-I", "-B", "-c", """
+import importlib, sys
+from pathlib import Path
+sys.path[:0] = [str(Path("live").resolve()), str(Path("itk").resolve())]
+import runtime_files, session, server
+adapter = importlib.import_module(sys.argv[1])
+compact = sys.argv[2] == "deepseek"
+if compact:
+    from deepseek import live_session
+for name in runtime_files.reload_files(compact):
+    assert (Path("live") / name).is_file(), name
+server.reload_code(adapter)
+assert issubclass(adapter.Session, session.Session)
+if compact:
+    assert issubclass(live_session.Session, adapter.Session)
+""", adapter, os.environ.get("LIVE_MODEL", "")], cwd=tmp, check=True)
+
+
 def check_one(script):
     def deny_network(event, args):
         if event in {"socket.connect", "socket.getaddrinfo"}:
@@ -226,6 +261,7 @@ def check_one(script):
     import modal
 
     mounts = set()
+    sources = {}
     commands = []
     run_commands = modal.Image.run_commands
 
@@ -241,6 +277,8 @@ def check_one(script):
             if not (path.is_dir() if directory else path.is_file()):
                 raise FileNotFoundError(f"{path} for {remote_path}")
             mounts.add(str(remote_path))
+            if not directory and str(remote_path).startswith(("/live/", "/itk/")):
+                sources[str(remote_path)] = path
             return method(self, local_path, remote_path, *args, **kwargs)
         return wrapper
 
@@ -254,6 +292,7 @@ def check_one(script):
         print(f"OK {DEV} worker, TP2 and TP4")
         return
     assert isinstance(mod["app"], modal.App)
+    check_server_files(script, sources)
     info = check_live(mod, mounts) if script == LIVE else ""
     if script == LIVE:
         # The decoder is part of the image. Test its smoke check locally too.
