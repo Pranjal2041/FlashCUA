@@ -2,6 +2,7 @@
 
 Starts its own virtual display. The desktop, client, parser, wire protocol and
 server session are real. Frame storage and model tokens are CPU test doubles.
+The ninfer profile stores its frames itself.
 No model, relay, Modal account or existing desktop is used.
 """
 import argparse
@@ -66,9 +67,12 @@ async def exercise(name, size, units, out):
         from test_shared_deepseek import DSFrames, SHOT, CLICK
         frames = DSFrames()
         opts.update(compact=True, settle_ms=100)
+    elif name == "ninfer":
+        import ninfer
+        frames = ninfer.Frames(ninfer.Engine("", ""))
     else:
         frames = Frames(name)
-    impl = session_module(session, frames, opts)
+    impl = ninfer if name == "ninfer" else session_module(session, frames, opts)
     s = impl.Session(frames.engine, server, frames, opts)
     assert s.units == units
     x = round(target[0] * units[0] / (desk.W - 1))
@@ -90,7 +94,7 @@ async def exercise(name, size, units, out):
             yield SimpleNamespace(outputs=[output], finished=True, num_cached_tokens=0)
             return
         f = images[-1][1]
-        raw = frames.stored[f.ident]
+        raw = f.raw if name == "ninfer" else frames.stored[f.ident]
         assert (f.w, f.h) == size
         col = round(target[0] * (f.w - 1) / (desk.W - 1))
         row = round(target[1] * (f.h - 1) / (desk.H - 1))
@@ -102,7 +106,7 @@ async def exercise(name, size, units, out):
         # Exercise split tokens and an action that arrives in fragments.
         for offset in range(0, len(text), 3):
             chunk = text[offset:offset + 3]
-            output = SimpleNamespace(text=chunk, token_ids=list(chunk.encode()))
+            output = SimpleNamespace(text=chunk, token_ids=s.ctx.enc(chunk))
             yield SimpleNamespace(outputs=[output], finished=offset + 3 >= len(text), num_cached_tokens=0)
             await asyncio.sleep(0)
 
@@ -142,6 +146,7 @@ async def check(out):
         ("deepseek", (1600, 896), (999, 999)),
         ("glimmer", (1344, 896), (999, 999)),
         ("deepseek-compact", (1600, 896), (1599, 895)),
+        ("ninfer", (1280, 736), (1279, 735)),
     ]:
         await exercise(name, size, units, Path(out))
 

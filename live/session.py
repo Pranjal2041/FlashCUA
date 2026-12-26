@@ -12,7 +12,8 @@ import time
 import zlib
 from pathlib import Path
 
-import torch
+try: import torch
+except ImportError: torch = None          # (only the engines that run in vLLM need it)
 
 import wire
 
@@ -675,7 +676,7 @@ class Session:
         act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
         if c.format == "inkling": thought = thought.partition("<|end_message|>")[0]
         if not toks or toks[-1] != c.end: toks.append(c.end)
-        made = len(toks)                                                                     # (what it wrote; the history may keep less)
+        made = getattr(out, "answer_tokens", len(toks))                                      # (what it wrote; the history may keep less)
         answer = text.partition(c.mark)[2] if c.effort != "off" else c.lead + text
         if c.format == "glimmer": toks = c.enc(" to=user<|message|>" + act[3]) + [c.end]       # (its template keeps only the answer of an earlier turn)
         elif c.format == "inkling":                                                          # (as it was understood, in the template's own form; what follows the tail)
@@ -695,7 +696,7 @@ class Session:
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
-        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=getattr(out, "prompt_tokens", len(ids)), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
 
