@@ -126,6 +126,7 @@ async def exercise(name, size, units, out):
     assert result["errors"] == 0 and len(received) == 2 and received[1] > received[0]
     turns = [t for t in s.log if "first" in t]
     assert turns[0]["say"] == task
+    assert all(" UTC" in t["stamp"] for t in turns if t["frame"] is not None)
     if compact:
         assert [t["tool"] for t in turns] == ["screenshot", "left_click", "done"]
         assert turns[0]["frame"] is None and turns[-1]["since_input_ms"] >= 100

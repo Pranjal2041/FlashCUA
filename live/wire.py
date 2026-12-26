@@ -3,6 +3,7 @@ import ctypes as C
 import json
 import struct
 import threading
+import time
 import zlib
 
 # up
@@ -56,6 +57,11 @@ class Film:
             else:
                 for i in x: o[s, i * T:(i + 1) * T] = new[s, i * T:(i + 1) * T]
         return None
+
+
+def utc_base_ms(t):
+    """Add this offset to a frame's capture time to get Unix milliseconds."""
+    return time.time() * 1000 - t
 
 
 def say(t, text): return struct.pack("<d", t) + text.encode()

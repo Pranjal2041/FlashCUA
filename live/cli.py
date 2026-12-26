@@ -125,7 +125,7 @@ class Run:
         except ConnectionError as e: self.finish("no server", str(e)); return False
         self.log("connected", rtt=round(self.link.rtt(), 2)); threading.Thread(target=self.receive, daemon=True).start()
         if options: self.link.send(wire.CTRL, wire.ctrl(options=options))                 # (before the first turn: the session is set up again with them)
-        self.link.send(wire.CTRL, wire.ctrl(after_action=True))
+        self.link.send(wire.CTRL, wire.ctrl(after_action=True, utc_base_ms=self.wall0 * 1000))
 
         def pings():                                                                       # (the clock is set from the quickest of them; nothing waits for them)
             for _ in range(10):

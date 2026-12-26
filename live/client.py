@@ -46,6 +46,7 @@ def receive():
 
 
 threading.Thread(target=receive, daemon=True).start()
+link.send(wire.CTRL, wire.ctrl(utc_base_ms=wire.utc_base_ms(now())))
 for _ in range(10): link.send(wire.CTRL, wire.ctrl(ping=now(), settle_ms=a.settle)); time.sleep(.03)
 prev, start, skipped = None, now(), 0; link.send(wire.SAY, wire.say(now(), task)); also = [(float(x.split(":", 1)[0]), x.split(":", 1)[1]) for x in ([a.also] if a.also else [])]; said = []
 for n in range(int(a.seconds * 10)):

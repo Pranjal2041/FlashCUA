@@ -35,6 +35,7 @@ async def replay(model, turns, enabled):
     options = {} if model == "qwen4" else {"keep": [12, 32], "full_keep": 6}
     # Supply the small variant explicitly so a long session fits in CPU memory.
     s = fixtures.make_session(model, shrink_ahead=enabled, small=[], system="check", **options)
+    s._ctrl(0, fixtures.wire.ctrl(utc_base_ms=1735689600000))
     del s._request  # Exercise Session._request, replacing only engine.generate below.
     template = s.frames.template
 

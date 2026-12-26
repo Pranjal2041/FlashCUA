@@ -113,19 +113,66 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(s.link.messages[0][1])["units"], list(units))
         self.assertEqual(make_session("inkling", sizes=[[1600, 896]]).units, (1599, 895))
 
-    async def test_waits_use_original_completion_window(self):
-        # At turn 11 the original session has aged out the first acknowledgment.
-        # The shared prompt then uses the first post-action capture plus 50 ms.
+    async def test_waits_keep_the_last_input_time(self):
         for name in ("qwen4", "inkling", "glimmer", "deepseek"):
             with self.subTest(name=name):
                 s = make_session(name)
-                s.need, s.base = 1, (1, 1400.0)
-                for n in range(1, 11):
-                    s._ctrl(0, wire.ctrl(did=n, got=1000 + n * 200, done=1050 + n * 200))
-                f = frame(11)
-                f.t = 3200.0
-                self.assertNotIn(1, s.done_at)
-                self.assertIn("Taken 1.85 s after your last action.", s.stamp(f))
+                # First screenshot 350 ms after the click, then a wait every 100 ms.
+                s.need, s.base = 1, (1, 1350)
+                s._ctrl(0, wire.ctrl(did=1, done=1000))
+                for n in range(2, 11):
+                    s._ctrl(0, wire.ctrl(did=n, done=1350 + (n - 2) * 100))
+                    f = frame(n)
+                    f.t = 1350 + (n - 1) * 100
+                    self.assertEqual(s.stamp(f), f"Taken {(f.t - 1000) / 1000:.2f} s after your last action.")
+
+    async def test_completion_limit_keeps_the_timed_action(self):
+        s = make_session()
+        # A reply without a program advances need but leaves the timer on action 1.
+        s.since, s.need = 1, 2
+        s._ctrl(0, wire.ctrl(did=1, done=1010))
+        s._ctrl(0, wire.ctrl(did=1, done=1000))
+        for n in range(3, 1002):
+            s._ctrl(0, wire.ctrl(did=n, done=n * 1000))
+        self.assertEqual(len(s.done_at), 1000)
+        s._ctrl(0, wire.ctrl(did=1002, done=1002000))
+        self.assertEqual(len(s.done_at), 1000)
+        self.assertEqual(s.done_at[1], 1010)
+        self.assertNotIn(3, s.done_at)
+        s.since, s.need = None, 1003
+        s._ctrl(0, wire.ctrl(did=1003, done=1003000))
+        self.assertNotIn(1, s.done_at)
+        self.assertEqual(s.done_at[1003], 1003000)
+
+    async def test_capture_time_in_screenshot_history(self):
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            with self.subTest(name=name):
+                s = make_session(name, effort="low", small=[], ahead=False)
+                s.response = f"ok{s.ctx.mark}«click!511,413»"
+                first = frame(1)
+                self.assertEqual(s.stamp(first), "")
+                s._ctrl(0, wire.ctrl(utc_base_ms=1735689598000))
+                await s.turn(first)
+                self.assertEqual(s.log[-1]["stamp"], "Captured at 2024-12-31 23:59:59.100 UTC")
+                s._ctrl(0, wire.ctrl(did=1, done=1100))
+
+                # A clock update changes UTC for new frames only. The elapsed
+                # time still comes from the two monotonic timestamps.
+                s._ctrl(0, wire.ctrl(clock=1735689599000, offset=500, rtt=10))
+                await s.turn(frame(2))
+                self.assertEqual(s.log[-1]["stamp"],
+                                 "Captured at 2025-01-01 00:00:00.200 UTC\nTaken 0.10 s after your last action.")
+                s.ctx.cut = 1
+                ids, _, _ = s.ctx.prompt(2, s.ctx.cut, tail=False)
+                self.assertEqual(s.ctx.length(), len(ids))
+                text = bytes(i for i in ids if i < 256).decode()
+                for turn in s.ctx.turns:
+                    self.assertEqual(text.count(turn.stamp), 1)
+                self.assertEqual(s.stamp(None), "")
+
+        s = make_session(timing=False)
+        s._ctrl(0, wire.ctrl(utc_base_ms=1735689598000))
+        self.assertEqual(s.stamp(frame(1)), "")
 
     async def test_answer_without_program_keeps_elapsed_time(self):
         # An answer can be cut off while thinking, or be only a sentence.
@@ -167,7 +214,7 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(s.fresh(f))
                     self.assertEqual(s.stamp(f), f"Taken {age} s after your last action.{session.NOTHING}")
 
-                # Once the completion time has aged out, the first capture after the click counts.
+                # Without a receipt the first capture after the click counts.
                 del s.done_at[2]
                 self.assertEqual(s.stamp(f), f"Taken 4.25 s after your last action.{session.NOTHING}")
 
@@ -295,6 +342,25 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s.ctx.turns[0].say, "task")
         self.assertLess(len(s.ctx.turns), 12)
         self.assertTrue(0 <= s.ctx.cut <= len(s.ctx.turns))
+
+    async def test_trim_counts_timestamps_on_collapsed_screenshots(self):
+        s = make_session(keep=[2, 6], system="run")
+        s._ctrl(0, wire.ctrl(utc_base_ms=1735689600000))
+        history(s, 40)
+        c = s.ctx
+        for x in c.turns: x.stamp = s.stamp(x.frame)
+        c.turns[8] = session.Turn(None, "continue", [42])
+        c.cut = len(c.turns)
+        # Set the target to exactly two user messages and the last five screenshots.
+        turns = c.turns
+        c.turns = [turns[0], turns[8], *turns[-5:]]
+        expected = c.prompt(len(c.turns), c.cut, tail=False)[0]
+        c.turns = turns
+        s.full = 2 * len(expected)
+        s._compact_history()
+        self.assertEqual(c.cut, 7)
+        self.assertEqual(c.length(), len(expected))
+        self.assertEqual(c.prompt(len(c.turns), c.cut, tail=False)[0], expected)
 
     async def test_waits_respond_to_new_input(self):
         s = make_session()

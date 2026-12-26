@@ -44,8 +44,8 @@ class Frame(session.Frame):
 
 
 class Context(session.Context):
-    def length(self):
-        return self.native.length()
+    def turn_length(self, i):
+        return self.native.turn_length(i)
 
     def prompt(self, upto, cut, frame=None, say="", stamp="", tail=True, small_all=False):
         return self.native.prompt(upto, cut, frame, say, stamp, tail, small_all)
@@ -130,8 +130,7 @@ class Session(session.Session):
         super()._say(t, t_mac, text)
 
     def _control(self, t, m):
-        # Waits can outlast the rolling window of recent completions.
-        super()._control(t, m, keep_ack=self.need)
+        super()._control(t, m)
         if "stop" in m:
             self.sentences.clear()
             self.need = 0
@@ -218,7 +217,7 @@ class Session(session.Session):
                 elapsed = f.t - self.done_at[self.need]
             held = f" Held down: {', '.join(self.pressed)}." if self.pressed else ""
             stamp = "\n".join(x for x in (
-                stamp, ds.policy.stamp(elapsed) + held,
+                stamp, self._capture_time(f), ds.policy.stamp(elapsed) + held,
                 f"screenshot {f.w}x{f.h} (screen 0, frameId {frame_id})") if x)
         self.correction = ""
         redo = 0

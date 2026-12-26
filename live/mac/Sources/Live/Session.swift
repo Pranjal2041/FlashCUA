@@ -37,6 +37,7 @@ final class Session {
 
     func start() {
         eyes.forget()
+        ctrl(["utc_base_ms": Date().timeIntervalSince1970 * 1000 - Clock.ms()])
         Thread.detachNewThread { Thread.current.qualityOfService = .userInteractive; self.receive() }
         for k in 0..<10 { DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30 * k)) { self.ctrl(["ping": Clock.ms()]) } }
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue(label: "clock", qos: .userInteractive)); t.schedule(deadline: .now() + .milliseconds(50), repeating: .microseconds(Int(Session.every * 1000)), leeway: .nanoseconds(0)); t.setEventHandler { self.tick() }; t.resume(); timer = t
