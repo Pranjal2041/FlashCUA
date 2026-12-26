@@ -43,11 +43,14 @@ final class Session {
     }
     private func tick() {
         if closed { return }; if gate.use(0, { ln_waiting(link) }) > 0 { note(["skipped": Clock.ms()]); return }                                // the last frame is still leaving; the next one carries its changes
-        let t = Clock.ms(); guard let f = eyes.look(rate: rate) else { return }; lock.lock(); let acted = self.acted; lock.unlock()
+        // A completion during look() belongs to a subsequent frame, even
+        // when encoding takes longer than the action itself.
+        let acted = lock.withLock { self.acted }
+        let t = Clock.ms(); guard let f = eyes.look(rate: rate) else { return }
         if f.payload.isEmpty && acted == sentActed && t - sentT < 95 { return }; sentT = t; sentActed = acted
         var d = Data(capacity: 32 + f.payload.count); func put<T>(_ v: T) { var v = v; d.append(Data(bytes: &v, count: MemoryLayout<T>.size)) }
         put(n); put(t); put(f.whole ? UInt32.max : last); put(UInt16(Eyes.w)); put(UInt16(Eyes.h)); put(acted); let c = eyes.pointer(); put(c?.0 ?? UInt16.max); put(c?.1 ?? UInt16.max); d.append(f.payload); if loseNext, f.payload.starts(with: Data("H265".utf8)) { loseNext = false; note(["lost on purpose": n]) } else { send(Kind.frame, d) }
-        lock.lock(); sentAt[n] = t; sentAt[n &- 600] = nil; lock.unlock(); note(["frame": n, "t": t, "shown": f.shown, "ready": Clock.ms(), "bytes": f.payload.count, "tiles": f.tiles, "film": f.payload.starts(with: Data("H265".utf8))]); last = n; n += 1
+        lock.lock(); sentAt[n] = t; sentAt[n &- 600] = nil; lock.unlock(); note(["frame": n, "t": t, "acted": acted, "shown": f.shown, "ready": Clock.ms(), "bytes": f.payload.count, "tiles": f.tiles, "film": f.payload.starts(with: Data("H265".utf8))]); last = n; n += 1
         if n % 20 == 0 { ctrl(["ping": t]) }
     }
     private func receive() {
