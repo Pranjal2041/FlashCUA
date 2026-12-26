@@ -178,9 +178,11 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.units, s.shots, s.settle, s.keep, s.full_keep),
                          ((63, 31), 0, 100, (120, 240), 16))
         self.assertEqual(json.loads(s.link.messages[0][1])["after_input_ms"], 100)
+        s._ctrl(0, wire.ctrl(utc_base_ms=1735689600000))
         s._say(1, 2, "Please work")
         await s.turn(None)
         self.assertEqual(s.log[-1]["tool"], "screenshot")
+        self.assertEqual(s.log[-1]["stamp"], "")
         s.pieces = [CLICK]
         await s.turn(screen(1))
         self.assertEqual(s.need, 2)
@@ -193,6 +195,9 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         await s.turn(screen(2, t=1300))
         self.assertEqual(s.need, 2)
         self.assertEqual(s.log[-1]["since_input_ms"], 100)
+        text = bytes(i for i in s.requests[-1][0] if i < 256).decode()
+        self.assertIn("Captured at 2025-01-01 00:00:01.200 UTC", text)
+        self.assertIn("Captured at 2025-01-01 00:00:01.300 UTC\nObserved 0.10 s", text)
         self.assertNotIn("example hidden text", repr(s.log))
         s.pieces = [KEY]
         await s.turn(screen(3, t=1600))

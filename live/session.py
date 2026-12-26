@@ -424,6 +424,7 @@ class Session:
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
         self.done_at = OrderedDict()  # action number -> completion time on the client's clock
+        self.utc_base_ms = None  # Unix milliseconds at zero on the client's monotonic clock
         self.need, self.need_at, self.after = 0, 0.0, bool(o.get("after_action", True))   # after_action: P waits for a frame taken after the last action was carried out
         self.since = None                                                                  # the action the elapsed time counts from, while the newest answers had no program (else: need)
         self._settings(); self.film, self.lost, self.have, self.resyncs = None, False, wire.NONE, 0; self.primed = -1; self.early = []; self.busy, self.held = False, None; self.view = 0
@@ -544,6 +545,8 @@ class Session:
         self._control(t, json.loads(b))
 
     def _control(self, t, m):
+        if "utc_base_ms" in m: self.utc_base_ms = m["utc_base_ms"]
+        if "clock" in m: self.utc_base_ms = m["clock"]  # also sent by older clients after a ping
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
         if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []     # (the Mac lets go of everything held and takes the drawings away)
         if "after_action" in m: self.after = bool(m["after_action"])
@@ -595,9 +598,16 @@ class Session:
         """The last action that had a program. An answer without one carries nothing out, so it does not restart the clock."""
         return self.need if self.since is None else self.since
 
+    def _capture_time(self, f):
+        if self.utc_base_ms is None or not self.o.get("timing", True): return ""
+        seconds, ms = divmod(int(self.utc_base_ms + f.t), 1000)
+        return time.strftime("Captured at %Y-%m-%d %H:%M:%S", time.gmtime(seconds)) + f".{ms:03d} UTC"
+
     def stamp(self, f):
-        """When the screenshot was taken, counted from the moment the last action had been carried out on the Mac."""
         if f is None: return ""
+        return "\n".join(filter(None, (self._capture_time(f), self._action_status(f))))
+
+    def _action_status(self, f):
         x, y = (f.pointer[0] * self.units[0] // 999, f.pointer[1] * self.units[1] // 999) if f.pointer else (0, 0)
         at = (f"The pointer is at <｜point｜>[[{x},{y}]]<｜/point｜>." if self.ctx.format == "deepseek" else f"The pointer is at {x},{y}.") if f.pointer else ""
         if not self.timing or not self.need: return at

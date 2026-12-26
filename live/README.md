@@ -116,6 +116,8 @@ For the default Qwen4 profile, use `--size 1280x736`.
 
 ## Context and timing
 
+Each screenshot includes its UTC capture time to the millisecond when the client supplies its clock. Elapsed time since the last input uses the client's monotonic clock. Live keeps up to 1,000 completion times, including the last input even during longer waits.
+
 The Live engine uses a 131,072-token limit by default. Qwen4 can prefill a frame while waiting for a request. Its default loop allows a frame after 1.5 seconds without an acknowledgment. The DeepSeek Mac profile requires an acknowledgment for input and stops with a visible error if it cannot get a fresh observation within eight seconds.
 
 - Each captured turn can prepare a smaller image during generation. By default the session switches the previous batch to small images after 16 eligible screenshots. Waits are retained unless `keep_waits` is disabled.

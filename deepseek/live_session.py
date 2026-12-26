@@ -217,7 +217,7 @@ class Session(session.Session):
                 elapsed = f.t - self.done_at[self.need]
             held = f" Held down: {', '.join(self.pressed)}." if self.pressed else ""
             stamp = "\n".join(x for x in (
-                stamp, ds.policy.stamp(elapsed) + held,
+                stamp, self._capture_time(f), ds.policy.stamp(elapsed) + held,
                 f"screenshot {f.w}x{f.h} (screen 0, frameId {frame_id})") if x)
         self.correction = ""
         redo = 0
