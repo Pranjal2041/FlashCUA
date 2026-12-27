@@ -159,9 +159,13 @@ def session(task, relay, options, limit, say, check):
                 n, e, got = q.pop(0)
             if e is None: st["acted"] = n
             else:
-                try: hands.run(e); done = now()
-                except Exception as x: done = now(); link.send(wire.CTRL, wire.ctrl(error=repr(x)[:100], act=n))
-                link.send(wire.CTRL, wire.ctrl(did=n, got=round(got, 2), done=round(done, 2)))           # when it was done, sent before a frame counts it as carried out (as in cli.py)
+                try:
+                    try: hands.run(e); done = now()
+                    except Exception as x: done = now(); link.send(wire.CTRL, wire.ctrl(error=repr(x)[:100], act=n))
+                    link.send(wire.CTRL, wire.ctrl(did=n, got=round(got, 2), done=round(done, 2)))       # when it was done, sent before a frame counts it as carried out (as in cli.py)
+                except ConnectionError:                                                         # it finished after the session had closed
+                    if not st.get("closing"): raise
+                    return
 
     def listen():
         while True:

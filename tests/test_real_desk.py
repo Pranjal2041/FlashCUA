@@ -8,12 +8,13 @@ import json
 import queue
 import re
 import sys
+import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from test_live import ROOT, Frames, wire
+from test_live import ROOT, Delta, Frames, wire
 from test_live import session as live
 from test_live_compact import CLICK, SHOT
 from test_shared_deepseek import DSFrames
@@ -37,9 +38,12 @@ class End:
     """One end of a connection in memory."""
     def __init__(self, peer=None):
         self.inbox, self.sent, self.busy = queue.Queue(), [], 0
+        self.closed = threading.Event()
         self.peer = peer or End(self)
 
     def send(self, kind, data):
+        if self.closed.is_set():
+            raise ConnectionError("closed")
         message = kind, bytes(data)
         self.sent.append((time.perf_counter(), *message))
         if kind == wire.CTRL and b'"error"' in data:
@@ -69,14 +73,16 @@ class End:
         return 1.0
 
     def close(self):
+        self.closed.set()
         self.inbox.put(None)
         self.peer.inbox.put(None)
 
 
-async def drive(module, frames, options, replies, broken=False):
+async def drive(module, frames, options, replies, broken=False, late=None):
     """Run one task with one click. -> the session, what the client sent, when the click began and ended, [(prompt, frame)] of every turn
 
-    All times are on the client's clock, in ms.
+    All times are on the client's clock, in ms. With a list as `late`, the click ends after the client has closed
+    the connection, and the thread that carried it out is added to the list.
     """
     up = End()
     s = module.Session(frames.engine, up.peer, frames, dict(
@@ -88,7 +94,7 @@ async def drive(module, frames, options, replies, broken=False):
             return
         asked.append((bytes(i for i in ids if i < 256).decode(errors="replace"), at[-1][1] if at else None))
         text = "ok</think>" + next(replies)
-        yield SimpleNamespace(outputs=[SimpleNamespace(text=text, token_ids=s.ctx.enc(text))], finished=True, num_cached_tokens=0)
+        yield Delta(text, s.ctx.enc(text), True, num_cached_tokens=0)
 
     def perf_counter():
         clock.append(time.perf_counter())
@@ -103,6 +109,9 @@ async def drive(module, frames, options, replies, broken=False):
                 return
             click.append(time.perf_counter())
             time.sleep(.02)
+            if late is not None:
+                late.append(threading.current_thread())
+                up.closed.wait(5)
             up.busy = 4
             click.append(time.perf_counter())
             if broken:
@@ -160,6 +169,17 @@ class RealDeskTest(unittest.IsolatedAsyncioTestCase):
             compact, DSFrames(), {"compact": True}, [SHOT, CLICK, "Finished"])
         self.assertEqual([e["tool"] for e in s.log if "tool" in e], ["screenshot", "left_click", "done"])
         self.check_times(2, sent, click, asked[2:])      # (the first action is the screenshot)
+
+    async def test_action_that_ends_after_the_session_closed(self):
+        for broken in (False, True):
+            with self.subTest(broken=broken):
+                late, errors = [], []
+                with patch.object(threading, "excepthook", errors.append):
+                    _, sent, _, _ = await drive(live, Frames("qwen4"), {}, ["«click!500,500»", '«done!"ok"»'], broken, late)
+                    late[0].join(5)
+                self.assertFalse(late[0].is_alive())
+                self.assertEqual(errors, [])
+                self.assertFalse([data for _, kind, data in sent if kind == wire.CTRL and b'"did"' in data])
 
 
 if __name__ == "__main__":
