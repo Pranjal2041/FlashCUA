@@ -60,7 +60,7 @@ for n in range(int(a.seconds * 10)):
 time.sleep(1.2); over = True; d = min(off)[1]; q = lambda v, p: sorted(v)[int(p * (len(v) - 1))] if v else float("nan")
 T = [t for t in turns if t["frame"] is not None]
 if not a.quiet:
-    for t in turns[:60]: print(f"  turn {t['n']:3d} frame {t['frame']} prompt {t['prompt']:6d}  " + (f"V sent +{t['v'] - t['got']:4.1f}  first token +{t['first'] - t['got']:6.1f}" if t["frame"] is not None else " " * 34) + f"  done +{t['end'] - t['p']:6.1f}  {t['tokens']:3d} tok  {'HEARD ' if t['say'] else ''}{'AGAIN ' if t['redo'] else ''}{t['text'][:80]!r}")
+    for t in turns[:60]: print(f"  turn {t['n']:3d} frame {t['frame']} prompt {t['prompt']:6d}  " + ("V sent " + ("  n/a" if t["v"] is None else f"+{t['v'] - t['got']:4.1f}") + f"  first token +{t['first'] - t['got']:6.1f}" if t["frame"] is not None else " " * 34) + f"  done +{t['end'] - t['p']:6.1f}  {t['tokens']:3d} tok  {'HEARD ' if t['say'] else ''}{'AGAIN ' if t['redo'] else ''}{t['text'][:80]!r}")
 rows = {"frame taken -> at the server": [t["got"] - d - t["t_cap"] for t in T], "at the server -> first token": [t["first"] - t["got"] for t in T], "first -> last token": [t["end"] - t["first"] for t in T],
         "frame taken -> first piece here": [seen[t["n"]]["first"] - t["t_cap"] for t in T if t["n"] in seen], "frame taken -> whole action here": [seen[t["n"]]["fin"] - t["t_cap"] for t in T if "fin" in seen.get(t["n"], {})]}
 print(f"{len(turns)} turns in {a.seconds:g} s, {skipped} frames skipped, frame bytes median {st.median(x[2] for x in sent.values()):.0f}")
