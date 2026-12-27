@@ -17,6 +17,37 @@ python tools/check_launchers.py
 
 The unit tests compare the Python and Swift action parsers when `swiftc` is available. To repeat the [virtual desktop check](../tools/check_desktop.py) without saving reports, run `python tools/check_desktop.py`. It creates a private X11 display and exercises the Rust transport, session loop, streaming parser and Linux client with scripted model replies.
 
+## Live backends and models
+
+The [server](../live/server.py) opens one engine and binds a new session for each connection. The [session](../live/session.py) handles frame order, action receipts, streaming, history and timing. The [macOS](../live/mac/) and [Linux](../live/cli.py) clients use the same [wire protocol](../live/wire.py).
+
+| Change | Start here |
+| --- | --- |
+| Chat template, sampling defaults or reply history | [Model profiles](../live/models/) |
+| Native compact DSML | [DeepSeek session](../deepseek/live_session.py) |
+| Engine requests and image encoding | [vLLM](../live/backends/vllm.py) or [ninfer](../live/backends/ninfer.py) |
+| Local RGB frames and deltas | [RGBFrames](../live/backends/rgb.py) |
+| Files sent to Modal or updated by `live/serve.sh push` | [Runtime files](../live/runtime_files.py) |
+
+### Add an inference backend
+
+1. Add a module under `live/backends/` and register its name in [`load`](../live/backends/__init__.py). Only the selected adapter should import its engine dependencies. The default is `vllm`. [`live/local.sh`](../live/local.sh) selects `ninfer` with `LIVE_ENGINE`.
+2. Implement `client(argv)` as an async context manager that yields the engine and releases it on exit. Set `retry_warmup` to `True` only for a server that can receive code updates while the engine stays loaded.
+3. Implement `bind(engine, options, previous=None)` to return the session class and a frame adapter. The adapter supplies the model name, tokenizer, image tokens and pixels. Reuse warmed templates from `previous` if needed. Keep each connection's actions and history on its own session.
+4. Subclass `session.Session` and implement `_request(ids, at, max_tokens)`. Each entry in `at` pairs a prompt offset with a frame. Yield a [`Delta`](../live/backends/__init__.py) for each new piece of the answer. Live closes the iterator when an action completes, so release the underlying request in `finally`.
+
+The [Inkling comparison servers](../inkling/tinker/) bind their adapters directly. Both accept RGB images. [Tinker](../inkling/tinker/engine.py) sends a PNG at each image offset and [stock vLLM](../inkling/tinker/engine_vllm.py) passes images to its own processor.
+
+## Check the local ninfer profile
+
+The unit tests and the virtual desktop check cover [ninfer backend](../live/backends/ninfer.py) without a GPU. With a ninfer server running, this script checks typing speed, click accuracy and latency with the real model:
+
+```bash
+.venv/bin/python tools/check_ninfer.py
+```
+
+After a change to the history, also run it with `--turns 230`. The oldest screenshots are only collapsed in a session of that length.
+
 ## Reconstruct the vLLM changes
 
 Each profile combines a pinned upstream revision with committed patches. [The manifest](../tools/overlays.json) records the input and output hashes. `python tools/prepare.py live` prepares the Live sources. `all` also builds `glimmer`, `v1`, `kit`, `reference`, and `v0`. Install the resulting replacement files over the specified vLLM build.

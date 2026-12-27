@@ -36,3 +36,26 @@ def delta_frame(cur: np.ndarray, prev: np.ndarray, key: str, base: str, tile: in
             data, flags = z, 1
     payload = b"RTD1" + struct.pack("<HHI", tile, flags, n) + np.packbits(mask.ravel(), bitorder="little").tobytes() + data
     return f"{MIME};width={w};height={h};key={key};base={base}", payload, n / (th * tw)
+
+
+def apply_delta(payload: bytes, base: bytes, w: int, h: int) -> bytearray:
+    """The pixels of a w x h frame, from the payload of delta_frame() and the pixels of the base frame.
+
+    Raises ValueError or zlib.error if they do not fit together."""
+    if len(payload) < 12 or payload[:4] != b"RTD1":
+        raise ValueError("Malformed delta frame.")
+    tile, flags, n = struct.unpack_from("<HHI", payload, 4)
+    if tile <= 0 or w % tile or h % tile:
+        raise ValueError("A delta frame's tile size must divide its width and height.")
+    th, tw = h // tile, w // tile
+    start = 12 + (th * tw + 7) // 8
+    mask = np.unpackbits(np.frombuffer(payload[12:start], np.uint8), bitorder="little")[:th * tw].astype(bool)
+    data = payload[start:]
+    if flags & 1:
+        data = zlib.decompress(data)
+    if int(mask.sum()) != n:
+        raise ValueError("Malformed delta frame.")
+    out = bytearray(base)
+    tiles = np.frombuffer(out, np.uint8).reshape(th, tile, tw, tile, 3).swapaxes(1, 2)
+    tiles[mask.reshape(th, tw)] = np.frombuffer(data, np.uint8).reshape(n, tile, tile, 3)
+    return out

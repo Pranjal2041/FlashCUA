@@ -13,21 +13,18 @@ HERE = Path(__file__).parent
 if modal.is_local():
     ROOT = HERE.parent.parent
     sys.path.insert(0, str(ROOT.resolve()))
+    from live.runtime_files import mount
     from tools.prepare import set_live_source
     set_live_source()
 sys.path[:0] = [str(HERE.parent), str(HERE.parent.parent / "v1")] if modal.is_local() else ["/ilive", "/v1"]
-import live_i as v1                                               # the live server's image (vLLM with branch `live`, for the frame store session.py uses)
+import live_i as v1  # shared image and model volume
 
 image = v1.image
 if modal.is_local():
     image = (image.add_local_file(str(ROOT / "inkling/live_i.py"), "/ilive/live_i.py")
-             .add_local_file(str(ROOT / "live/server.py"), "/live/server.py")
-             .add_local_file(str(ROOT / "live/session.py"), "/live/session.py")
-             .add_local_file(str(ROOT / "live/wire.py"), "/live/wire.py")
-             .add_local_file(str(ROOT / "live/ears.py"), "/live/ears.py")
-             .add_local_file(str(ROOT / "live/prompt.txt"), "/live/prompt.txt")
              .add_local_file(str(Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")) / "release/liblivenet.so"), "/livenet.so")
              .add_local_file(str(HERE / "engine.py"), "/itk/engine.py").add_local_file(str(HERE / "serve_tinker.py"), "/itk/serve_tinker.py"))
+    image = mount(image, rgb=True)
 app = modal.App("rt-live-tinker", image=image)
 MODEL_DIR = "/models/hf/thinkingmachines__Inkling-2-Small"
 

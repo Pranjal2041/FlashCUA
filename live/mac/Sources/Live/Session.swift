@@ -37,17 +37,21 @@ final class Session {
 
     func start() {
         eyes.forget()
+        ctrl(["utc_base_ms": Date().timeIntervalSince1970 * 1000 - Clock.ms()])
         Thread.detachNewThread { Thread.current.qualityOfService = .userInteractive; self.receive() }
         for k in 0..<10 { DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30 * k)) { self.ctrl(["ping": Clock.ms()]) } }
         let t = DispatchSource.makeTimerSource(flags: .strict, queue: DispatchQueue(label: "clock", qos: .userInteractive)); t.schedule(deadline: .now() + .milliseconds(50), repeating: .microseconds(Int(Session.every * 1000)), leeway: .nanoseconds(0)); t.setEventHandler { self.tick() }; t.resume(); timer = t
     }
     private func tick() {
         if closed { return }; if gate.use(0, { ln_waiting(link) }) > 0 { note(["skipped": Clock.ms()]); return }                                // the last frame is still leaving; the next one carries its changes
-        let t = Clock.ms(); guard let f = eyes.look(rate: rate) else { return }; lock.lock(); let acted = self.acted; lock.unlock()
+        // A completion during look() belongs to a subsequent frame, even
+        // when encoding takes longer than the action itself.
+        let acted = lock.withLock { self.acted }
+        let t = Clock.ms(); guard let f = eyes.look(rate: rate) else { return }
         if f.payload.isEmpty && acted == sentActed && t - sentT < 95 { return }; sentT = t; sentActed = acted
         var d = Data(capacity: 32 + f.payload.count); func put<T>(_ v: T) { var v = v; d.append(Data(bytes: &v, count: MemoryLayout<T>.size)) }
         put(n); put(t); put(f.whole ? UInt32.max : last); put(UInt16(Eyes.w)); put(UInt16(Eyes.h)); put(acted); let c = eyes.pointer(); put(c?.0 ?? UInt16.max); put(c?.1 ?? UInt16.max); d.append(f.payload); if loseNext, f.payload.starts(with: Data("H265".utf8)) { loseNext = false; note(["lost on purpose": n]) } else { send(Kind.frame, d) }
-        lock.lock(); sentAt[n] = t; sentAt[n &- 600] = nil; lock.unlock(); note(["frame": n, "t": t, "shown": f.shown, "ready": Clock.ms(), "bytes": f.payload.count, "tiles": f.tiles, "film": f.payload.starts(with: Data("H265".utf8))]); last = n; n += 1
+        lock.lock(); sentAt[n] = t; sentAt[n &- 600] = nil; lock.unlock(); note(["frame": n, "t": t, "acted": acted, "shown": f.shown, "ready": Clock.ms(), "bytes": f.payload.count, "tiles": f.tiles, "film": f.payload.starts(with: Data("H265".utf8))]); last = n; n += 1
         if n % 20 == 0 { ctrl(["ping": t]) }
     }
     private func receive() {

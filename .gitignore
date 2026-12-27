@@ -3,6 +3,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE
+!/NOTICE
 !/docs/
 /docs/*
 !/docs/aim-trainer.gif
@@ -67,6 +69,12 @@ __pycache__/
 !/live/prompt.txt
 !/live/vllm.patch
 !/live/VLLM_BASE
+!/live/backends/
+/live/backends/*
+!/live/backends/*.py
+!/live/models/
+/live/models/*
+!/live/models/*.py
 !/live/mac/
 /live/mac/.build/
 /live/mac/Live.app/
@@ -77,6 +85,7 @@ __pycache__/
 !/asr/
 /asr/*
 !/asr/*.py
+!/asr/earlybird.LICENSE
 !/asr/*.sh
 !/asr/x2/
 /asr/x2/*

@@ -2,7 +2,7 @@
 # The live server on one Modal B300 close to the app (LIVE_MODEL=inkling: Inkling 2 Small on two B300s; =deepseek: DeepSeek-V4.1-Flash-1214 on four B300s by default, DS_TP=2 for two; =glimmer: Muse Glimmer 1.5).
 #   live/serve.sh                    start it, optionally probing from MAC=<ut name>
 #                                    HOURS=3 by default, IDLE=20 minutes without a client
-#   live/serve.sh push [options]     session.py, wire.py, prompt.txt and settings (JSON) for the next session, without a restart
+#   live/serve.sh push [options]     session code, prompts and settings (JSON) for the next session, without a restart
 #   live/serve.sh log | stop
 set -euo pipefail
 umask 077
@@ -15,11 +15,11 @@ from pathlib import Path
 import os
 L = Path(sys.argv[1]); box = modal.Dict.from_name("rt-live-box"); r = (Path(os.environ["LIVE_RUN"]) / "run_id").read_text().strip(); c = box.get(f"{r}/ctl") or {}
 if sys.argv[2] == "push":
-    files = {n: (L / n).read_text() for n in ("session.py", "wire.py", "prompt.txt", "ears.py")}
-    # The command may run in a different shell from the worker launch.
-    if (box.get(f"{r}/options") or {}).get("compact"):
-        for name in ("deepseek/mac_policy.py", "deepseek/compact_dsml.py", "deepseek/live_session.py"):
-            files[name] = (L.parent / name).read_text()
+    sys.path.insert(0, str(L))
+    from runtime_files import reload_files, source
+    # The push may run in a different shell from the launch.
+    compact = (box.get(f"{r}/options") or {}).get("compact", False)
+    files = {n: source(L, n).read_text() for n in reload_files(compact)}
     c.update(version=time.time(), options=json.loads(sys.argv[3]) if len(sys.argv) > 3 else c.get("options", {}), files=files)
 if sys.argv[2] == "stop": c["stop"] = True
 if sys.argv[2] == "log": c["log"] = time.time()

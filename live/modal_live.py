@@ -38,7 +38,8 @@ else:
     sys.path.insert(0, str(HERE / "../v1") if modal.is_local() else "/v1")
     import modal_v1 as v1                                         # the same image, checkpoint and settings; vLLM with live/vllm.patch
 
-DEEPSEEK_FILES = ("deepseek/mac_policy.py", "deepseek/compact_dsml.py", "deepseek/live_session.py")
+sys.path.insert(0, str(HERE) if modal.is_local() else "/live")
+import runtime_files
 image = v1.image
 if modal.is_local() and GLIMMER:
     image = image.add_local_file(str(HERE / "../glimmer/modal_g.py"), "/glive/modal_g.py").add_local_file(str(HERE / "../glimmer/live_g.py"), "/glive/live_g.py")
@@ -46,11 +47,8 @@ if modal.is_local() and INKLING:
     image = image.add_local_file(str(HERE / "../inkling/live_i.py"), "/ilive/live_i.py")
 if modal.is_local() and DEEPSEEK:
     image = image.add_local_file(str(HERE / "../deepseek/live_d.py"), "/dlive/live_d.py")
-    for name in DEEPSEEK_FILES:
-        image = image.add_local_file(str(ROOT / name), "/live/" + name)
 if modal.is_local():
-    for name in ("server.py", "wire.py", "session.py", "ears.py", "prompt.txt"):
-        image = image.add_local_file(str(HERE / name), "/live/" + name)
+    image = runtime_files.mount(image, DEEPSEEK)
     for name in ("engine.py", "live.py", "server.py", "stream.py", "author.py"):
         image = image.add_local_file(str(ROOT / "asr/x2" / name), "/asr/x2/" + name)
     NET = Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")) / "release"
@@ -158,7 +156,7 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
             if c.get("version") != ver:                            # new code or settings for the next session
                 ver = c["version"]
                 for name, text in c.get("files", {}).items():
-                    if name not in ("session.py", "wire.py", "prompt.txt", "ears.py") and not (DEEPSEEK and name in DEEPSEEK_FILES):
+                    if name not in runtime_files.reload_files(DEEPSEEK):
                         raise ValueError(f"Unexpected Live reload file: {name}")
                     x = Path("/tmp/live", name)
                     if x.read_text() != text:

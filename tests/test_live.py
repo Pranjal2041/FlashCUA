@@ -17,6 +17,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
 import session
+from backends import Delta, vllm
+from models import deepseek
 import wire
 
 
@@ -38,13 +40,20 @@ class Renderer:
 
 class Frames:
     def __init__(self, name="qwen4"):
-        self.glimmer = name == "glimmer"
-        self.inkling = name == "inkling"
-        self.deepseek = name == "deepseek"
-        self.raw = self.inkling or self.deepseek
+        self.model = name
+        self.raw = name in ("inkling", "deepseek")
         self.engine = SimpleNamespace(renderer=Renderer())
         self.stored = {}
-        self.mi = SimpleNamespace(_frame_buffer=bytearray, _store_raw_frame=self.store)
+
+    buffer = bytearray
+    rgb = staticmethod(vllm.Frames.rgb)
+
+    def tokens(self, w, h):
+        return self.template(w, h)[1]
+
+    @property
+    def tokenizer(self):
+        return self.engine.renderer.get_tokenizer()
 
     def store(self, key, w, h, data):
         self.stored[key] = bytes(data)
@@ -74,14 +83,13 @@ class Link:
 def make_session(name="qwen4", **options):
     frames = Frames(name)
     with patch.object(session.Session, "_receive", lambda _: None):
-        s = session.Session(frames.engine, Link(), frames, {"dump": False, **options})
+        s = vllm.Session(frames.engine, Link(), frames, {"dump": False, **options})
     s.requests = []
     s.response = "thinking</think>«click!511,413»"
 
     async def generate(ids, at, max_tokens):
         s.requests.append((list(ids), [(o, f.ident) for o, f in at], max_tokens))
-        output = SimpleNamespace(text=s.response, token_ids=list(s.response.encode()))
-        yield SimpleNamespace(num_cached_tokens=0, outputs=[output], finished=True)
+        yield Delta(s.response, list(s.response.encode()), True, num_cached_tokens=0)
 
     s._request = generate
     return s
@@ -113,27 +121,122 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(s.link.messages[0][1])["units"], list(units))
         self.assertEqual(make_session("inkling", sizes=[[1600, 896]]).units, (1599, 895))
 
-    async def test_waits_use_original_completion_window(self):
-        # At turn 11 the original session has aged out the first acknowledgment.
-        # The shared prompt then uses the first post-action capture plus 50 ms.
+    async def test_waits_keep_the_last_input_time(self):
         for name in ("qwen4", "inkling", "glimmer", "deepseek"):
             with self.subTest(name=name):
                 s = make_session(name)
-                s.need, s.base = 1, (1, 1400.0)
-                for n in range(1, 11):
-                    s._ctrl(0, wire.ctrl(did=n, got=1000 + n * 200, done=1050 + n * 200))
-                f = frame(11)
-                f.t = 3200.0
-                self.assertNotIn(1, s.done_at)
-                self.assertIn("Taken 1.85 s after your last action.", s.stamp(f))
+                # First screenshot 350 ms after the click, then a wait every 100 ms.
+                s.need, s.base = 1, (1, 1350)
+                s._ctrl(0, wire.ctrl(did=1, done=1000))
+                for n in range(2, 11):
+                    s._ctrl(0, wire.ctrl(did=n, done=1350 + (n - 2) * 100))
+                    f = frame(n)
+                    f.t = 1350 + (n - 1) * 100
+                    self.assertEqual(s.stamp(f), f"Taken {(f.t - 1000) / 1000:.2f} s after your last action.")
+
+    async def test_completion_limit_keeps_the_timed_action(self):
+        s = make_session()
+        # A reply without a program advances need but leaves the timer on action 1.
+        s.since, s.need = 1, 2
+        s._ctrl(0, wire.ctrl(did=1, done=1010))
+        s._ctrl(0, wire.ctrl(did=1, done=1000))
+        for n in range(3, 1002):
+            s._ctrl(0, wire.ctrl(did=n, done=n * 1000))
+        self.assertEqual(len(s.done_at), 1000)
+        s._ctrl(0, wire.ctrl(did=1002, done=1002000))
+        self.assertEqual(len(s.done_at), 1000)
+        self.assertEqual(s.done_at[1], 1010)
+        self.assertNotIn(3, s.done_at)
+        s.since, s.need = None, 1003
+        s._ctrl(0, wire.ctrl(did=1003, done=1003000))
+        self.assertNotIn(1, s.done_at)
+        self.assertEqual(s.done_at[1003], 1003000)
+
+    async def test_capture_time_in_screenshot_history(self):
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            with self.subTest(name=name):
+                s = make_session(name, effort="low", small=[], ahead=False)
+                s.response = f"ok{s.ctx.mark}«click!511,413»"
+                first = frame(1)
+                self.assertEqual(s.stamp(first), "")
+                s._ctrl(0, wire.ctrl(utc_base_ms=1735689598000))
+                await s.turn(first)
+                self.assertEqual(s.log[-1]["stamp"], "Captured at 2024-12-31 23:59:59.100 UTC")
+                s._ctrl(0, wire.ctrl(did=1, done=1100))
+
+                # A clock update changes UTC for new frames only. The elapsed
+                # time still comes from the two monotonic timestamps.
+                s._ctrl(0, wire.ctrl(clock=1735689599000, offset=500, rtt=10))
+                await s.turn(frame(2))
+                self.assertEqual(s.log[-1]["stamp"],
+                                 "Captured at 2025-01-01 00:00:00.200 UTC\nTaken 0.10 s after your last action.")
+                s.ctx.cut = 1
+                ids, _, _ = s.ctx.prompt(2, s.ctx.cut, tail=False)
+                self.assertEqual(s.ctx.length(), len(ids))
+                text = bytes(i for i in ids if i < 256).decode()
+                for turn in s.ctx.turns:
+                    self.assertEqual(text.count(turn.stamp), 1)
+                self.assertEqual(s.stamp(None), "")
+
+        s = make_session(timing=False)
+        s._ctrl(0, wire.ctrl(utc_base_ms=1735689598000))
+        self.assertEqual(s.stamp(frame(1)), "")
+
+    async def test_answer_without_program_keeps_elapsed_time(self):
+        # An answer can be cut off while thinking, or be only a sentence.
+        # Neither carries anything out, so the time since the click goes on.
+        def arrive(s, n, t, acted):
+            f = frame(n)
+            f.t, f.acted = t, acted
+            s._frame(f, None)
+            return f
+
+        async def answer(s, text, f):
+            s.response = text
+            await s.turn(f)
+
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            with self.subTest(name=name):
+                s = make_session(name, effort="low", ahead=False, shrink_ahead=False, small=[])
+                s.busy = True  # These frames carry no pixels to encode.
+                click = f"thinking{s.ctx.mark}«click!511,413»"
+                cut, sentence = "thinking", f"thinking{s.ctx.mark}The page is loading."
+
+                # Before any action there is no time to report, only the reminder.
+                s._say(0, 0, "click")
+                await answer(s, cut, arrive(s, 0, 500, 0))
+                f = arrive(s, 1, 700, 1)
+                self.assertEqual(s.stamp(f), session.NOTHING.strip())
+
+                await answer(s, click, f)
+                s._ctrl(0, wire.ctrl(did=2, got=1090, done=1100))
+                f = arrive(s, 2, 1200, 2)
+                self.assertEqual(s.stamp(f), "Taken 0.10 s after your last action.")
+
+                for n, text, t, age in [(3, cut, 3300, "2.20"), (4, sentence, 5400, "4.30")]:
+                    await answer(s, text, f)
+                    # The next turn still waits for a frame that acknowledges this answer.
+                    self.assertEqual(s.need, n)
+                    self.assertFalse(s.fresh(arrive(s, 2 * n, t - 50, n - 1)))
+                    f = arrive(s, 2 * n + 1, t, n)
+                    self.assertTrue(s.fresh(f))
+                    self.assertEqual(s.stamp(f), f"Taken {age} s after your last action.{session.NOTHING}")
+
+                # Without a receipt the first capture after the click counts.
+                del s.done_at[2]
+                self.assertEqual(s.stamp(f), f"Taken 4.25 s after your last action.{session.NOTHING}")
+
+                # The next action restarts the time and clears the reminder.
+                await answer(s, click, f)
+                s._ctrl(0, wire.ctrl(did=5, got=5490, done=5500))
+                self.assertEqual(s.stamp(arrive(s, 20, 5600, 5)), "Taken 0.10 s after your last action.")
 
     async def test_compact_requires_deepseek(self):
-        import server
-
-        for name in ("qwen4", "inkling", "glimmer"):
-            with self.subTest(name=name):
-                self.assertIs(server.session_module(session, Frames(name), {"compact": True}), session)
-        self.assertIs(server.session_module(session, Frames("deepseek"), {}), session)
+        for name in ("qwen4", "inkling", "glimmer", "deepseek"):
+            frames = Frames(name)
+            with self.subTest(name=name), patch.object(vllm, "Frames", return_value=frames):
+                cls, _ = vllm.bind(frames.engine, {"compact": name != "deepseek"})
+                self.assertIs(cls, vllm.Session)
 
     async def test_qwen_reference_prompt(self):
         # Computed from the exact system text at 9c58fd2, before Inkling and DeepSeek.
@@ -144,6 +247,45 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bytes(s.ctx.head).count(b"at least 1 s"), 1)
         self.assertNotIn(b"proves nothing", bytes(s.ctx.head))
         self.assertIn(b"proves nothing", bytes(make_session("inkling").ctx.head))
+
+    async def test_qwen_special_think_marker(self):
+        # Exercise _request without a vLLM install. A tokenizer can give the
+        # same ID to </think> but omit it when decoding with skip_special_tokens.
+        modules = {
+            "vllm.inputs.engine": SimpleNamespace(tokens_input=list, mm_input=None),
+            "vllm.multimodal.inputs": SimpleNamespace(MultiModalKwargsItems=None),
+            "vllm.sampling_params": SimpleNamespace(SamplingParams=SimpleNamespace,
+                                                   RequestOutputKind=SimpleNamespace(DELTA="delta")),
+        }
+        s = make_session()
+        s.used = 0  # A text-only follow-up to the first frame.
+        del s._request
+        seen = []
+
+        async def generate(prompt, params, request_id):
+            seen.append(params.skip_special_tokens)
+            chunks = ["click!511,413»"] if s.ctx.lead else ["«click!0,0»", "</think>", "«click!511,413»"]
+            for i, token in enumerate(chunks):
+                skip = params.skip_special_tokens and token in s.ctx.tok.all_special_tokens
+                part = SimpleNamespace(text="" if skip else token, token_ids=[i])
+                yield SimpleNamespace(outputs=[part], finished=i == len(chunks) - 1)
+
+        s.engine.generate = generate
+        with patch.dict(sys.modules, modules), patch.object(Tokenizer, "all_special_tokens", [], create=True):
+            for special, effort in [(False, "low"), (True, "low"), (True, "off")]:
+                s.ctx.tok.all_special_tokens = ["</think>"] if special else []
+                s._ctrl(0, wire.ctrl(options={"effort": effort}))
+                s._say(0, 0, "click")
+                await s.turn(None)
+                self.assertEqual(s.log[-1]["text"], "«click!511,413»")
+            # An explicit request to keep special tokens still takes priority.
+            async for _ in s._request([1], [], 1, keep_special=True):
+                pass
+        self.assertEqual(seen, [True, False, True, False])
+        for kind, data in s.link.messages:
+            if kind == wire.TOKENS:
+                for _, _, _, text in wire.parse_tokens(data):
+                    self.assertNotIn("click!0,0", text)
 
     async def test_ahead_matches_next_turn(self):
         s = make_session()
@@ -208,6 +350,25 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(s.ctx.turns), 12)
         self.assertTrue(0 <= s.ctx.cut <= len(s.ctx.turns))
 
+    async def test_trim_counts_timestamps_on_collapsed_screenshots(self):
+        s = make_session(keep=[2, 6], system="run")
+        s._ctrl(0, wire.ctrl(utc_base_ms=1735689600000))
+        history(s, 40)
+        c = s.ctx
+        for x in c.turns: x.stamp = s.stamp(x.frame)
+        c.turns[8] = session.Turn(None, "continue", [42])
+        c.cut = len(c.turns)
+        # Set the target to exactly two user messages and the last five screenshots.
+        turns = c.turns
+        c.turns = [turns[0], turns[8], *turns[-5:]]
+        expected = c.prompt(len(c.turns), c.cut, tail=False)[0]
+        c.turns = turns
+        s.full = 2 * len(expected)
+        s._compact_history()
+        self.assertEqual(c.cut, 7)
+        self.assertEqual(c.length(), len(expected))
+        self.assertEqual(c.prompt(len(c.turns), c.cut, tail=False)[0], expected)
+
     async def test_waits_respond_to_new_input(self):
         s = make_session()
         s.response = "thinking</think>«noop!»"
@@ -254,13 +415,13 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(original=original):
                 previous = ""
                 for i in range(1, len(original) + 1):
-                    emitted = session.ds_points(original[:i])
+                    emitted = deepseek.ds_points(original[:i])
                     self.assertTrue(emitted.startswith(previous), (emitted, previous))
                     self.assertTrue(expected.startswith(emitted), (i, emitted))
                     previous = emitted
                 self.assertEqual(previous, expected)
-                encoded = session.ds_history(expected)
-                self.assertEqual(session.ds_points(encoded), expected)
+                encoded = deepseek.ds_history(expected)
+                self.assertEqual(deepseek.ds_points(encoded), expected)
                 if "type!" in expected:
                     self.assertEqual(encoded, expected)
                 else:
@@ -268,10 +429,10 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_deepseek_calls_and_results(self):
         s = make_session("deepseek", calls=True, effort="low")
-        call = "<｜DSML｜ calls>\n" + session._ds_call("double_click", (200, 401)) + "\n</｜DSML｜ calls>"
-        self.assertEqual(session.ds_calls(call[:call.index("</｜DSML｜ invoke>")]), "")
-        self.assertEqual(session.ds_calls(call), "«double!200,401»")
-        self.assertEqual(session.ds_calls("complete", True), '«done!"complete"»')
+        call = "<｜DSML｜ calls>\n" + deepseek._ds_call("double_click", (200, 401)) + "\n</｜DSML｜ calls>"
+        self.assertEqual(deepseek.ds_calls(call[:call.index("</｜DSML｜ invoke>")]), "")
+        self.assertEqual(deepseek.ds_calls(call), "«double!200,401»")
+        self.assertEqual(deepseek.ds_calls("complete", True), '«done!"complete"»')
         s.response = "look</think>" + call
         await s.turn(frame(1))
         self.assertEqual(s.log[-1]["text"], "«double!200,401»")
@@ -284,6 +445,27 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<｜point｜>[[200,401]]<｜/point｜>", prompt)
         self.assertIn("<｜Assistant｜></think>", prompt)
         self.assertTrue(prompt.endswith("<｜Assistant｜><think>"))
+
+    async def test_deepseek_calls_answer_without_call(self):
+        # The reminder names tool calls, not RIL, with and without a time before it.
+        s = make_session("deepseek", calls=True, effort="low", ahead=False, shrink_ahead=False, small=[])
+        s.busy = True  # These frames carry no pixels to encode.
+        click = "ok</think><｜DSML｜ calls>\n" + deepseek._ds_call("click", (200, 401)) + "\n</｜DSML｜ calls>"
+        s._say(0, 0, "click")
+        for n, (response, result) in enumerate([
+            ("thinking", None),
+            (click, deepseek.DS_CALLS_NOTHING),
+            ("thinking", "Taken 0.05 s after your last action."),
+            (click, f"Taken 0.15 s after your last action. {deepseek.DS_CALLS_NOTHING}"),
+        ]):
+            with self.subTest(turn=n):
+                s.response = response
+                s._frame(frame(n), None)
+                await s.turn(s.latest)
+                prompt = bytes(c for c in s.requests[-1][0] if c < 256).decode()
+                self.assertNotIn(session.NOTHING.strip(), prompt)
+                if result:
+                    self.assertTrue(prompt.endswith(f"<tool_result>{result}</tool_result><｜Assistant｜><think>"), prompt[-300:])
 
     async def test_deepseek_no_new_picture(self):
         s = make_session("deepseek")
@@ -337,7 +519,7 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
             raw = bytearray([0, 127, 255] * 64 * 32)
             f = session.Frame(1, 0, 64, 32, 0, "frame", s.frames.item(64, 32, raw), 0,
                               raw=raw if s.frames.raw else None)
-            g = s._shrink(f, None if f.raw else f.item["pixel_values"].data)
+            g = s._shrink(f, f.item)
             self.assertEqual((g.ident, g.w, g.h, g.sent), ("frame-s", 32, 16, False))
             self.assertEqual(g.item["pixel_values"].data.tolist(), [0, 127, 255] * 32 * 16)
             self.assertEqual((f.w, f.h), (64, 32))

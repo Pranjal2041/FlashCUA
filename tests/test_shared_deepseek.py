@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
 from deepseek import compact_dsml as compact, live_session as session
 import wire
+from backends import Delta
 from test_live import Frames, Link, Tokenizer
 from test_live_compact import CLICK, KEY, SHOT, TYPE, dotted_screen
 
@@ -63,8 +64,7 @@ def make(**opts):
         s.requests.append((list(ids), [(o, f.ident) for o, f in at], max_tokens))
         deltas = ["example hidden text</think>", *s.pieces]
         for i, text in enumerate(deltas):
-            chunk = SimpleNamespace(text=text, token_ids=s.ctx.enc(text))
-            yield SimpleNamespace(num_cached_tokens=0, outputs=[chunk], finished=i == len(deltas)-1)
+            yield Delta(text, s.ctx.enc(text), i == len(deltas)-1, num_cached_tokens=0)
 
     s._request = generate
     return s
@@ -178,9 +178,11 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.units, s.shots, s.settle, s.keep, s.full_keep),
                          ((63, 31), 0, 100, (120, 240), 16))
         self.assertEqual(json.loads(s.link.messages[0][1])["after_input_ms"], 100)
+        s._ctrl(0, wire.ctrl(utc_base_ms=1735689600000))
         s._say(1, 2, "Please work")
         await s.turn(None)
         self.assertEqual(s.log[-1]["tool"], "screenshot")
+        self.assertEqual(s.log[-1]["stamp"], "")
         s.pieces = [CLICK]
         await s.turn(screen(1))
         self.assertEqual(s.need, 2)
@@ -193,6 +195,9 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         await s.turn(screen(2, t=1300))
         self.assertEqual(s.need, 2)
         self.assertEqual(s.log[-1]["since_input_ms"], 100)
+        text = bytes(i for i in s.requests[-1][0] if i < 256).decode()
+        self.assertIn("Captured at 2025-01-01 00:00:01.200 UTC", text)
+        self.assertIn("Captured at 2025-01-01 00:00:01.300 UTC\nObserved 0.10 s", text)
         self.assertNotIn("example hidden text", repr(s.log))
         s.pieces = [KEY]
         await s.turn(screen(3, t=1600))
@@ -236,8 +241,11 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s.log[-1]["since_input_ms"], 105 * (n - 1))
             s._ctrl(0, wire.ctrl(did=n + 1, done=frame.t + 37))
         self.assertEqual(s.need, 2)
+        for n in range(24, 1024):
+            s._ctrl(0, wire.ctrl(did=n, done=2300 + n * 105))
         self.assertEqual(s.done_at[2], 2300)
-        self.assertLessEqual(len(s.done_at), 10)
+        self.assertEqual(len(s.done_at), 1000)
+        self.assertTrue(s.fresh(screen(1024, t=2300 + 1024 * 105)))
 
     async def test_ahead_and_history_after_240_images(self):
         s = make()
@@ -272,8 +280,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         s = make()
         async def generate(ids, at, max_tokens):
             s._ctrl(3, wire.ctrl(stop=True))
-            delta = SimpleNamespace(text="</think>"+CLICK, token_ids=[111])
-            yield SimpleNamespace(num_cached_tokens=0, outputs=[delta], finished=True)
+            yield Delta("</think>" + CLICK, [111], True, num_cached_tokens=0)
         s._request = generate
         await s.turn(screen(1))
         self.assertFalse(down(s))

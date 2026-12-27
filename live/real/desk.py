@@ -187,7 +187,8 @@ def session(task, relay, options, limit, say, check):
                 d = json.loads(m[1])
                 if "turn" in d: turns.append(d["turn"])
                 if "units" in d: hands.units = d["units"]
-    pending = [(0.0, x) if isinstance(x, str) else x for x in say]; threading.Thread(target=work, daemon=True).start(); threading.Thread(target=listen, daemon=True).start(); link.send(wire.CTRL, wire.ctrl(options=options)); time.sleep(.2)
+    pending = [(0.0, x) if isinstance(x, str) else x for x in say]; threading.Thread(target=work, daemon=True).start(); threading.Thread(target=listen, daemon=True).start()
+    link.send(wire.CTRL, wire.ctrl(options=options, utc_base_ms=wire.utc_base_ms(now()))); time.sleep(.2)
     grab = mss.mss(); mon = dict(left=0, top=0, width=W, height=H); prev, start = None, now()
     tick = float(options.get("tick_ms", 100)); FW, FH = options.get("size") or (W, H); sent = (-1e9, -1)       # as the Mac app: a look every tick, sent if anything is new or 100 ms passed
     for n in range(int(limit * 1000 / tick)):
