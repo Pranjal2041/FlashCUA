@@ -60,7 +60,7 @@
 __pycache__/
 *.pyc
 *.log
-# Live server and Mac client
+# Live server and clients
 !/live/
 /live/*
 !/live/*.py
@@ -80,6 +80,11 @@ __pycache__/
 /live/mac/Live.app/
 !/live/net/
 /live/net/target/
+!/live/ninfer/
+/live/ninfer/*
+!/live/ninfer/*.h
+!/live/ninfer/*.inc
+!/live/ninfer/*.patch
 !/live/real/
 !/live/evals/
 !/asr/

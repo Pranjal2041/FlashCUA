@@ -1,0 +1,338 @@
+diff --git a/include/ninfer/request.h b/include/ninfer/request.h
+--- a/include/ninfer/request.h
++++ b/include/ninfer/request.h
+@@ -574,10 +574,13 @@
+     bool keep_sampled_tokens = true;
+ };
+ 
++struct SerializedPrompt;
++
+ struct PromptInput {
+     std::vector<ChatMessage> messages;
+     PromptOptions options;
+     ContextCacheHints context_cache;
++    std::shared_ptr<const SerializedPrompt> serialized;
+ };
+ 
+ // A context-cache store (Device or Host StateImage slots, Host KV extents, Paged KV pages, transfer
+diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/frontend/frontend.cpp
+--- a/src/models/qwen3_5/frontend/frontend.cpp
++++ b/src/models/qwen3_5/frontend/frontend.cpp
+@@ -1906,7 +1906,19 @@
+             .after_tool_count = static_cast<std::uint32_t>(options.tool_jsons.size()),
+         });
+     }
+-    const std::size_t message_count       = input.messages.size();
++    if (input.serialized) {
++        if (impl_->tool_call_syntax() != fi::ToolCallSyntax::Qwen || !impl_->vision_enabled) {
++            throw std::invalid_argument("serialized chat requires Qwen with --vision");
++        }
++        // Expose explicitly marked segments to the same prefix planner as chat turns.
++        cache_hints.markers.clear();
++        for (std::uint32_t i = 0; i < input.serialized->markers; ++i) {
++            cache_hints.markers.push_back(PromptCacheMarker{.after_message_count = i + 1});
++        }
++        rendered_markers = cache_hints.markers;
++    }
++    const std::size_t message_count = input.serialized ? input.serialized->markers
++                                                       : input.messages.size();
+     std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
+     const bool has_media =
+         std::any_of(messages.begin(), messages.end(),
+@@ -1948,15 +1960,19 @@
+     fi::SampledRuns* const sampled =
+         cache_hints.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
+     std::optional<fi::OpenRun> open_run;
+-    if (has_media) {
++    if (has_media || input.serialized) {
+         fi::Processor processor(*impl_->tokenizer, impl_->chat_template, impl_->processor,
+                                 impl_->media_cache);
+         fi::ProcessedInput processed;
+         try {
+-            processed = processor.process(
+-                std::move(messages),
+-                render_options(options, impl_->tool_call_syntax(), rendered_markers), control,
+-                prompt_context, sampled);
++            if (input.serialized) {
++                processed = processor.process_serialized(*input.serialized, control, prompt_context);
++            } else {
++                processed = processor.process(
++                    std::move(messages),
++                    render_options(options, impl_->tool_call_syntax(), rendered_markers), control,
++                    prompt_context, sampled);
++            }
+         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
+         result.starts_in_reasoning   = processed.starts_in_reasoning;
+diff --git a/src/models/qwen3_5/frontend/processor.cpp b/src/models/qwen3_5/frontend/processor.cpp
+--- a/src/models/qwen3_5/frontend/processor.cpp
++++ b/src/models/qwen3_5/frontend/processor.cpp
+@@ -1,4 +1,8 @@
+ #include "models/qwen3_5/frontend/processor.h"
++#ifndef NOMINMAX
++#    define NOMINMAX
++#endif
++#include <windows.h>
+ 
+ #include "media/decode/decode.h"
+ #include "models/qwen3_5/frontend/digest.h"
+@@ -505,6 +509,26 @@
+     PreprocessStats stats_;
+ };
+ 
++void write_image_patches(const media::decode::Image& image, PreparedMediaPayload& payload,
++                         const PreparationControl& control) {
++    const int gh = image.height / kPatch;
++    const int gw = image.width / kPatch;
++    std::size_t cursor = 0;
++    const std::vector<const media::decode::Image*> frames{&image, &image};
++    for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
++        check_preparation_control(control);
++        for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
++            for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
++                for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
++                    append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
++                                 payload.mutable_span(), cursor);
++                }
++            }
++        }
++    }
++    if (cursor != payload.patch_elements) { throw std::logic_error("Vision patch writer left a short payload"); }
++}
++
+ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
+                        const media::decode::Policy& policy, MediaPreprocessCache& cache,
+                        ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
+@@ -523,20 +547,7 @@
+     const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
+     out.payload                = cache.allocate_payload(elements, control);
+     resize_bicubic(image, size, control);
+-    std::size_t cursor = 0;
+-    const std::vector<const media::decode::Image*> frames{&image, &image};
+-    for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
+-        check_preparation_control(control);
+-        for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
+-            for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
+-                for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
+-                    append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
+-                                 out.payload->mutable_span(), cursor);
+-                }
+-            }
+-        }
+-    }
+-    if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
++    write_image_patches(image, *out.payload, control);
+     return out;
+ }
+ 
+@@ -2625,4 +2636,6 @@
+     return output;
+ }
+ 
++#include "serialized_vision.inc"
++
+ } // namespace ninfer::models::qwen3_5::frontend
+diff --git a/src/models/qwen3_5/frontend/processor.h b/src/models/qwen3_5/frontend/processor.h
+--- a/src/models/qwen3_5/frontend/processor.h
++++ b/src/models/qwen3_5/frontend/processor.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "models/qwen3_5/frontend/chat_template.h"
++#include "ninfer/serialized.h"
+ #include "models/qwen3_5/frontend/tokenizer.h"
+ 
+ #include "models/qwen3_5/frontend/prepared_prompt.h"
+@@ -321,6 +322,10 @@
+                                                std::numeric_limits<std::size_t>::max(),
+                                            SampledRuns* sampled = nullptr) const;
+ 
++    ProcessedInput process_serialized(const SerializedPrompt& prompt,
++                                      const PreparationControl& control,
++                                      std::size_t maximum_prompt_tokens) const;
++
+     ProcessedInput
+     process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},
+             const PreparationControl& control = {},
+diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
+--- a/src/serve/generation_service.cpp
++++ b/src/serve/generation_service.cpp
+@@ -786,7 +786,12 @@
+                 .deadline     = prepared.lifetime->deadline,
+                 .cancellation = CancellationView(is_cancelled),
+             };
+-            prompt = engine_->prepare(std::move(input), control);
++            try {
++                prompt = engine_->prepare(std::move(input), control);
++            } catch (const MissingScreenshot& error) {
++                throw ApiException(ApiError{.status = 409, .message = error.what(),
++                                            .param = "prompt", .code = "missing_image"});
++            }
+         }
+         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+         // Inkling 2 opens its thinking blocks itself, whatever the prompt ends with; Flint and
+diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
+--- a/src/serve/http_server.cpp
++++ b/src/serve/http_server.cpp
+@@ -181,6 +181,7 @@
+ 
+ const char* endpoint_name(std::string_view request_path) noexcept {
+     const std::string_view path = canonical_api_path(request_path);
++    if (path == "/v1/chat/serialized") { return "serialized_chat"; }
+     if (path == "/v1/chat/completions") { return "openai_chat_completions"; }
+     if (path == "/v1/completions") { return "openai_completions"; }
+     if (path == "/completion" || path == "/completions") { return "llamacpp_completion"; }
+@@ -759,6 +760,14 @@
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     handle_model(req, res);
+                 });
++    register_post(api_route_pattern("/chat/serialized"),
++                  [this](const httplib::Request& req, httplib::Response& res) {
++                      if (req.remote_addr != "127.0.0.1" && req.remote_addr != "::1") {
++                          res.status = 403;
++                          return;
++                      }
++                      handle_chat_completions(req, res, true);
++                  });
+     register_post(api_route_pattern("/chat/completions"),
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       handle_chat_completions(req, res);
+diff --git a/src/serve/http_server.h b/src/serve/http_server.h
+--- a/src/serve/http_server.h
++++ b/src/serve/http_server.h
+@@ -160,7 +160,8 @@
+     void register_stats_routes();
+     void start_stats_listener();
+     void stop_stats_listener();
+-    void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
++    void handle_chat_completions(const httplib::Request& req, httplib::Response& res,
++                                 bool serialized = false);
+     void handle_messages(const httplib::Request& req, httplib::Response& res);
+     void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
+     void handle_responses(const httplib::Request& req, httplib::Response& res);
+diff --git a/src/serve/openai_chat.h b/src/serve/openai_chat.h
+--- a/src/serve/openai_chat.h
++++ b/src/serve/openai_chat.h
+@@ -34,7 +34,11 @@
+ OpenAIChatRequest parse_chat_completion_request(const RequestJson& body,
+                                                 const RequestLimits& limits);
+ 
++OpenAIChatRequest parse_serialized_chat_request(const RequestJson& body,
++                                                const RequestLimits& limits);
++
+ struct OpenAIChatResponseIdentity {
++    bool serialized = false;
+     std::string id;
+     std::string model;
+     std::int64_t created = 0;
+diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
+--- a/src/serve/openai_chat_http.cpp
++++ b/src/serve/openai_chat_http.cpp
+@@ -22,13 +22,15 @@
+ 
+ } // namespace
+ 
+-void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
++void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res,
++                                         bool serialized) {
+     OpenAIChatRequest request;
+     ModelRegistry::Lease lease;
+     try {
+         const RequestLimits limits       = request_limits(options_);
+         const auto body                  = parse_json_body(req);
+-        request                          = parse_chat_completion_request(body, limits);
++        request = serialized ? parse_serialized_chat_request(body, limits)
++                             : parse_chat_completion_request(body, limits);
+         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
+         lease                            = lease_model(request.model, req, &request.generation);
+         request.model                    = lease.model();
+@@ -72,7 +74,8 @@
+         return;
+     }
+ 
+-    const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
++    auto identity = make_openai_chat_response_identity(request.model);
++    identity.serialized = serialized;
+     auto lifecycle                            = begin_request(make_request_log_context(
+         req_id, "openai_chat_completions", request.generation, metadata, prepared));
+ 
+diff --git a/src/serve/openai_chat_request.cpp b/src/serve/openai_chat_request.cpp
+--- a/src/serve/openai_chat_request.cpp
++++ b/src/serve/openai_chat_request.cpp
+@@ -983,6 +983,8 @@
+ }
+ 
+ } // namespace
++
++#include "serialized_request.inc"
+ 
+ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestLimits& limits) {
+     require_object(body, "request body must be a JSON object");
+diff --git a/src/serve/openai_chat_response.cpp b/src/serve/openai_chat_response.cpp
+--- a/src/serve/openai_chat_response.cpp
++++ b/src/serve/openai_chat_response.cpp
+@@ -235,6 +235,9 @@
+         {stream_choice(std::move(delta), std::move(finish_reason), std::move(logprobs))});
+     if (include_usage) { payload["usage"] = nullptr; }
+     if (!timings.is_null()) { payload["timings"] = std::move(timings); }
++    if (identity.serialized && slot_identity) {
++        payload["choices"][0]["token_ids"] = slot_identity->tokens;
++    }
+     add_slot_identity(payload, slot_identity);
+     return event(std::move(payload));
+ }
+@@ -306,6 +309,7 @@
+               {"logprobs", choice_logprobs(outcome.content_logprobs, top_logprobs)},
+               {"finish_reason",
+                has_tool_calls ? Json("tool_calls") : Json(finish_reason(outcome.finish_reason))}}});
++    if (identity.serialized) { payload["choices"][0]["token_ids"] = outcome.tokens; }
+     payload["usage"]   = usage_json(usage_from(outcome));
+     payload["timings"] = timings_json(outcome_timings(outcome));
+     add_slot_identity(payload, &outcome);
+@@ -453,7 +457,7 @@
+     } else {
+         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome.finish_reason),
+                                include_usage_, include_usage_ ? Json(nullptr) : final_timings,
+-                               include_usage_ ? nullptr : &outcome));
++                               include_usage_ && !identity_.serialized ? nullptr : &outcome));
+     }
+     if (include_usage_) {
+         events.push_back(usage_chunk(identity_, usage_from(outcome), final_timings,
+diff --git a/src/serve/request.h b/src/serve/request.h
+--- a/src/serve/request.h
++++ b/src/serve/request.h
+@@ -4,6 +4,7 @@
+ 
+ #include "ninfer/base.h"
+ #include "ninfer/request.h"
++#include "ninfer/serialized.h"
+ 
+ // Internal, wire-format-independent representation of a generation request.
+ //
+@@ -245,6 +246,7 @@
+     // A raw prompt (llama.cpp's /completion, OpenAI's legacy /v1/completions) instead of messages:
+     // generation continues it directly, with no chat template and no reasoning block.
+     std::optional<std::vector<RawPromptPiece>> raw_prompt;
++    std::shared_ptr<const SerializedPrompt> serialized;
+     // llama.cpp's cache_prompt: false keeps the request out of the context cache, neither reusing
+     // a cached prefix nor retaining its own.
+     bool cache_prompt = true;
+@@ -326,6 +328,7 @@
+     }
+ 
+     [[nodiscard]] std::size_t media_item_count() const noexcept {
++        if (serialized) { return serialized->images; }
+         std::size_t count = 0;
+         for (const ChatTurn& message : messages) {
+             for (const ContentPart& part : message.content) {
+diff --git a/src/serve/translate.cpp b/src/serve/translate.cpp
+--- a/src/serve/translate.cpp
++++ b/src/serve/translate.cpp
+@@ -292,6 +292,7 @@
+                                     const ResolvedPromptSemantics& semantics,
+                                     const MediaAcquirer& acquire_media) {
+     ninfer::PromptInput input;
++    input.serialized = request.serialized;
+     input.messages.reserve(request.messages.size());
+     for (std::size_t turn_index = 0; turn_index < request.messages.size(); ++turn_index) {
+         const ChatTurn& turn = request.messages[turn_index];

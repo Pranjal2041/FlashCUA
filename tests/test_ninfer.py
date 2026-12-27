@@ -4,6 +4,7 @@ Run from the repository root with python -m unittest discover -s tests.
 """
 import asyncio
 import json
+import mmap
 import os
 import re
 import sys
@@ -476,8 +477,12 @@ class FakeNinfer:
         for part in prompt:
             if isinstance(part, dict) and "pixels" in part:
                 pixels, size = part["pixels"], part["width"] * part["height"] * 3
-                memory = Path("/dev/shm", pixels["shared_memory"]).read_bytes()
-                self.images[part["id"]] = memory[pixels["offset"]:pixels["offset"] + size]
+                start, name = pixels["offset"], pixels["shared_memory"]
+                if sys.platform == "win32":
+                    with mmap.mmap(-1, start + size, tagname="Local\\" + name, access=mmap.ACCESS_READ) as memory:
+                        self.images[part["id"]] = memory[start:start + size]
+                else:
+                    self.images[part["id"]] = (ninfer.SHARED_MEMORY / name).read_bytes()[start:start + size]
         return all(part["id"] in self.images for part in prompt
                    if isinstance(part, dict) and part["type"] == "image")
 
@@ -562,6 +567,19 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def test_shared_memory_is_cleaned_up(self):
         """Also when the request is cancelled before ninfer answers."""
         def files():
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                # mmap.mmap would recreate a missing section, so only open it.
+                open_mapping = ctypes.windll.kernel32.OpenFileMappingW
+                open_mapping.restype = wintypes.HANDLE
+                part = next(p for p in self.ninfer.requests[0]["prompt"] if isinstance(p, dict) and "pixels" in p)
+                name = "Local\\" + part["pixels"]["shared_memory"]
+                handle = open_mapping(4, False, name)     # FILE_MAP_READ
+                if not handle:
+                    return []
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+                return [name]
             return list(ninfer.SHARED_MEMORY.glob(f"ninfer-flashcua-{os.getpid()}-*"))
 
         self.ninfer.delay = 5
@@ -574,6 +592,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await turn
         self.assertEqual(files(), [])
 
+    @unittest.skipUnless(sys.platform == "linux", "only Linux leaves shared memory files behind")
     def test_leftovers_of_killed_processes(self):
         no_such_process = 99999999
         dead, alive = (ninfer.SHARED_MEMORY / f"ninfer-flashcua-{pid}-test" for pid in (no_such_process, os.getpid()))
@@ -669,7 +688,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.engine, "model", "other"):
             await assert_refused("serves qwen, not other")
         with patch.object(ninfer, "ROUTE", "/v1/other"):
-            await assert_refused("flashcua-live")
+            await assert_refused("FlashCUA Windows" if sys.platform == "win32" else "flashcua-live")
         self.ninfer.context = 8192
         await assert_refused("takes 8192 tokens.*--max-context")
         async with ninfer.Engine("http://127.0.0.1:9", "qwen") as nobody:

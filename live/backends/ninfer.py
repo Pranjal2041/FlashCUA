@@ -10,7 +10,9 @@ import asyncio
 import contextlib
 import json
 import math
+import mmap
 import os
+import secrets
 import signal
 import sys
 import tempfile
@@ -210,6 +212,21 @@ class Context(session.Context):
 @contextlib.contextmanager
 def shared_pixels(frames):
     """Put the pixels of `frames` into shared memory for one request. -> where ninfer finds them, by name"""
+    if not frames:
+        yield {}
+        return
+    if sys.platform == "win32":
+        # Windows keeps the section alive until the last handle closes, even on
+        # cancellation or process exit. Keep our handle until the HTTP reply.
+        name = "ninfer-flashcua-" + secrets.token_hex(16)
+        size = sum(len(frame.raw) for frame in frames)
+        with mmap.mmap(-1, size, tagname="Local\\" + name) as mapping:
+            places = {}
+            for frame in frames:
+                places[frame.ident] = {"shared_memory": name, "offset": mapping.tell()}
+                mapping.write(frame.raw)
+            yield places
+        return
     # mkstemp makes a file that only this user can open.
     fd, path = tempfile.mkstemp(prefix=f"ninfer-flashcua-{os.getpid()}-", dir=SHARED_MEMORY)
     places, offset = {}, 0
@@ -242,7 +259,8 @@ class Engine:
         self.context = math.inf     # tokens that the server takes. check() asks for it
 
     async def __aenter__(self):
-        remove_leftovers()
+        if sys.platform != "win32":
+            remove_leftovers()
         # ninfer takes 7 ms to accept a connection, so it is kept from one turn to the next.
         # ninfer closes it after 5 idle seconds, so none is used again after 4.
         connector = aiohttp.TCPConnector(keepalive_timeout=4)
@@ -267,6 +285,9 @@ class Engine:
         if self.model not in models:
             raise NinferError(f"{self.url} serves {', '.join(models)}, not {self.model}")
         if not has_route:
+            if sys.platform == "win32":
+                raise NinferError(f"the ninfer server at {self.url} has no {ROUTE}: "
+                                  "build the FlashCUA Windows server (live/README.md)")
             raise NinferError(f"the ninfer server at {self.url} has no {ROUTE}: "
                               "it must be built from the branch flashcua-live (live/README.md)")
         self.context = models[self.model]["max_model_len"]
@@ -383,7 +404,8 @@ class Engine:
 async def client(argv=()):
     """The checked Engine for the server that the environment names. Problems with it end the program."""
     # local.sh stops server.py with SIGTERM. End as after an error, so that no pixels stay in shared memory.
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    if sys.platform != "win32":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     url = os.environ.get("NINFER_URL", "http://127.0.0.1:8000")
     model = os.environ.get("NINFER_MODEL", "qwen4-35b-a3b")
     try:
