@@ -146,7 +146,8 @@ def overlay(profile="live"):
         for patch in patches:
             for filename in re.findall(rb"(?m)^index \S+ 100755\n--- a/(vllm/[\w/]+\.py)$", patch):
                 (tree / filename.decode()).chmod(0o755)
-            subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", "-"],
+            # Keep generated files byte-identical on Git for Windows (core.autocrlf=true).
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "--whitespace=nowarn", "-"],
                            cwd=tree, env=env, input=patch, check=True)
         result = {name: (tree / name).read_bytes() for name in changed}
     if digest(result) != spec["sha256"]:
