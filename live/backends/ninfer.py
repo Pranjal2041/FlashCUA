@@ -58,6 +58,10 @@ SHARED_MEMORY = Path("/dev/shm")
 # type!A1:G2001. When it was held to a quote there, it closed the quote at once, typed nothing and
 # tried the same again.
 PLAIN = r'[^"\\«»\x00-\x1f]'
+if sys.platform == "win32":
+    # The bundled XGrammar compiles negated classes against ASCII only. Spell
+    # out the permitted Unicode scalar values so « and » stay delimiters.
+    PLAIN = r'[\x20-\x21\x23-\x5b\x5d-\u00aa\u00ac-\u00ba\u00bc-\ud7ff\ue000-\U0010ffff]'
 ESCAPE = r'"\\" (["\\/ntr] | "u" [0-9a-fA-F]{4})'
 GRAMMAR = r'''
 root ::= "«" event "»"
@@ -91,6 +95,16 @@ class NinferError(RuntimeError):
 
 def image_tokens(w, h):
     return (w // 32) * (h // 32)
+
+
+def windows_history(w, h):
+    """Bound stale screenshots and the cost of rebuilding a prefix on the 3090.
+
+    The budget is for 1280x736. Leave space for a whole batch even at 1920x1088.
+    Session._settings still caps this by the actual server context.
+    """
+    extra = max(0, image_tokens(w, h) - image_tokens(1280, 736))
+    return {"keep": [8, 32], "full": 14000 + DEFAULTS["full_keep"] * extra}
 
 
 # ---- the history

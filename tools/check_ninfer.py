@@ -119,6 +119,8 @@ async def play(engine, turns, w, h, seed=None):
     game, client, did, log = Game(w, h, seed), Client(), Counter(), []
     machine = "a Windows computer" if sys.platform == "win32" else "an Ubuntu Linux computer"
     options = {"dump": False, "machine": machine, "settle_ms": 0}
+    if sys.platform == "win32":
+        options.update(ninfer.windows_history(w, h))
     session = ninfer.Session(engine, client, ninfer.Frames(engine), options)
     session._say(now(), 0, GAME)
     # An error in the session also ends the loop below.
@@ -136,6 +138,10 @@ async def play(engine, turns, w, h, seed=None):
 
             async with asyncio.timeout(20):
                 turn = await client.turns.get()
+            # A trim can remove turns and leave cut unchanged. Measure what
+            # actually happened instead of assuming a fixed batch schedule.
+            turn["history"] = len(session.ctx.turns)
+            turn["full_from"] = session.ctx.full_from
             log.append(turn)
             if session.resting:
                 # Sometimes the model has had enough, although the game has no end.
@@ -161,9 +167,10 @@ def report(log, did, w, h):
     kinds = {"ordinary": [], "made small": [], "collapsed": []}
     for n, turn in enumerate(log[1:], 1):
         turn["read"] = turn["prompt"] - turn["cached"]
-        if turn["cut"] != log[n - 1]["cut"]:
+        prev = log[n - 1]
+        if turn["cut"] != prev["cut"] or turn["history"] != prev["history"] + 1:
             kinds["collapsed"].append(turn)
-        elif n % ninfer.DEFAULTS["full_keep"] == 0:
+        elif turn["full_from"] != prev["full_from"]:
             kinds["made small"].append(turn)
         else:
             kinds["ordinary"].append(turn)

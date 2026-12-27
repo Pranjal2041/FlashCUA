@@ -142,7 +142,8 @@ def inference(run, closing=None):
     os.environ.setdefault("NINFER_FLASHCUA_COMPACT", "1")
     args = [compiler.EXE, weights, "--ngram-table", table, "--ngram-residency", "ram",
             "--model-id", model, "--host", "127.0.0.1", "--port", str(port), "--api-key", secret,
-            "--max-context", "32768", "--kv-dtype", "rk8v4", "--prefill-chunk", "512",
+            "--max-context", "32768", "--kv-dtype", os.getenv("NINFER_KV_DTYPE", "bf16"),
+            "--prefill-chunk", "512",
             "--embedding-residency", "host", "--host-cache-mib", "2048",
             "--vision", "--vision-residency", "overlay",
             "--vision-max-merged", "2048", "--spec", "mtp", "--draft-tokens", "3",
@@ -181,9 +182,11 @@ def live_key():
 @contextlib.contextmanager
 def serve(run, closing=None):
     import cli
+    from backends import ninfer
     host = "127.0.0.1"
     port = int(os.getenv("LIVE_PORT", "9000"))
     options = {"dump": False, "sizes": [[1280, 736]], **json.loads(os.getenv("LIVE_OPTIONS", "{}"))}
+    options = {**ninfer.windows_history(*options["sizes"][0]), **options}
     (run / "options.json").write_text(json.dumps(options), encoding="utf-8")
     (run / "go").touch()
     os.environ.update(LIVE_ENGINE="ninfer", LIVENET=cli.library(), LIVE_PORT=str(port), LIVE_BIND=host)
