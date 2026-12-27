@@ -66,6 +66,10 @@ __pycache__/
 !/live/*.py
 !/live/capture.cpp
 !/live/escape.cpp
+!/live/win/
+/live/win/*
+!/live/win/*.cs
+!/live/win/*.xaml
 !/live/capture.hlsl
 !/live/*.sh
 !/live/*.md

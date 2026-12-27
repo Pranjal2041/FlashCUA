@@ -1,4 +1,4 @@
-"""The guarded practice form shared by the Windows app and the end-to-end test."""
+"""Guarded Win32 targets for the end-to-end tests in tools/check_windows.py."""
 import threading
 
 import win32desk as win

@@ -56,6 +56,7 @@ def ending(text):
 
 class Run:
     """One task in one session: a picture every 100 ms up, actions down and into the hands; everything into `out`."""
+    save_final = True
     def __init__(self, a, task, out, desk, hands):
         self.a, self.task, self.out, self.desk, self.hands = a, task, out, desk, hands; (out / "frames").mkdir(parents=True, exist_ok=True)
         self.t0 = time.perf_counter(); self.wall0 = time.time(); self.ev = open(out / "events.jsonl", "w"); self.evl = threading.Lock()
@@ -141,16 +142,37 @@ class Run:
         self.link.send(wire.CTRL, wire.ctrl(did=n, got=rec["got"], done=rec["done"])); self.log("step", act=n, **rec)
 
     def carried(self, k, done):
-        text = self.acts.pop(k, {}).get("text", "")
+        action = self.acts.pop(k, {})
+        text = action.get("text", "")
         if text and text != "«noop!»": self.drawn = done + self.settle
-        self.acted = k; self.log("carried", act=k, done=round(self.ms(done), 2)); self.kick.set()
+        self.acted = k; self.log("carried", act=k, done=round(self.ms(done), 2))
         e = ending(text)
-        if e: self.finish(*e)
+        if e: self.completed(*e, frame=action.get("frame"))
+        self.kick.set()
+
+    def completed(self, status, text, *, frame=None):
+        """CLI requests finish the session. The floating client can keep it open."""
+        self.finish(status, text)
+
+    def requests(self, frame):
+        return (self.task,) if frame == 0 else ()
+
+    def next_tick(self, nxt):
+        if not self.kick.wait(max(0, nxt - time.perf_counter())):
+            nxt += .1  # an action can kick an immediate frame without shifting the ticks
+        self.kick.clear()
+        return nxt
+
+    def capturing(self):
+        return not self.over.is_set()
 
     # ---- up
+    def stop_scope(self):
+        return stop_key(lambda: self.finish("interrupted"))
+
     def go(self, relay, options, timeout):
         try:
-            with stop_key(lambda: self.finish("interrupted")):
+            with self.stop_scope():
                 if self.open(relay, options):
                     return self.play(timeout)
         except KeyboardInterrupt:
@@ -198,14 +220,15 @@ class Run:
         """The task, on a session open() has set up: the pictures go up from now on."""
         if self.units and self.hands: self.hands.units = tuple(float(x) for x in self.units)
         self.log("start", task=self.task, display=self.desk.name, screen=[self.desk.W, self.desk.H], size=list(self.desk.size), wall=time.time())
-        W, H = self.desk.size; n, prev, base, nxt, said = 0, None, wire.NONE, time.perf_counter(), False; end = time.perf_counter() + timeout      # (the time allowed starts now)
+        W, H = self.desk.size; n, prev, base, nxt = 0, None, wire.NONE, time.perf_counter()
+        self.deadline = time.perf_counter() + timeout
         last_drawn = 0
         try:
             while not self.over.is_set():
-                if not self.kick.wait(max(0, nxt - time.perf_counter())): nxt += .1     # (kicked: a picture at once, the ticks keep their time)
-                self.kick.clear()
+                nxt = self.next_tick(nxt)
                 if self.over.wait(max(0, self.drawn - time.perf_counter())): break
-                if time.perf_counter() > end: self.finish("timeout"); break
+                if not self.capturing(): continue
+                if time.perf_counter() > self.deadline: self.finish("timeout"); break
                 if self.link.waiting(): self.stats["skipped"] += 1; self.log("skip"); continue        # (the last picture is still leaving; the next one carries its changes)
                 # A step can finish while we capture, resize or encode. Only
                 # acknowledge actions already complete when this look started.
@@ -220,13 +243,14 @@ class Run:
                     if self.result is not None: break                                     # (it has ended: the desktop may be gone already)
                     raise
                 tc = self.ms(taken)
-                if self.over.is_set(): break
+                if not self.capturing(): continue
                 if prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
                 elif cur is prev: payload, b, share = b"", base, 0
                 else:
                     _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
                     if share == 0: payload = b""
                 p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
+                if not self.capturing(): continue
                 self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
                 self.stats["frames"] += 1; self.stats["bytes"] += len(payload)
                 self.log("frame", n=n, taken=round(tc, 2), bytes=len(payload), changed=round(share, 4), whole=b == wire.NONE, acted=acted, pointer=[x, y])
@@ -235,7 +259,9 @@ class Run:
                     self.saver.submit(self.save, n, cur)
                 prev, base, n = cur, n, n + 1
                 if n % 20 == 0: self.link.send(wire.CTRL, wire.ctrl(ping=self.ms()))
-                if not said: said = True; self.link.send(wire.SAY, wire.say(self.ms(), self.task)); self.log("say", text=self.task)
+                for words in self.requests(n - 1):
+                    self.link.send(wire.SAY, wire.say(self.ms(), words))
+                    self.log("say", text=words)
         except KeyboardInterrupt: self.finish("interrupted")
         return self.close()
 
@@ -260,7 +286,7 @@ class Run:
         if hasattr(self, "link"):
             self.link.close()
         final_saved = False
-        if self.a.frames != "none" and self.stats["frames"] and self.result and self.result["status"] in ENDINGS:
+        if self.save_final and self.a.frames != "none" and self.stats["frames"] and self.result and self.result["status"] in ENDINGS:
             time.sleep(.3)
             try:
                 g = self.desk.grab()
@@ -269,12 +295,15 @@ class Run:
                     final_saved = True
             except Exception as e: self.log("final", error=repr(e))
         self.saver.shutdown(wait=True); self.ev.close()
-        r = dict(task=self.task, **(self.result or dict(status="?")), seconds=round(self.ms() / 1e3, 2), started=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.wall0)),
+        return self.write_report(self.result or dict(status="?"), final_saved)
+
+    def write_report(self, outcome, final_saved=False):
+        r = dict(task=self.task, **outcome, seconds=round(self.ms() / 1e3, 2), started=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.wall0)),
                  rtt=self.rtt, units=self.units, screen=[self.desk.W, self.desk.H], size=list(self.desk.size), **self.stats, dir=str(self.out))
         r.update(recording=self.a.frames, saved=len(self.saved), final_saved=final_saved)
         if hasattr(self.desk, "backend"):
             r.update(capture=self.desk.backend, capture_fallback=self.desk.fallback)
-        (self.out / "run.json").write_text(json.dumps(r, indent=1)); report(self.out, r, self.saved); return r
+        (self.out / "run.json").write_text(json.dumps(r, indent=1)); report(self.out, r, list(self.saved)); return r
 
 
 # ---- the page of a run

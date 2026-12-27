@@ -114,7 +114,9 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 
 ### Windows
 
-Run `python live/windows.py setup` and then `python live/windows.py panel --relay HOST:PORT` with the server's `LIVE_KEY` for a trusted remote session. For local inference use the [Windows guide](WINDOWS.md). The panel uses typed instructions and physical monitor coordinates. Press **Esc** once to stop a task, even from another app. Screenshot recording is off by default in the panel. The CLI records changed frames by default, configurable with `--frames none`.
+For local inference use the [Windows guide](WINDOWS.md). For a trusted remote session, run `python live/windows.py setup` and then `python live/windows.py panel --relay HOST:PORT` with the server's `LIVE_KEY`.
+
+Click **Control computer** in the floating bar and press **Enter** to send your request. The microphone uses local Windows dictation. Follow-ups keep the session history. Press **Esc** once to stop a task, even from another app. Hover and click **×** to pause, then **×** again to quit. Screenshot recording is off by default in the bar. The CLI records changed frames by default, configurable with `--frames none`.
 
 ### macOS
 

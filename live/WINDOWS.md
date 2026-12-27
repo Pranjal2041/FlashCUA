@@ -1,8 +1,8 @@
 # FlashCUA on Windows
 
-Use the desktop panel or CLI with a trusted Live server, or run the whole Qwen4 stack locally on an RTX 3090. The Windows client takes typed instructions. Local inference uses native Windows processes and requires neither WSL nor a cloud account.
+Open **FlashCUA.exe**. Click **Control computer** at the top of the screen, type what you want done and press **Enter**. Live returns keyboard focus to the previous app. Click the microphone for local Windows dictation. You can send a request while the model loads.
 
-**Start with Try demo.** It opens a test form, restricts the actions the model can take, and checks whether the form actually accepted the code. **Run task** gives the model control of the real desktop. Keep the task supervised.
+The floating bar and CLI work with a trusted Live server or a local Qwen4 stack on an RTX 3090. Local inference uses native Windows processes and requires neither WSL nor a cloud account. Live can operate your real desktop. Keep it supervised.
 
 **Press Esc once to stop a task**, even from another app. This cancels queued actions and releases held keys and mouse buttons. While a task runs, Live consumes your Esc press and lets the model send Escape to the app. Esc works normally when idle. Live refuses to start control if it cannot enable the stop key.
 
@@ -34,13 +34,14 @@ The [build script](../tools/build_ninfer_windows.py) verifies the pinned [NInfer
 
 The model command fetches the [Qwen4-35B-A3B UD-IQ4_XS model](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all/tree/38b9a3d03b29d1879b4d3c6142ab639eec748d36) and [IQ4_NL n-gram table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all/tree/4e81eccacbc8ce049b043784fd1207049b78e394) to `.build/ninfer`. It resumes partial downloads and verifies SHA-256 even for existing files. Model and dependency licenses apply separately.
 
-## Use the panel
+## Use the floating bar
 
-- Wait for the local server address and **Run task** to appear. **Try demo** runs the restricted form with the connected model.
-- Select a screen, type a task and press Enter. Shift+Enter adds a line. The panel minimizes while working. A click-through overlay shows status and annotations. Press **Esc** or restore the panel and click **Stop**.
-- Live sends the selected screen at 1280×736. The monitor selector limits capture and maps mouse coordinates. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
-- **View report** opens local timings and actions. **Save screenshots** is off by default. The panel and server still log task text, model responses and actions. These can contain private data.
-- Closing the local app stops only its own Live and NInfer child processes. The launcher assigns each child to a kill-on-close Windows job before it starts.
+- The [native Windows bar](win/Live.cs) expands as you type. **Shift+Enter** adds a line. A result appears below the bar. Type a follow-up in the same place to continue the conversation. Live keeps the connection and history while idle and stops sending screenshots between requests.
+- The mic starts off. Click it to listen and click again to mute. [Windows speech recognition](win/Speech.cs) turns each recognized sentence into a request locally. It uses the installed desktop dictation language and default recording device. Only text goes to Live.
+- Press **Esc** or click the square stop button to cancel current and queued actions. Hover and click **×** to pause, disconnect and turn off the microphone. Send another request to resume. Click **×** while paused to quit. Right-click the bar for **Quit Live** at any time.
+- Right-click the bar to switch screens, center the bar or clear marks. Live sends the selected screen at 1280×736 by default and excludes the bar and its annotations. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
+- Right-click for **View report** or **Save screenshots**. Recording is off by default. The client and server log task text, model responses and actions. These can contain private data.
+- Quitting the local app releases the GPU by shutting down its own Live and NInfer child processes. The launcher assigns each child to a kill-on-close Windows job before it starts.
 
 ### Package an executable
 
@@ -49,7 +50,7 @@ python live/windows.py package
 .\.build\FlashCUA.exe
 ```
 
-The windowed executable contains Python, the panel, Live, both client DLLs and the prompt. The CUDA server and model data stay separate. The local executable expects the following layout beneath its own directory, or set `NINFER_HOME` to the directory containing both model files and the `build` subdirectory.
+The build compiles [the bar](win/Pill.xaml) with the Windows .NET Framework 4.8 C# compiler and WPF. The executable contains the native bar, Python, Live, both client DLLs and the prompt. The CUDA server and model data stay separate. The local executable expects the following layout beneath its own directory, or set `NINFER_HOME` to the directory containing both model files and the `build` subdirectory.
 
 ```text
 FlashCUA.exe
@@ -60,7 +61,7 @@ ninfer/
     Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer
 ```
 
-Use a writable location. The packaged launcher defaults to `runs` beside the executable. Source launches use `live/.run`. Set `LIVE_RUN` to change the location. Keep the key, reports and logs private. Each launch writes logs under `windows-*` and each panel task writes a separate `client-*` report. The generated executable is a local unsigned build.
+Use a writable location. The packaged launcher defaults to `runs` beside the executable. Source launches use `live/.run`. Set `LIVE_RUN` to change the location. Keep the key, reports and logs private. Local server logs go under `windows-*` and each conversation writes a separate `client-*` report. The generated executable is a local unsigned build.
 
 ## Use a server separately
 

@@ -2,12 +2,15 @@
 For the real UI, transport, stop key and input use python live/windows.py test.
 """
 import ctypes
+import contextlib
 import os
+import queue
 import socket
 from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,8 +20,10 @@ if sys.platform == "win32":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "live"))
     import cli
     import demo
+    import panel
     import win32desk as win
     import windows
+    import wire
 
 
 class Monitor:
@@ -179,6 +184,86 @@ class InputTests(unittest.TestCase):
             page = (out / "index.html").read_text(encoding="utf-8")
             self.assertNotIn("final.png", page)
             self.assertNotIn("000000.jpg", page)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows Live client")
+class PanelTests(unittest.TestCase):
+    def test_idle_session_does_not_send_a_frame_after_the_answer(self):
+        events, sent = queue.SimpleQueue(), []
+        desk = Monitor()
+        desk.name, desk.size = "test", (32, 32)
+        image = np.zeros((32, 32, 3), dtype=np.uint8)
+
+        def look():
+            # The answer arrived during this capture. Discard these pixels.
+            if sent:
+                run.completed("answer", "ok", frame=0)
+            return image, time.perf_counter()
+
+        desk.look = look
+        with tempfile.TemporaryDirectory() as tmp:
+            hands = win.Hands(desk)
+            run = panel.Conversation(SimpleNamespace(timeout=20, frames="none"),
+                                     "test", Path(tmp), desk, hands, events)
+            run.link = SimpleNamespace(waiting=lambda: False, close=lambda: None,
+                                       send=lambda kind, _: sent.append(kind))
+            run.say("test", 1)
+            thread = threading.Thread(target=run.play, args=(20,))
+            thread.start()
+            try:
+                self.assertEqual(events.get(timeout=2)[0], "result")
+                self.assertTrue(thread.is_alive())
+                self.assertFalse(run.capturing())
+            finally:
+                run.finish("interrupted")
+                thread.join(2)
+                hands.close()
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(sent.count(wire.FRAME), 1)
+            self.assertEqual(sent.count(wire.SAY), 1)
+
+    def test_escape_during_startup_discards_queued_request(self):
+        events = queue.SimpleQueue()
+        notices = []
+        client = panel.Client(SimpleNamespace(relay="localhost:9000"),
+                              lambda kind, **data: notices.append(kind), events, True)
+        with patch.object(win, "stop_key", return_value=contextlib.nullcontext()) as arm:
+            client.say(dict(serial=1, text="cancel this", screen=1, save=False))
+            arm.call_args.args[0]()
+            client.event("ready", None)
+            client.event(*events.get_nowait())
+        self.assertIsNone(client.run)
+        self.assertFalse(client.queued)
+        self.assertEqual(notices, ["ready", "stopped"])
+
+    def test_follow_up_keeps_session_and_idle_ignores_input(self):
+        events = queue.SimpleQueue()
+        desk = Monitor()
+        desk.size = 1280, 736
+        with tempfile.TemporaryDirectory() as tmp, patch.object(win, "send") as send:
+            hands = win.Hands(desk)
+            run = panel.Conversation(SimpleNamespace(timeout=20, frames="none"),
+                                     "first", Path(tmp), desk, hands, events)
+            try:
+                for i, word in enumerate(["first", "second"], 1):
+                    self.assertTrue(run.say(word, i))
+                    self.assertEqual(run.requests(i), [word])
+                    run.completed("answer", "stale", frame=i - 1)
+                    self.assertTrue(run.capturing())
+                    run.completed("answer", word)
+                    self.assertFalse(run.active.is_set())
+                    self.assertFalse(run.over.is_set())
+                    self.assertEqual(events.get_nowait(), ("result", (run, i, "answer", word)))
+                    run.schedule(("text", "late"), lambda _: self.fail("late input"))
+                    drain = threading.Event()
+                    hands.run(("event", "noop", [], []), lambda _: drain.set())
+                    self.assertTrue(drain.wait(2))
+                send.assert_not_called()
+                run.finish("interrupted")
+                self.assertFalse(run.say("late", 3))
+            finally:
+                run.close()
+                hands.close()
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 capture")

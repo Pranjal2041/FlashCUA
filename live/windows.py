@@ -60,6 +60,26 @@ def build_capture(directory):
                    cwd=directory, check=True)
 
 
+def build_panel(directory, icon=None):
+    """Build the WPF bar with the .NET Framework included in Windows 11."""
+    dotnet = Path(os.environ["WINDIR"]) / "Microsoft.NET"
+    framework = dotnet / "Framework64/v4.0.30319"
+    wpf = framework / "WPF"
+    source = HERE / "win"
+    speech = next((dotnet / "assembly/GAC_MSIL/System.Speech").glob("v4.*/System.Speech.dll"), None)
+    if not speech or not (framework / "csc.exe").exists():
+        sys.exit("Install the Windows .NET Framework 4.8 runtime with System.Speech.")
+    directory.mkdir(parents=True, exist_ok=True)
+    exe = directory / "LivePanel.exe"
+    refs = [wpf / (name + ".dll") for name in ("WindowsBase", "PresentationCore", "PresentationFramework")]
+    refs.extend([speech, framework / "System.Xaml.dll", framework / "System.Web.Extensions.dll"])
+    subprocess.run([framework / "csc.exe", "/nologo", "/platform:x64", "/optimize+", "/codepage:65001",
+                    "/target:exe", f"/out:{exe}", f"/resource:{source / 'Pill.xaml'},Pill.xaml",
+                    *([f"/win32icon:{icon}"] if icon else []), *(f"/reference:{r}" for r in refs),
+                    *sorted(source.glob("*.cs"))], check=True)
+    return exe
+
+
 def setup():
     requirements = TOOLS / "requirements-ninfer.txt"
     if shutil.which("uv"):
@@ -84,6 +104,7 @@ def setup():
     subprocess.run(["cargo", "build", "--release", "--locked", "--lib",
                     "--manifest-path", HERE / "net/Cargo.toml", "--target-dir", target], check=True)
     build_capture(target / "release")
+    build_panel(target / "release")
     print(f"Live client ready in {VENV}. Transport and capture DLLs in {target / 'release'}")
 
 
