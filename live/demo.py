@@ -9,7 +9,7 @@ ENTRY = (370, 307, 910, 381)
 SUBMIT = (370, 418, 910, 496)
 
 
-def target(root, value, fullscreen=False):
+def test_canvas(root, fullscreen):
     import tkinter as tk
     root.title("FlashCUA input test")
     root.attributes("-topmost", True)
@@ -18,11 +18,17 @@ def target(root, value, fullscreen=False):
     if fullscreen:
         root.overrideredirect(True)
     root.geometry(f"{w}x{h}+{max(0, (sw-w)//2)}+{max(0, (sh-h)//2)}")
-    sx, sy = w / W, h / H
-    px = lambda n: round(n * sy)
     root.resizable(False, False)
     canvas = tk.Canvas(root, highlightthickness=0, bg="#eff3f8")
     canvas.pack(fill="both", expand=True)
+    return canvas, w, h
+
+
+def target(root, value, fullscreen=False):
+    import tkinter as tk
+    canvas, w, h = test_canvas(root, fullscreen)
+    sx, sy = w / W, h / H
+    px = lambda n: round(n * sy)
     canvas.create_rectangle(296, 113, 984, 623, fill="#ffffff", outline="#d2dae4")
     canvas.create_text(370, 174, text="Desktop input test", anchor="w",
                        fill="#14233a", font=("Segoe UI Semibold", px(-36)))
@@ -61,25 +67,34 @@ def instruction(value):
     return f'Enter exactly "{value}" in the Verification code field and click Submit. When Success appears, finish.'
 
 
-class FormHands(win.Hands):
+class GuardedHands(win.Hands):
     def perform(self, step):
         # Never give the model unrestricted access to the user's desktop.
         win.physical_pixels()
         if not self.desk.window:
             raise RuntimeError("the demo requires its own window")
         self.desk.check()
-        if step[0] == "text" and step[1].isprintable() and len(step[1]) <= 64:
+        if step[0] == "event" and step[1] in ("noop", "done", "answer", "fail") and not step[3]:
             return super().perform(step)
+        if self.allowed(step):
+            return super().perform(step)
+        raise ValueError(f"outside test window: {step!r}")
+
+    def allowed(self, step):
+        return False
+
+
+class FormHands(GuardedHands):
+    def allowed(self, step):
+        if step[0] == "text" and step[1].isprintable() and len(step[1]) <= 64:
+            return True
         if step[0] == "event":
             _, name, a, held = step
-            if name in ("noop", "done", "answer", "fail") and not held:
-                return super().perform(step)
             if name == "click" and not held and len(a) == 2:
                 x, y = self.point(a, 0)
                 x, y = x * W / self.desk.W, y * H / self.desk.H
-                if any(l < x < r and t < y < b for l, t, r, b in (ENTRY, SUBMIT)):
-                    return super().perform(step)
+                return any(l < x < r and t < y < b for l, t, r, b in (ENTRY, SUBMIT))
             if name == "key" and not held and [k.lower() for k in a] in (
                     ["ctrl", "a"], ["return"], ["enter"], ["backspace"], ["tab"]):
-                return super().perform(step)
-        raise ValueError(f"outside test form: {step!r}")
+                return True
+        return False

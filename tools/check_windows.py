@@ -1,8 +1,8 @@
 """Exercise Live against a disposable, guarded Win32 target on the interactive desktop.
 
 Without --relay only inference is scripted. With --relay a running Live server has
-to read the screen, focus the field, type the requested value and submit it.
-The allowed input is deliberately limited to this form. Press Ctrl+Alt+F10 to stop.
+to read the screen, focus the field, type the requested value and submit it,
+or click a sequence of blue squares with --grid N. Press Ctrl+Alt+F10 to stop.
 """
 import argparse
 import asyncio
@@ -63,7 +63,7 @@ def test_stop(desk, received):
         hands.close()
 
 
-async def scripted(run, options):
+async def scripted(run, options, grid=None):
     """Exercise segmentation, timing, Rust FFI, native capture and actual input."""
     client, server = pair(cli.library())
     frames = ninfer.Frames(ninfer.Engine("", ""))
@@ -76,11 +76,12 @@ async def scripted(run, options):
         assert budget > 1
         f = images[-1][1]
         assert (f.w, f.h) == (W, H)
-        if not received:
+        if not grid and not received:
             pixel = (440 * W + 400) * 3
             assert f.raw[pixel:pixel + 3] == bytes.fromhex(BLUE[1:]), "unexpected target pixels"
+        action = grid.script(len(received), f) if grid else next(steps)
         received.append((f.n, f.acted))
-        reply = "ok</think>«" + next(steps) + "»"
+        reply = "ok</think>«" + action + "»"
         for i in range(0, len(reply), 3):
             fragment = reply[i:i + 3]
             yield Delta(fragment, s.ctx.enc(fragment), i + 3 >= len(reply), num_cached_tokens=0)
@@ -90,9 +91,9 @@ async def scripted(run, options):
     service = asyncio.create_task(s.run())
     try:
         with patch.object(wire.Net, "connect", return_value=client):
-            result = await asyncio.to_thread(run.go, "loopback", {}, 15)
+            result = await asyncio.to_thread(run.go, "loopback", {}, 15 + (len(grid.targets) if grid else 0))
         await asyncio.wait_for(service, 5)
-        assert [a for _, a in received] == list(range(6)), received
+        assert [a for _, a in received] == list(range(len(grid.targets) + 1 if grid else 6)), received
         return result
     finally:
         client.close()
@@ -102,9 +103,15 @@ async def scripted(run, options):
 def check(root, args):
     import win32desk as win
 
-    value = "Flash3090" if args.relay else "Flash 3090 + café Ω 漢字"
-    task = instruction(value)
-    passed = target(root, value, fullscreen=args.fullscreen)
+    grid = None
+    if args.grid:
+        from windows_grid import Grid, GridHands, TASK
+        grid = Grid(root, args.grid, args.seed, args.fullscreen)
+        task, passed = TASK, grid.passed
+    else:
+        value = "Flash3090" if args.relay else "Flash 3090 + café Ω 漢字"
+        task = instruction(value)
+        passed = target(root, value, fullscreen=args.fullscreen)
     received = set()
     root.bind("<B1-Motion>", lambda _: received.add("drag"))
     root.bind("<MouseWheel>", lambda _: received.add("wheel"))
@@ -137,20 +144,26 @@ def check(root, args):
                 assert desk.box == (0, 0, win.metrics(0), win.metrics(1)), desk.box
             else:
                 assert (desk.W, desk.H) == (W, H), desk.box
-            print(f"Capturing {desk.W} × {desk.H} as {W} × {H} on the guarded form.")
-            if not args.relay:
+            print(f"Capturing {desk.W} × {desk.H} as {W} × {H} in the guarded test window.")
+            if grid:
+                grid.active = True
+            elif not args.relay:
                 test_stop(desk, received)
-            hands = FormHands(desk)
+            hands = GridHands(desk) if grid else FormHands(desk)
             options = {"dump": False, "machine": "a Windows computer", "sizes": [[W, H]]}
             try:
                 run = cli.Run(SimpleNamespace(frames="changed"), task, args.out, desk, hands)
                 if args.relay:
                     cli.load_key()
-                    outcome = run.go(args.relay, options, 45)
+                    outcome = run.go(args.relay, options, max(45, 2 * args.grid))
                 else:
-                    outcome = asyncio.run(scripted(run, options))
+                    outcome = asyncio.run(scripted(run, options, grid))
+                if grid:
+                    grid.active = False
+                    events = [json.loads(line) for line in (args.out / "events.jsonl").read_text().splitlines()]
+                    grid.report(args.out, events, run.t0)
                 assert outcome["status"] == "done" and outcome["errors"] == 0, outcome
-                assert passed.is_set(), "the model said done without submitting the expected value"
+                assert passed.is_set(), "the model said done without completing the task"
                 result.append(outcome)
             finally:
                 hands.close()
@@ -180,7 +193,7 @@ def check(root, args):
     print(" ".join(e["text"] for e in events if e["kind"] == "act"))
     delays = [e["t"] - e["taken"] for e in events if e["kind"] == "frame"]
     print(f"Median capture to frame queued: {median(delays):.1f} ms.")
-    print(f"Verified input and submission in {result[0]['seconds']:.2f}s, {result[0]['frames']} frames. "
+    print(f"Verified task completion in {result[0]['seconds']:.2f}s, {result[0]['frames']} frames. "
           f"Report at {args.out / 'index.html'}")
 
 
@@ -189,11 +202,15 @@ def main():
         sys.exit("Enable Python assertions for these checks")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--relay", help="run a real model through a Live host:port instead of scripted output")
-    parser.add_argument("--fullscreen", action="store_true", help="scale the test form to the primary screen")
+    parser.add_argument("--fullscreen", action="store_true", help="scale the test to the primary screen")
+    parser.add_argument("--grid", type=int, default=0, help="click this many blue squares instead of using the form")
+    parser.add_argument("--seed", type=int, default=3090, help="seed for the sequence of grid positions")
     parser.add_argument("--out", type=Path, default=ROOT / "live/.run" / f"windows-test-{time.time_ns()}")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("requires an interactive Windows desktop")
+    if not 0 <= args.grid <= 256:
+        parser.error("use 1 to 256 targets, or 0 for the form")
     import win32desk
     win32desk.physical_pixels()
     import tkinter as tk
