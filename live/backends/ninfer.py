@@ -1,7 +1,4 @@
-"""Run Live against a ninfer server on this machine, in place of the patched vLLM.
-
-session.py runs the session as usual: the turns, the history and the reading of answers. This
-module replaces what session.py takes from vLLM.
+"""Local Qwen4 inference over a persistent HTTP connection.
 
 ninfer's route /v1/chat/serialized takes the conversation as a list of text, tokens of earlier
 answers, and screenshots. ninfer turns the text into tokens itself. It knows a screenshot by its
@@ -18,15 +15,16 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import aiohttp
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ril"))
 import session
 import wire
-from frame_codec import apply_delta
 from session import now
+from . import Delta
+from .rgb import RGBFrames
+
+retry_warmup = False
 
 # Session options that have another default here.
 DEFAULTS = {
@@ -166,7 +164,7 @@ class Context(session.Context):
         super().start(system, True, *options)
 
     def length(self):
-        """As in session.Context, but estimated."""
+        """Count retained pieces with the same estimate used for trimming."""
         return estimate(self.head) + sum(map(self.turn_length, range(len(self.turns))))
 
     def turn_length(self, i):
@@ -235,9 +233,7 @@ def remove_leftovers():
 
 
 class Engine:
-    """A ninfer server, with the parts of vLLM's engine that session.py uses."""
-
-    renderer = SimpleNamespace(get_tokenizer=PieceTokenizer)
+    """Persistent connection to a ninfer server."""
 
     def __init__(self, url, model, key=""):
         self.url = url.rstrip("/")
@@ -279,7 +275,7 @@ class Engine:
                               f"at least {MIN_CONTEXT}: start it with a larger --max-context (live/README.md)")
 
     async def generate(self, prompt, max_tokens, sampling, thinking, grammar=None):
-        """Stream the answer to Context.parts() in the form of vLLM's outputs.
+        """Stream the answer to Context.parts() as deltas.
 
         The text of an output is what is new: the thought, </think>, then the answer proper. Its
         token_ids are what session.py adds to the history. That is the Answer, once.
@@ -306,8 +302,8 @@ class Engine:
                 text = answer.add(event)
                 if not text and not answer.finished:
                     continue
-                yield SimpleNamespace(
-                    outputs=[SimpleNamespace(text=text, token_ids=history)],
+                yield Delta(
+                    text=text, token_ids=history,
                     finished=answer.finished,
                     num_cached_tokens=answer.cached_tokens,
                     prompt_tokens=answer.prompt_tokens,
@@ -384,7 +380,7 @@ class Engine:
 
 
 @contextlib.asynccontextmanager
-async def client():
+async def client(argv=()):
     """The checked Engine for the server that the environment names. Problems with it end the program."""
     # local.sh stops server.py with SIGTERM. End as after an error, so that no pixels stay in shared memory.
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
@@ -402,38 +398,22 @@ async def client():
 
 # ---- the session
 
-class NewestFrame:
-    """In place of vLLM's store of raw frames. session.py refuses a frame that builds on an older one."""
+class Frames(RGBFrames):
+    model = "qwen4"
+    tokenizer = PieceTokenizer()
 
-    _frame_buffer = bytearray
-    raw = b""
-
-    def _store_raw_frame(self, key, w, h, raw):
-        self.raw = raw
-
-    def _apply_frame_delta(self, base, w, h, payload):
-        return apply_delta(payload, self.raw, w, h)
-
-
-class Frames:
-    """Screenshots for session.py. They stay raw pixels, at the size that the model sees."""
-
-    raw = True
-    glimmer = inkling = deepseek = False
-
-    def __init__(self, engine):
-        self.engine = engine
-        self.mi = NewestFrame()
-
-    def template(self, w, h):
-        # ninfer writes a screenshot's tokens itself. session.py only needs their number.
-        return None, (), SimpleNamespace(length=image_tokens(w, h))
-
-    def item(self, w, h, raw):
+    def tokens(self, w, h):
+        # Context.parts inserts the image here. The remote tokenizer expands it.
         return ()
 
 
+def bind(engine, options, previous=None):
+    return Session, Frames(engine)
+
+
 class Session(session.Session):
+    optional_audio = True
+    timestamp_logs = True
     context_type = Context
 
     def __init__(self, engine, link, frames, o):

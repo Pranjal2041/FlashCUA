@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
 from deepseek import compact_dsml as compact, live_session as session
 import wire
+from backends import Delta
 from test_live import Frames, Link, Tokenizer
 from test_live_compact import CLICK, KEY, SHOT, TYPE, dotted_screen
 
@@ -63,8 +64,7 @@ def make(**opts):
         s.requests.append((list(ids), [(o, f.ident) for o, f in at], max_tokens))
         deltas = ["example hidden text</think>", *s.pieces]
         for i, text in enumerate(deltas):
-            chunk = SimpleNamespace(text=text, token_ids=s.ctx.enc(text))
-            yield SimpleNamespace(num_cached_tokens=0, outputs=[chunk], finished=i == len(deltas)-1)
+            yield Delta(text, s.ctx.enc(text), i == len(deltas)-1, num_cached_tokens=0)
 
     s._request = generate
     return s
@@ -280,8 +280,7 @@ class SharedTest(unittest.IsolatedAsyncioTestCase):
         s = make()
         async def generate(ids, at, max_tokens):
             s._ctrl(3, wire.ctrl(stop=True))
-            delta = SimpleNamespace(text="</think>"+CLICK, token_ids=[111])
-            yield SimpleNamespace(num_cached_tokens=0, outputs=[delta], finished=True)
+            yield Delta("</think>" + CLICK, [111], True, num_cached_tokens=0)
         s._request = generate
         await s.turn(screen(1))
         self.assertFalse(down(s))

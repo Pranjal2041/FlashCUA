@@ -1,4 +1,4 @@
-"""CPU checks of live/ninfer.py: frames, history, grammar and HTTP client. No model and no ninfer needed.
+"""CPU checks of live/backends/ninfer.py: frames, history, grammar and HTTP client. No model and no ninfer needed.
 
 Run from the repository root with python -m unittest discover -s tests.
 """
@@ -9,7 +9,6 @@ import re
 import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -17,7 +16,7 @@ from aiohttp import web
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "live"), str(ROOT / "ril")]
-import ninfer
+from backends import Delta, ninfer
 import ril
 import session
 import wire
@@ -52,8 +51,7 @@ class ScriptedEngine(ninfer.Engine):
         self.prompts.append(prompt)
         answer = ninfer.Answer(thinking=False)
         answer.text = "look</think>«click!511,413»"
-        output = SimpleNamespace(text=answer.text, token_ids=[answer])
-        yield SimpleNamespace(outputs=[output], finished=True, num_cached_tokens=0)
+        yield Delta(answer.text, [answer], True, num_cached_tokens=0)
 
 
 def make_session(engine, **options):
@@ -131,12 +129,12 @@ class CharacterTokenizer:
 
 
 class TokenFrames:
-    """What session.Context needs of session.Frames."""
+    """What session.Context needs of a frame adapter."""
 
-    engine = SimpleNamespace(renderer=SimpleNamespace(get_tokenizer=CharacterTokenizer))
+    tokenizer = CharacterTokenizer()
 
-    def template(self, w, h):
-        return None, [IMAGE_PAD], None
+    def tokens(self, w, h):
+        return [IMAGE_PAD]
 
 
 class HistoryTest(unittest.IsolatedAsyncioTestCase):

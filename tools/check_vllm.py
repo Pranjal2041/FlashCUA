@@ -18,7 +18,7 @@ from PIL import Image
 from vllm.models.deepseek_v41.common.mm_preprocess import image_token_types, load_image, num_image_tokens
 from vllm.models.inkling2.processing import Inkling2ImageProcessor
 
-import session
+from backends import vllm
 from deepseek.live_session import ds_patches
 
 
@@ -28,7 +28,7 @@ def inkling():
     for w, h in [(1280, 736), (480, 280), (1920, 1088), (1600, 896), (401, 283)]:
         pixels = rng.integers(0, 256, (h, w, 3), np.uint8)
         reference = processor.preprocess([Image.fromarray(pixels)])["vision_pixels"]
-        live = session.Frames.patches(None, w, h, bytearray(pixels.tobytes()))
+        live = vllm.Frames.patches(None, w, h, bytearray(pixels.tobytes()))
         torch.testing.assert_close(live, reference, rtol=0, atol=0)
         print(f"Inkling {w}x{h}   {len(live)} patches, exact match")
 
@@ -51,7 +51,7 @@ def deepseek():
                 pixels[:, :, 1] = np.linspace(0, 255, h, dtype=np.uint8)[:, None]
             image = Image.fromarray(pixels)
             expected, rows, cols, llm_h, llm_w = reference(image)
-            geometry = session.ds_geometry(w, h, rows, cols, expected.dtype)
+            geometry = vllm.ds_geometry(w, h, rows, cols, expected.dtype)
             raw = bytearray(pixels.tobytes())
             actual = ds_patches(raw, w, h, *geometry)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -78,7 +78,7 @@ def replay_pixels():
             expected, rows, cols, _, _ = load_image(
                 image, patch_size=14, downsample_ratio=3, max_n_token=1024,
                 min_pixels=295936, max_wh_ratio=None, do_rescale=False, do_normalize=False)
-            geometry = session.ds_geometry(w, h, rows, cols, expected.dtype)
+            geometry = vllm.ds_geometry(w, h, rows, cols, expected.dtype)
             actual = ds_patches(bytearray(image.tobytes()), w, h, *geometry)
             delta = (actual.short() - expected.short()).abs()
             diffs.append((delta.long().sum().item(), delta.numel(), delta.max().item()))

@@ -76,7 +76,7 @@ class Template:
                     ids.extend(self.gone)
                 else:
                     at.append((len(ids), f))
-                    ids.extend(c.fr.template(f.w, f.h)[1])
+                    ids.extend(c.fr.tokens(f.w, f.h))
             ids.extend(c.tail)
             if i < upto:
                 ids.extend(x.reply)
@@ -87,7 +87,7 @@ class Template:
         x, f = c.turns[i], c.pic(i)
         count = len(self.prefix(x.say, x.stamp, f is not None)) + len(c.tail) + len(x.reply)
         if f is not None:
-            count += len(self.gone) if i < c.cut else c.fr.template(f.w, f.h)[2].length
+            count += len(self.gone) if i < c.cut else len(c.fr.tokens(f.w, f.h))
         return count
 
     def public_ids(self, ids):
