@@ -154,6 +154,24 @@ diff --git a/src/models/qwen3_5/frontend/processor.h b/src/models/qwen3_5/fronte
      ProcessedInput
      process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},
              const PreparationControl& control = {},
+diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
+--- a/src/models/qwen4_exp/executor.cpp
++++ b/src/models/qwen4_exp/executor.cpp
+@@ -10367,7 +10367,14 @@
+     // The chunks a span takes (span_chunks), before anything is sized by it, and the memory the
+     // device has free then.
+     void plan_span_chunks() {
+         span_chunks = kSpanChunks;
++        // Live normally appends 920 image tokens + about 40 control tokens.
++        // Two 512-token chunks cover that update while leaving space for the desktop.
++        const char* compact = std::getenv("NINFER_FLASHCUA_COMPACT");
++        if (compact && std::string_view(compact) == "1" && options.sequences == 1 &&
++            device_groups() && options.prefill_chunk == 512) {
++            span_chunks = 2;
++        }
+         {
+             RankBinding bind(device, 0);
+             std::size_t total = 0;
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
