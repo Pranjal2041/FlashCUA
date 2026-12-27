@@ -111,7 +111,12 @@ class Client:
 
     def send(self, kind, data):
         if kind == wire.LOG and "turn" in (message := json.loads(data)):
-            self.turns.put_nowait(message["turn"])
+            # Capture these alongside the log. An idle prime can shrink the
+            # history before the consumer gets a chance to inspect it.
+            turn = message["turn"]
+            turn["history"] = len(self.ctx.turns)
+            turn["full_from"] = self.ctx.full_from
+            self.turns.put_nowait(turn)
 
 
 async def play(engine, turns, w, h, seed=None):
@@ -122,6 +127,7 @@ async def play(engine, turns, w, h, seed=None):
     if sys.platform == "win32":
         options.update(ninfer.windows_history(w, h))
     session = ninfer.Session(engine, client, ninfer.Frames(engine), options)
+    client.ctx = session.ctx
     session._say(now(), 0, GAME)
     # An error in the session also ends the loop below.
     async with asyncio.TaskGroup() as group:
@@ -138,10 +144,6 @@ async def play(engine, turns, w, h, seed=None):
 
             async with asyncio.timeout(20):
                 turn = await client.turns.get()
-            # A trim can remove turns and leave cut unchanged. Measure what
-            # actually happened instead of assuming a fixed batch schedule.
-            turn["history"] = len(session.ctx.turns)
-            turn["full_from"] = session.ctx.full_from
             log.append(turn)
             if session.resting:
                 # Sometimes the model has had enough, although the game has no end.
@@ -168,6 +170,7 @@ def report(log, did, w, h):
     for n, turn in enumerate(log[1:], 1):
         turn["read"] = turn["prompt"] - turn["cached"]
         prev = log[n - 1]
+        # A trim can remove turns and leave cut unchanged.
         if turn["cut"] != prev["cut"] or turn["history"] != prev["history"] + 1:
             kinds["collapsed"].append(turn)
         elif turn["full_from"] != prev["full_from"]:

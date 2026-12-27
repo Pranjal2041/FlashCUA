@@ -1,6 +1,6 @@
 """FlashCUA Live for Windows 11 x64. Run from the checkout with Python 3.12.
 
-  python live/windows.py setup           install client dependencies and build livenet.dll
+  python live/windows.py setup           install client dependencies and build transport and capture DLLs
   python live/windows.py build           compile the SM 8.6 NInfer server from source
   python live/windows.py model           fetch and verify the Qwen4 model and n-gram table
   python live/windows.py package         build .build/FlashCUA.exe with its own Python runtime
@@ -11,6 +11,7 @@
   python live/windows.py run "task"      use the CLI (also look, act, batch)
   python live/windows.py test            guarded desktop test, scripted model
   python live/windows.py test --gpu      start both servers, test the real model on a form, shut down
+  python live/windows.py test --gpu --grid 16 --fullscreen   time actual clicks on a guarded grid
   python live/windows.py test --relay 127.0.0.1:9000    guarded test through a running Live server
   python live/windows.py benchmark        launch NInfer for the GPU checks, then shut it down
 """
@@ -20,6 +21,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -143,6 +145,25 @@ def until_ready(check, ready, name, timeout=240, closing=None):
     raise TimeoutError(f"{name} failed to become ready in {timeout} seconds")
 
 
+def check_ports(command):
+    """Report a conflicting local server before loading another model into VRAM."""
+    ports = set()
+    for name, default in (("NINFER_PORT", 8000), ("LIVE_PORT", 9000)):
+        if (command == "serve" and name == "NINFER_PORT") or (command == "benchmark" and name == "LIVE_PORT"):
+            continue
+        port = int(os.getenv(name, default))
+        if not 0 < port <= 65535:
+            raise ValueError(f"Set {name} to a port between 1 and 65535.")
+        if port in ports:
+            raise ValueError("NINFER_PORT and LIVE_PORT must be different.")
+        ports.add(port)
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise RuntimeError(f"Local port {port} is unavailable. Close the other instance or change {name}.") from error
+
+
 @contextlib.contextmanager
 def inference(run, closing=None):
     weights, table = compiler.WORK / compiler.MODEL, compiler.WORK / compiler.TABLE
@@ -230,6 +251,7 @@ def local_panel(run, args):
 
     def launch(pending, closing):
         try:
+            check_ports("app")
             with inference(run, closing) as gpu:
                 pending.put(("loading", "Warming up Live…"))
                 with serve(run, closing) as live:
@@ -250,6 +272,7 @@ def session(command, args):
     run.mkdir(parents=True)
     if command == "app":
         return local_panel(run, args)
+    check_ports(command)
     with contextlib.ExitStack() as stack:
         checks = []
         if command != "serve":
@@ -316,6 +339,11 @@ def main():
     if command in ("run", "batch", "look", "act"):
         import cli
         return cli.main()
+    if command in ("test", "benchmark") and any(arg in ("-h", "--help") for arg in args):
+        script = "check_windows.py" if command == "test" else "check_ninfer.py"
+        if command == "test":
+            print("Use --gpu to start a local NInfer and Live server for this test.")
+        return subprocess.call([PYTHON, "-B", TOOLS / script, "--help"])
     if command == "test":
         if "--gpu" in args:
             if any(s == "--relay" or s.startswith("--relay=") for s in args):

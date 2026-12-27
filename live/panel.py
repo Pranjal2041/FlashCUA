@@ -4,6 +4,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import queue
+import textwrap
 import threading
 import time
 import tkinter as tk
@@ -114,6 +115,7 @@ class Panel:
     def __init__(self, root, args, loading=False):
         self.root, self.args = root, args
         self.run = self.overlay = self.report = self.form = None
+        self.failure = None
         self.closing = False
         self.pending = queue.SimpleQueue()
         root.title("FlashCUA Live")
@@ -336,16 +338,26 @@ class Panel:
         status = result["status"]
         ok = status in ("done", "answer", "interrupted")
         label = {"done": "Done", "answer": "Answer", "interrupted": "Stopped"}.get(status, status.capitalize())
-        text = result.get("text", "")
+        text = result.get("text") or ""
+        if self.report.exists() and (len(text) > 180 or text.count("\n") > 2):
+            text = textwrap.shorten(text, width=180, placeholder="…  See View report.")
         self.info.configure(text=label + (f"  ·  {text}" if text else ""), fg=TEAL if ok else RED)
         self.action.configure(text="Run task", bg=TEAL, activebackground="#004f48")
         self.screen.configure(state="readonly")
         self.save_box.configure(state="normal")
         self.task.configure(state="normal")
         self.task.tag_add("sel", "1.0", "end-1c")
+        if self.failure:
+            self.unavailable(self.failure)
         self.root.deiconify()
         self.root.lift()
         self.task.focus_set()
+
+    def unavailable(self, reason):
+        self.failure = reason
+        self.info.configure(text=reason, fg=RED)
+        self.action.configure(state="disabled", text="Unavailable", bg=RED, disabledforeground="white")
+        self.demo.configure(state="disabled")
 
     def tick(self):
         while not self.pending.empty():
@@ -360,9 +372,7 @@ class Panel:
             if kind == "failure":
                 if self.run:
                     self.run.finish("server error", value)
-                self.info.configure(text=value, fg=RED)
-                self.action.configure(state="disabled", text="Unavailable", bg=RED, disabledforeground="white")
-                self.demo.configure(state="disabled")
+                self.unavailable(value)
             if kind == "draw":
                 self.overlay.draw(*value)
             if kind == "end":
@@ -382,6 +392,8 @@ class Panel:
             self.overlay.close()
             self.overlay = None
         self.clear.pack_forget()
+        if not self.run and not self.closing and not self.demo.winfo_manager():
+            self.demo.pack(side="left", padx=(self.px(4), 0), before=self.open_report if self.open_report.winfo_manager() else None)
 
     def quit(self):
         self.closing = True

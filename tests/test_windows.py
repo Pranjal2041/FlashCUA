@@ -3,6 +3,7 @@ For the real UI, transport, stop key and input use python live/windows.py test.
 """
 import ctypes
 import os
+import socket
 from pathlib import Path
 import sys
 import tempfile
@@ -229,6 +230,20 @@ class CaptureTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 job objects")
 class LauncherTests(unittest.TestCase):
+    def test_duplicate_start_does_not_try_to_load_another_model(self):
+        with socket.socket() as existing:
+            existing.bind(("127.0.0.1", 0))
+            existing.listen()
+            port = str(existing.getsockname()[1])
+            with patch.dict(os.environ, NINFER_PORT=port):
+                with self.assertRaisesRegex(RuntimeError, "change NINFER_PORT"):
+                    windows.check_ports("app")
+        with patch.dict(os.environ, NINFER_PORT=port, LIVE_PORT=port):
+            with self.assertRaisesRegex(ValueError, "must be different"):
+                windows.check_ports("local")
+            windows.check_ports("serve")
+            windows.check_ports("benchmark")
+
     def test_service_owns_descendants_and_reports_exit(self):
         import win32api
         import win32event
