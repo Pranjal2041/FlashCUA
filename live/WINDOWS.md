@@ -39,7 +39,8 @@ The model command fetches the [Qwen4-35B-A3B UD-IQ4_XS model](https://huggingfac
 - The [native Windows bar](win/Live.cs) expands as you type. **Shift+Enter** adds a line. A result appears below the bar. Type a follow-up in the same place to continue the conversation. Live keeps the connection and history while idle and stops sending screenshots between requests.
 - The mic starts off. Click it to listen and click again to mute. [Windows speech recognition](win/Speech.cs) turns each recognized sentence into a request locally. It uses the installed desktop dictation language and default recording device. Only text goes to Live.
 - Press **Esc** or click the square stop button to cancel current and queued actions. Hover and click **×** to pause, disconnect and turn off the microphone. Send another request to resume. Click **×** while paused to quit. Right-click the bar for **Quit Live** at any time.
-- Right-click the bar to switch screens, center the bar or clear marks. Live sends the selected screen at 1280×736 by default and excludes the bar and its annotations. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
+- Press **Enter** to send. The bar stays in place with the request and stop button visible. Agent clicks can reach the app underneath it. Right-click the bar to switch screens, center it or clear marks.
+- Live sends the selected screen at 1280×736 by default. Its [capture filter](window_filter.h) removes the bar and annotations only from Live's own frames. Your prompts and results are visible in ordinary screenshots and desktop shares. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
 - Right-click for **View report** or **Save screenshots**. Recording is off by default. The client and server log task text, model responses and actions. These can contain private data.
 - Quitting the local app releases the GPU by shutting down its own Live and NInfer child processes. The launcher assigns each child to a kill-on-close Windows job before it starts.
 
@@ -50,7 +51,7 @@ python live/windows.py package
 .\.build\FlashCUA.exe
 ```
 
-The build compiles [the bar](win/Pill.xaml) with the Windows .NET Framework 4.8 C# compiler and WPF. The executable contains the native bar, Python, Live, both client DLLs and the prompt. The CUDA server and model data stay separate. The local executable expects the following layout beneath its own directory, or set `NINFER_HOME` to the directory containing both model files and the `build` subdirectory.
+Packaging recompiles the capture DLL and [the bar](win/Pill.xaml) from this checkout. The bar uses the Windows .NET Framework 4.8 C# compiler and WPF. The executable contains the native bar, Python, Live, both client DLLs and the prompt. The CUDA server and model data stay separate. The local executable expects the following layout beneath its own directory, or set `NINFER_HOME` to the directory containing both model files and the `build` subdirectory.
 
 ```text
 FlashCUA.exe
@@ -91,6 +92,20 @@ To connect to an existing Live server, set `LIVE_KEY` to its key over a trusted 
 The 3090 profile uses one sequence, a 32,768-token engine context, a 512-token prefill chunk, three MTP draft tokens, embeddings and the n-gram table in system memory, and vision weights streamed through a GPU workspace. A normal update fits in two prefill chunks. Live shrinks full screenshots in batches of eight, collapses older images and can trim history earlier than the engine limit. This trades older visual context for shorter rebuilds.
 
 FlashCUA uses more than the standard chat route. The [request parser](ninfer/serialized_request.inc) and [vision adapter](ninfer/serialized_vision.inc) handle text, prior token IDs, cache boundaries and RGB images in `/v1/chat/serialized`. New pixels arrive through a named Windows mapping. Later requests use an image ID. A cache miss returns HTTP 409 and the [Python backend](backends/ninfer.py) republishes the pixels. The action grammar constrains streaming output and the final event carries the sampled token IDs for the next prompt.
+
+## Check the capture filter
+
+With FlashCUA open and idle over a light background, run the following in PowerShell. The test compares ordinary and filtered captures of the bar's rectangle with both DirectX and GDI. It keeps the pixels in memory and sends no input.
+
+```powershell
+$previous = $env:LIVE_TEST_PANEL
+try {
+    $env:LIVE_TEST_PANEL = '1'
+    .\.venv\Scripts\python.exe -B -m unittest discover -s tests -p test_windows.py -k VisiblePanelTests
+} finally {
+    $env:LIVE_TEST_PANEL = $previous
+}
+```
 
 ## Measure the local GPU
 

@@ -27,9 +27,9 @@ namespace FlashCUA {
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] static extern IntPtr FindWindow(string cls, string name);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
-        [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr window, uint mode);
-        [DllImport("dwmapi.dll")] static extern int DwmFlush();
-        const int FocusMessage = 0x8001, AvoidMessage = 0x8002;
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int key);
+        [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int key, int value);
+        const int FocusMessage = 0x8001, PassClickMessage = 0x8002;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Window window;
         readonly FrameworkElement pill, ring, chip, hint;
@@ -37,6 +37,7 @@ namespace FlashCUA {
         readonly ShapePath resultIcon, microphone;
         readonly TextBox input, message;
         readonly DispatcherTimer fade = new DispatcherTimer();
+        readonly DispatcherTimer restoreClicks = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         readonly Speech speech;
         readonly Marks marks = new Marks();
         readonly MenuItem pause = new MenuItem { Header = "Pause" };
@@ -46,7 +47,7 @@ namespace FlashCUA {
         readonly MenuItem clear = new MenuItem { Header = "Clear marks" };
         IntPtr hwnd, previous;
         double anchorX, anchorY;
-        bool working, paused = true, loading, failed, shifted, listening;
+        bool working, paused = true, loading, failed, listening;
         int screen = 1, serial;
         string startup = "";
         T Part<T>(string id) { return (T)window.FindName(id); }
@@ -122,6 +123,7 @@ namespace FlashCUA {
                 else { paused = false; State(); speech.On(); }
             };
             fade.Tick += delegate { Chip(""); };
+            restoreClicks.Tick += delegate { PassClick(false); };
             dismiss.Click += delegate { Chip(""); GiveBack(); };
             Context();
         }
@@ -159,17 +161,22 @@ namespace FlashCUA {
                 window.WindowState = WindowState.Normal;
                 Home(); window.Activate(); input.Focus(); handled = true;
             }
-            if (msg == AvoidMessage) {
-                // A model click needs the screen behind us. Step aside without
-                // activating another window, then restore our anchor at rest.
-                Rect area = SystemParameters.WorkArea;
-                shifted = true;
-                window.Top = window.Top < area.Top + area.Height / 2
-                    ? area.Bottom - window.ActualHeight : area.Top;
+            if (msg == PassClickMessage) {
+                PassClick(working && w != IntPtr.Zero);
                 handled = true;
                 return new IntPtr(1);
             }
             return IntPtr.Zero;
+        }
+        // WPF's transparent window is layered. Change hit testing for a model
+        // click under it, without moving it or affecting what the user sees.
+        void PassClick(bool pass) {
+            const int ExStyle = -20, Transparent = 0x20;
+            restoreClicks.Stop();
+            int style = GetWindowLong(hwnd, ExStyle);
+            int next = pass ? style | Transparent : style & ~Transparent;
+            if (next != style) SetWindowLong(hwnd, ExStyle, next);
+            if (pass) restoreClicks.Start(); // also recover from a lost button-up
         }
         void Remember(IntPtr w) {
             if (w != IntPtr.Zero && w != hwnd && IsWindowVisible(w)) previous = w;
@@ -178,7 +185,6 @@ namespace FlashCUA {
             if (GetForegroundWindow() != hwnd) return true;
             Keyboard.ClearFocus();
             if (previous != IntPtr.Zero && IsWindowVisible(previous)) SetForegroundWindow(previous);
-            if (GetForegroundWindow() == hwnd) { window.Hide(); window.Show(); }
             Resize();
             return GetForegroundWindow() != hwnd;
         }
@@ -186,12 +192,11 @@ namespace FlashCUA {
             Rect area = SystemParameters.WorkArea;
             anchorX = area.Left + area.Width / 2;
             anchorY = area.Top;
-            shifted = false;
             Place();
         }
         void Place() {
             window.Left = Math.Round(anchorX - window.ActualWidth / 2);
-            if (!shifted) window.Top = Math.Round(anchorY);
+            window.Top = Math.Round(anchorY);
         }
         void Drag(object sender, MouseButtonEventArgs e) {
             if (e.Handled || e.LeftButton != MouseButtonState.Pressed) return;
@@ -199,7 +204,6 @@ namespace FlashCUA {
             window.DragMove();
             anchorX = window.Left + window.ActualWidth / 2;
             anchorY = window.Top;
-            shifted = false;
             if ((new Point(window.Left, window.Top) - before).Length < 3) input.Focus();
         }
         static void Animate(FrameworkElement part, DependencyProperty property, double value) {
@@ -237,11 +241,6 @@ namespace FlashCUA {
                 Chip("Select the app you want to control, then try again.", "error");
                 return false;
             }
-            if (!working && !SetWindowDisplayAffinity(hwnd, 0x11)) {
-                Chip("Windows could not exclude Live from screen capture.", "error");
-                return false;
-            }
-            DwmFlush();
             paused = false;
             working = true;
             State();
@@ -271,10 +270,7 @@ namespace FlashCUA {
             pause.IsEnabled = !paused;
             save.IsEnabled = screens.IsEnabled = !working;
             stop.Visibility = working ? Visibility.Visible : Visibility.Collapsed;
-            if (!working) {
-                SetWindowDisplayAffinity(hwnd, 0);
-                if (shifted) { shifted = false; Place(); }
-            }
+            if (!working) PassClick(false);
         }
         void VoiceState(bool on, string problem) {
             listening = on;

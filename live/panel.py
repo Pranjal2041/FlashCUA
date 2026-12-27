@@ -29,6 +29,7 @@ class DesktopHands(win.Hands):
     """Never type into our own prompt or let an agent click enable the mic."""
     panel = None
     panel_pid = None
+    pass_click = False
 
     def owns(self, hwnd):
         pid = win.W.DWORD()
@@ -44,17 +45,25 @@ class DesktopHands(win.Hands):
             super()._guard()
 
     def _button(self, button, down):
-        if down:
-            import win32gui
-            p = win.W.POINT()
-            if not win.cursor_pos(C.byref(p)):
-                raise C.WinError(C.get_last_error())
-            if self.owns(win.window_at(p)):
-                # The user can see the bar. The model sees the app behind it.
-                win32gui.SendMessageTimeout(self.panel, 0x8002, 0, 0, 2, 200)
+        import win32gui
+        keep = False
+        try:
+            if down:
+                p = win.W.POINT()
+                if not win.cursor_pos(C.byref(p)):
+                    raise C.WinError(C.get_last_error())
                 if self.owns(win.window_at(p)):
-                    raise RuntimeError("The Live bar covers the target. Move it and try again.")
-        super()._button(button, down)
+                    # Only the bar changes hit testing, only for this click.
+                    win32gui.SendMessageTimeout(self.panel, 0x8002, 1, 0, 2, 200)
+                    self.pass_click = True
+                    if self.owns(win.window_at(p)):
+                        raise RuntimeError("Live could not reach the app under the bar.")
+            super()._button(button, down)
+            keep = down and button not in (4, 5)
+        finally:
+            if self.pass_click and not keep:
+                self.pass_click = False
+                win32gui.SendMessageTimeout(self.panel, 0x8002, 0, 0, 2, 200)
 
     def perform(self, step):
         if step[0] == "event" and step[1] in ("click", "double", "triple", "right", "middle", "scroll", "drag"):
@@ -228,6 +237,7 @@ class Client:
         args.frames, args.display = recording, display
         options = {"dump": False, "machine": args.machine}
         desk = cli.capture(args)
+        desk.panel = self.hwnd
         hands = DesktopHands(desk, cmd=args.cmd, typing_ms=args.typing_ms)
         hands.panel, hands.panel_pid = self.hwnd, self.pid
         out = Path(os.getenv("LIVE_RUN", cli.HERE / ".run")) / f"client-{time.time_ns()}"

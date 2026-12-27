@@ -188,6 +188,32 @@ class InputTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Live client")
 class PanelTests(unittest.TestCase):
+    def test_hit_testing_restored_on_mouse_up_wheel_and_error(self):
+        hands = panel.DesktopHands(Monitor())
+        self.addCleanup(hands.close)
+        hands.panel = 123
+        self.enterContext(patch.object(win, "foreground", return_value=456))
+        self.enterContext(patch.object(win, "cursor_pos", return_value=True))
+        self.enterContext(patch.object(hands, "owns", side_effect=lambda h: h == hands.panel))
+        hit = self.enterContext(patch.object(win, "window_at"))
+        message = self.enterContext(patch("win32gui.SendMessageTimeout"))
+        send = self.enterContext(patch.object(win, "send"))
+        hit.side_effect = [123, 456, 123, 456, 123, 123, 456]
+        hands._button(1, True)
+        self.assertTrue(hands.pass_click)
+        hands._button(1, False)
+        self.assertFalse(hands.pass_click)
+        hands._button(4, True)
+        self.assertFalse(hands.pass_click)
+        with self.assertRaisesRegex(RuntimeError, "under the bar"):
+            hands._button(1, True)
+        self.assertFalse(hands.pass_click)
+        self.assertEqual(send.call_count, 3)
+        hands._button(1, True)  # an ordinary click never changes hit testing
+        hands._button(1, False)
+        self.assertEqual([call.args[:3] for call in message.call_args_list],
+                         [(123, 0x8002, 1), (123, 0x8002, 0)] * 3)
+
     def test_idle_session_does_not_send_a_frame_after_the_answer(self):
         events, sent = queue.SimpleQueue(), []
         desk = Monitor()
@@ -289,6 +315,29 @@ class CaptureTests(unittest.TestCase):
         self.desk.close()
         self.gdi.return_value.close.assert_called_once()
 
+    def test_client_filter_follows_capture_to_gdi_and_closes_once(self):
+        self.desk.panel = 123
+        self.dd.return_value.grab.side_effect = OSError("display not supported")
+        self.gdi.return_value.grab.return_value = np.zeros((736, 1280, 3), np.uint8)
+        with patch.object(win, "WindowFilter") as create:
+            self.desk.look()
+            self.desk.look()
+            create.assert_called_once_with(123, self.desk.box)
+            self.dd.assert_called_once_with(self.desk.box, self.desk.size, create.return_value)
+            self.dd.return_value.close.assert_called_once()
+            self.gdi.return_value.grab.assert_called_with(self.desk.box, create.return_value)
+            self.desk.close()
+            self.desk.close()
+            create.return_value.close.assert_called_once()
+
+    def test_client_never_sends_an_unfiltered_frame_when_filter_fails(self):
+        self.desk.panel = 123
+        with patch.object(win, "WindowFilter", side_effect=OSError("filter unavailable")):
+            with self.assertRaisesRegex(OSError, "filter unavailable"):
+                self.desk.look()
+        self.dd.assert_not_called()
+        self.gdi.assert_not_called()
+
     def test_permission_and_access_loss_abort_the_task(self):
         self.dd.side_effect = PermissionError("denied")
         with self.assertRaises(PermissionError):
@@ -319,6 +368,42 @@ class CaptureTests(unittest.TestCase):
         with patch.object(win.time, "sleep", return_value=None), patch.object(win.time, "perf_counter", return_value=1):
             self.assertTrue((capture.grab(after_action=True) == 3).all())
         self.assertTrue((first == 2).all())
+
+
+@unittest.skipUnless(sys.platform == "win32" and os.getenv("LIVE_TEST_PANEL") == "1",
+                     "requires the visible Live bar on an unlocked Windows desktop")
+class VisiblePanelTests(unittest.TestCase):
+    def test_only_model_capture_excludes_the_bar(self):
+        import win32gui
+
+        win.physical_pixels()
+        panel = win32gui.FindWindow(None, "FlashCUA Live")
+        self.assertTrue(panel and win32gui.IsWindowVisible(panel), "Open FlashCUA first")
+        affinity = win.api("GetWindowDisplayAffinity", win.W.BOOL, win.W.HWND, ctypes.POINTER(win.W.DWORD))
+        value = win.W.DWORD()
+        self.assertTrue(affinity(panel, ctypes.byref(value)))
+        self.assertEqual(value.value, 0, "the panel must remain visible to other captures")
+        # Read just the bar's rectangle. No input, files, network, or server.
+        box = win.window_box(panel)
+        size = (256, 64)
+        with contextlib.ExitStack() as cleanup:
+            exclude = win.WindowFilter(panel, box)
+            cleanup.callback(exclude.close)
+            gdi = win.ScaledCapture(size)
+            cleanup.callback(gdi.close)
+            for backend in ("dxgi", "gdi"):
+                with self.subTest(backend=backend):
+                    if backend == "dxgi":
+                        with contextlib.closing(win.DirectCapture(box, size)) as raw:
+                            before = raw.grab()
+                        with contextlib.closing(win.DirectCapture(box, size, exclude)) as filtered:
+                            after = filtered.grab()
+                    else:
+                        before = np.array(gdi.grab(box))
+                        after = np.array(gdi.grab(box, exclude))
+                    self.assertGreater(np.mean(np.abs(before.astype(int) - after) > 10), .05)
+                    self.assertEqual(win.window_box(panel), box)
+                    self.assertTrue(win32gui.IsWindowVisible(panel))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 job objects")

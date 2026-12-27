@@ -14,12 +14,11 @@ namespace FlashCUA {
     internal sealed class Marks {
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int key);
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int key, int value);
-        [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint mode);
         Window window;
         Canvas canvas;
         public bool Visible { get { return window != null && window.IsVisible; } }
 
-        bool Ensure(double left, double top, double width, double height) {
+        void Ensure(double left, double top, double width, double height) {
             if (window == null) {
                 canvas = new Canvas { Background = Brushes.Transparent };
                 window = new Window {
@@ -29,21 +28,19 @@ namespace FlashCUA {
                 };
                 IntPtr h = new WindowInteropHelper(window).EnsureHandle();
                 SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x080000A0); // NOACTIVATE, TOOLWINDOW, TRANSPARENT
-                if (!SetWindowDisplayAffinity(h, 0x11)) { Close(); return false; }
             }
             var handle = new WindowInteropHelper(window).Handle;
             var transform = HwndSource.FromHwnd(handle).CompositionTarget.TransformFromDevice;
             window.Left = left * transform.M11; window.Top = top * transform.M22;
             window.Width = width * transform.M11; window.Height = height * transform.M22;
             window.Show();
-            return true;
         }
 
         public void Draw(Dictionary<string, object> d) {
             string kind = (string)d["name"];
             if (kind == "clear") { Clear(); return; }
             var b = (IList)d["box"];
-            if (!Ensure((int)b[0], (int)b[1], (int)b[2], (int)b[3])) return;
+            Ensure((int)b[0], (int)b[1], (int)b[2], (int)b[3]);
             var v = (IList)d["points"];
             double x = Convert.ToDouble(v[0]) * window.Width, y = Convert.ToDouble(v[1]) * window.Height;
             FrameworkElement item;

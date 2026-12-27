@@ -56,7 +56,7 @@ def build_capture(directory):
                    cwd=directory, check=True)
     subprocess.run(["cl", "/nologo", "/std:c++17", "/utf-8", "/W4", "/MT", "/EHsc", "/LD", "/O2",
                     "/I.", HERE / "capture.cpp", HERE / "escape.cpp", "/Fe:livecapture.dll",
-                    "dxgi.lib", "d3d11.lib", "user32.lib"],
+                    "dxgi.lib", "d3d11.lib", "user32.lib", "gdi32.lib", "magnification.lib"],
                    cwd=directory, check=True)
 
 

@@ -133,14 +133,41 @@ def virtual_screen():
     return tuple(metrics(i) for i in (76, 77, 78, 79))  # SM_X/Y/CX/CYVIRTUALSCREEN
 
 
+class WindowFilter:
+    """Exclude Live only from the frames sent to the model, on the capture thread."""
+
+    def __init__(self, panel, box):
+        dll = native()
+        handle = C.c_void_p
+        create = api("filter_open", C.c_long, W.HWND, *([C.c_int] * 4), C.POINTER(handle), dll=dll)
+        self.gdi = api("filter_gdi", C.c_long, handle, W.HDC, C.c_int, C.c_int, dll=dll)
+        self.free = api("filter_close", None, handle, dll=dll)
+        self.handle = handle()
+        self.check(create(panel, *box, C.byref(self.handle)))
+
+    @staticmethod
+    def check(hr):
+        if hr < 0:
+            raise OSError(f"Could not capture beneath Live (HRESULT 0x{hr & 0xffffffff:08x})")
+
+    def close(self):
+        if self.handle:
+            self.free(self.handle)
+            self.handle = None
+
+
 class DirectCapture:
     """DXGI Desktop Duplication. The DLL returns packed, downsampled RGB."""
 
-    def __init__(self, box, size):
+    def __init__(self, box, size, window_filter=None):
         dll = native()
         handle = C.c_void_p
         create = api("capture_open", C.c_long, C.c_int, C.c_int, *([W.UINT] * 4), C.POINTER(handle), dll=dll)
-        self.read = api("capture_read", C.c_long, handle, C.c_void_p, C.c_size_t, dll=dll)
+        if window_filter:
+            read = api("capture_read_filtered", C.c_long, handle, C.c_void_p, C.c_size_t, handle, dll=dll)
+            self.read = lambda *args: read(*args, window_filter.handle)
+        else:
+            self.read = api("capture_read", C.c_long, handle, C.c_void_p, C.c_size_t, dll=dll)
         self.free = api("capture_close", None, handle, dll=dll)
         self.size = size
         self.last = None
@@ -232,8 +259,10 @@ class ScaledCapture:
             self.pixels = (C.c_ubyte * (4 * w * h)).from_address(ptr.value)
             self.close = cleanup.pop_all().close
 
-    def grab(self, box):
+    def grab(self, box, window_filter=None):
         self.check(self.stretch(self.dest, 0, 0, *self.size, self.screen, *box, 0x40CC0020))  # SRCCOPY | CAPTUREBLT
+        if window_filter:
+            window_filter.check(window_filter.gdi(window_filter.handle, self.dest, *self.size))
         self.check(self.flush())
         return Image.frombuffer("RGB", self.size, self.pixels, "raw", "BGRX", 0, 1)
 
@@ -247,6 +276,7 @@ class Desk(Screen):
         if len(size) != 2 or any(n <= 0 or n % 32 for n in size):
             raise ValueError("the picture's sides must be positive multiples of 32")
         self.window = window
+        self.panel = self.window_filter = None
         self.virtual = virtual_screen()
         self.capture = None
         self.scaled = None
@@ -293,10 +323,12 @@ class Desk(Screen):
 
     def look(self, after_action=False):
         self.check()
+        if self.panel and self.window_filter is None:
+            self.window_filter = WindowFilter(self.panel, self.box)
         if self.backend != "gdi":
             try:
                 if self.direct is None:
-                    self.direct = DirectCapture(self.box, self.size)
+                    self.direct = DirectCapture(self.box, self.size, self.window_filter)
                 taken = time.perf_counter()
                 pixels = self.direct.grab(after_action)
                 self.backend = "dxgi"
@@ -307,15 +339,17 @@ class Desk(Screen):
                 # permission, stop the run rather than using stale pixels.
                 if self.backend == "dxgi" or isinstance(error, PermissionError):
                     raise
-                self.close()
+                if self.direct is not None:
+                    self.direct.close()
+                    self.direct = None
                 self.fallback = str(error)
                 self.backend = "gdi"
-        if self.size == (self.W, self.H):
+        if self.size == (self.W, self.H) and not self.panel:
             return super().look()
         if self.scaled is None:
             self.scaled = ScaledCapture(self.size)
         taken = time.perf_counter()
-        pixels = np.asarray(self.scaled.grab(self.box))
+        pixels = np.asarray(self.scaled.grab(self.box, self.window_filter))
         self.check()
         return pixels, taken
 
@@ -326,6 +360,9 @@ class Desk(Screen):
         if self.scaled is not None:
             self.scaled.close()
             self.scaled = None
+        if self.window_filter is not None:
+            self.window_filter.close()
+            self.window_filter = None
         if self.capture is not None:
             self.capture.close()
             self.capture = None

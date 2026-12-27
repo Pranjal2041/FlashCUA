@@ -13,6 +13,7 @@
 
 using Microsoft::WRL::ComPtr;
 #define TRY(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
+#include "window_filter.h"
 
 namespace {
 struct Dimensions {
@@ -120,7 +121,7 @@ struct Capture {
         return S_OK;
     }
 
-    HRESULT read(void* pixels, size_t length) {
+    HRESULT read(void* pixels, size_t length, WindowFilter* filter = nullptr) {
         if (!pixels || bytes != length) return E_INVALIDARG;
         // Release just before reacquisition so DXGI can coalesce updates.
         if (held) {
@@ -151,6 +152,14 @@ struct Capture {
         if (desc.Width < box.right || desc.Height < box.bottom || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
             return DXGI_ERROR_UNSUPPORTED;
         ctx->CopySubresourceRegion(input.Get(), 0, 0, 0, 0, desktop.Get(), 0, &box);
+        if (filter) {
+            filter->context = ctx.Get();
+            filter->texture = input.Get();
+            HRESULT hr = filter->refresh();
+            filter->context = nullptr;
+            filter->texture = nullptr;
+            TRY(hr);
+        }
         ctx->CSSetShaderResources(0, 1, source.GetAddressOf());
         ctx->Dispatch(size.out_width / 32, size.out_height / 8, 1);
         ID3D11ShaderResourceView* none = nullptr;
@@ -179,6 +188,11 @@ extern "C" __declspec(dllexport) HRESULT capture_open(int x, int y, UINT w, UINT
 
 extern "C" __declspec(dllexport) HRESULT capture_read(Capture* self, void* pixels, size_t length) {
     return self ? self->read(pixels, length) : E_INVALIDARG;
+}
+
+extern "C" __declspec(dllexport) HRESULT capture_read_filtered(Capture* self, void* pixels,
+                                                            size_t length, WindowFilter* filter) {
+    return self && filter ? self->read(pixels, length, filter) : E_INVALIDARG;
 }
 
 extern "C" __declspec(dllexport) void capture_close(Capture* self) {
