@@ -8,19 +8,32 @@
   </p>
   <p>
     <a href="https://cmu-l3.github.io/blog/2026/flashcua/"><img src="https://img.shields.io/badge/Blog-C84124?style=for-the-badge" alt="Blog"></a>
-    <a href="https://cmu-l3.github.io/blog/2026/flashcua/#hero-comparison"><img src="https://img.shields.io/badge/Demos-2563EB?style=for-the-badge" alt="Demos"></a>
+    <a href="#demos"><img src="https://img.shields.io/badge/Demos-2563EB?style=for-the-badge" alt="Demos"></a>
     <a href="#quickstart"><img src="https://img.shields.io/badge/Quickstart-0F766E?style=for-the-badge" alt="Quickstart"></a>
     <a href="live/README.md"><img src="https://img.shields.io/badge/Docs-414856?style=for-the-badge" alt="Live guide"></a>
   </p>
 </div>
 
-Give FlashCUA a typed or spoken instruction. A vision-language model reads your screen and streams clicks and keystrokes back to your desktop. With **Qwen4-35B-A3B on a single B300** and no additional training, we measured [**~100 ms from screen capture to action**](https://cmu-l3.github.io/blog/2026/flashcua/#overview) on short turns.
+Give FlashCUA a typed or spoken instruction. A vision-language model reads your screen and streams clicks and keystrokes back to your desktop.
 
-[![FlashCUA and Skydive playing Human Benchmark Aim Trainer side by side at normal speed](docs/aim-trainer.gif)](https://cmu-l3.github.io/blog/2026/flashcua/#qual-aim)
+On Click Grid, the [time from screen capture to click](https://cmu-l3.github.io/blog/2026/flashcua/#results-models) was **~100&nbsp;ms** with **Qwen4-35B-A3B** on one B300 and **~114&nbsp;ms** with **DeepSeek-V4.1-Flash-1214** on four B300s. We used both models without additional training.
 
-**Aim Trainer at 1× speed.** Across 30 targets, FlashCUA averaged **219 ms per target** with Qwen4, compared with **504 ms** for Skydive. The next target appears only after a hit, so the [game clock](https://cmu-l3.github.io/blog/2026/flashcua/#results-reaction) also includes the wait for the browser to draw it and the client to capture it.
+## Demos
 
-**More demos** &nbsp; [Search Google Flights](https://cmu-l3.github.io/blog/2026/flashcua/#qual-flights) · [Write a 2,000-word story in 15.2 seconds](https://cmu-l3.github.io/blog/2026/flashcua/#qual-story)
+Watch FlashCUA and Skydive side by side.
+
+<table>
+  <tr>
+    <td align="center" width="33%"><a href="https://cmu-l3.github.io/blog/2026/flashcua/#qual-flights"><img src="docs/demos/flights.jpg" width="300" alt="Find a flight from Pittsburgh to New York"><br><strong>▶ Google Flights</strong></a><br><sub>Qwen4</sub></td>
+    <td align="center" width="33%"><a href="https://cmu-l3.github.io/blog/2026/flashcua/#qual-robot"><img src="docs/demos/robot.jpg" width="300" alt="Use a pair of robot arms to pick up a cup"><br><strong>▶ Real Robot</strong></a><br><sub>DeepSeek</sub></td>
+    <td align="center" width="33%"><a href="https://cmu-l3.github.io/blog/2026/flashcua/#qual-mona-lisa"><img src="docs/demos/mona-lisa.jpg" width="300" alt="Paint the Mona Lisa from a reference"><br><strong>▶ Paint Mona Lisa</strong></a><br><sub>DeepSeek</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><a href="https://cmu-l3.github.io/blog/2026/flashcua/#qual-doom"><img src="docs/demos/doom.jpg" width="300" alt="Play DOOM in real time"><br><strong>▶ Play DOOM</strong></a><br><sub>DeepSeek</sub></td>
+    <td align="center" width="33%"><a href="https://cmu-l3.github.io/blog/2026/flashcua/#qual-aim"><img src="docs/demos/aim.jpg" width="300" alt="Click 30 targets in Human Benchmark Aim Trainer"><br><strong>▶ Aim Trainer</strong></a><br><sub>Qwen4</sub></td>
+    <td align="center" width="33%"><a href="https://cmu-l3.github.io/blog/2026/flashcua/#qual-story"><img src="docs/demos/story.jpg" width="300" alt="Write a 2,000-word story in Google Docs"><br><strong>▶ Write a Story</strong></a><br><sub>Qwen4</sub></td>
+  </tr>
+</table>
 
 ## Quickstart
 
@@ -86,16 +99,20 @@ Read the [engineering walkthrough](https://cmu-l3.github.io/blog/2026/flashcua/#
 
 ## Models and results
 
+[![FlashCUA and Skydive playing Human Benchmark Aim Trainer side by side at normal speed](docs/aim-trainer.gif)](https://cmu-l3.github.io/blog/2026/flashcua/#qual-aim)
+
+**Aim Trainer at 1× speed.** Across 30 targets, FlashCUA averaged **219 ms per target** with Qwen4, compared with **504 ms** for Skydive. The next target appears only after a hit, so the [game clock](https://cmu-l3.github.io/blog/2026/flashcua/#results-reaction) also includes the wait for the browser to draw it and the client to capture it.
+
 Each [Aim Trainer time](https://cmu-l3.github.io/blog/2026/flashcua/#results-reaction) is an average over 30 targets. Use `LIVE_MODEL` to select a [serving profile](live/README.md#profiles).
 
 | Model | Time per target | `LIVE_MODEL` | GPUs per worker |
 | --- | ---: | --- | --- |
 | [Qwen4-35B-A3B](q4/) | **219&nbsp;ms** | `qwen4` | 1 × B300 or B200 |
+| [DeepSeek-V4.1-Flash-1214](deepseek/) | 225&nbsp;ms | `deepseek` | 4 × B300 by default |
 | [Inkling 2 Small](inkling/) | 235&nbsp;ms | `inkling` | 2 × B300 |
-| [DeepSeek-V4.1-Flash-1214](deepseek/) | 352&nbsp;ms | `deepseek` | 4 × B300 by default |
 | [Muse Glimmer 1.5 30B](glimmer/) | 383&nbsp;ms | `glimmer` | 1 × B300 |
 
-On some tasks, Inkling and DeepSeek place clicks [about 40 pixels above or below the target](https://cmu-l3.github.io/blog/2026/flashcua/#limitations). The quickstart tests coordinate mapping with fixed replies. It cannot measure how accurately a model picks a target.
+Inkling can place clicks [about 40 pixels above or below the target](https://cmu-l3.github.io/blog/2026/flashcua/#limitations). The quickstart tests coordinate mapping with fixed replies. It cannot measure how accurately a model picks a target.
 
 ## Citation
 
