@@ -80,6 +80,10 @@ For the floating **Live** panel, follow the [macOS build and connection instruct
 
 When finished, run `live/serve.sh stop`. The server runs detached and can keep billing after you close the terminal.
 
+### Run Qwen4 on Reactor
+
+[BlueDiver](https://github.com/reactor-team/reactor-cookbook/tree/main/examples/bluediver) runs this repository's Qwen4 engine on [Reactor Serve](https://www.reactor.inc/product/serve) with one B200, with its own Python and macOS clients. It fetches the weights for you. Serve is in early access, so you need to [request access](https://www.reactor.inc/product/serve#access) first. The GPU is billed while it is on. Follow the [deployment guide](https://github.com/reactor-team/reactor-cookbook/blob/main/examples/bluediver/DEPLOY.md).
+
 ### Run Qwen4 on your own GPU
 
 [live/local.sh](live/local.sh) runs the live server on a Linux machine with its own GPU, without Modal or vLLM. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server, which must be built from a fork for now. It has been tested on one RTX 5090. [Setup and differences](live/README.md#run-locally-with-ninfer).
