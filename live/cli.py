@@ -61,6 +61,7 @@ class Run:
         self.t0 = time.perf_counter(); self.wall0 = time.time(); self.ev = open(out / "events.jsonl", "w"); self.evl = threading.Lock()
         self.acts, self.order, self.acted, self.units = {}, 1, 0, None; self.over = threading.Event(); self.result = None; self.resync = False
         self.saver = ThreadPoolExecutor(2); self.rtt, self.stats = None, dict(frames=0, changed=0, bytes=0, skipped=0, steps=0, errors=0)
+        self.saved = []
         self.settle, self.drawn = 0.0, 0.0                                     # settle: s that the server wants between an action and the next picture; drawn: when that is over
         self.kick = threading.Event(); self.on_end = None                     # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
         self.state = threading.Lock()
@@ -222,8 +223,9 @@ class Run:
                 self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
                 self.stats["frames"] += 1; self.stats["bytes"] += len(payload)
                 self.log("frame", n=n, taken=round(tc, 2), bytes=len(payload), changed=round(share, 4), whole=b == wire.NONE, acted=acted, pointer=[x, y])
-                if share > 0 and self.a.frames != "none": self.stats["changed"] += 1; self.saver.submit(self.save, n, cur)
-                elif self.a.frames == "all": self.saver.submit(self.save, n, cur)
+                if share > 0: self.stats["changed"] += 1
+                if self.a.frames == "all" or (share > 0 and self.a.frames == "changed"):
+                    self.saver.submit(self.save, n, cur)
                 prev, base, n = cur, n, n + 1
                 if n % 20 == 0: self.link.send(wire.CTRL, wire.ctrl(ping=self.ms()))
                 if not said: said = True; self.link.send(wire.SAY, wire.say(self.ms(), self.task)); self.log("say", text=self.task)
@@ -232,7 +234,11 @@ class Run:
 
     def save(self, n, pixels):
         from PIL import Image
-        Image.fromarray(pixels).save(self.out / "frames" / f"{n:06d}.jpg", quality=82)
+        try:
+            Image.fromarray(pixels).save(self.out / "frames" / f"{n:06d}.jpg", quality=82)
+            self.saved.append(n)
+        except Exception as error:
+            self.log("save", n=n, error=repr(error))
 
     def close(self):
         self.over.set()
@@ -246,22 +252,27 @@ class Run:
             worker.join()
         if hasattr(self, "link"):
             self.link.close()
+        final_saved = False
         if self.a.frames != "none" and self.stats["frames"] and self.result and self.result["status"] in ENDINGS:
             time.sleep(.3)
             try:
                 g = self.desk.grab()
-                if g is not None: g.save(self.out / "final.png")
+                if g is not None:
+                    g.save(self.out / "final.png")
+                    final_saved = True
             except Exception as e: self.log("final", error=repr(e))
         self.saver.shutdown(wait=True); self.ev.close()
         r = dict(task=self.task, **(self.result or dict(status="?")), seconds=round(self.ms() / 1e3, 2), started=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.wall0)),
                  rtt=self.rtt, units=self.units, screen=[self.desk.W, self.desk.H], size=list(self.desk.size), **self.stats, dir=str(self.out))
-        (self.out / "run.json").write_text(json.dumps(r, indent=1)); report(self.out, r); return r
+        r.update(recording=self.a.frames, saved=len(self.saved), final_saved=final_saved)
+        (self.out / "run.json").write_text(json.dumps(r, indent=1)); report(self.out, r, self.saved); return r
 
 
 # ---- the page of a run
-def report(out, r):
+def report(out, r, frames):
     ev = [json.loads(l) for l in (out / "events.jsonl").read_text().splitlines() if l.strip()]
-    frames = sorted(int(p.stem) for p in (out / "frames").glob("*.jpg")); taken = {e["n"]: e["taken"] for e in ev if e["kind"] == "frame"}
+    # A reused --out can contain pictures from an entirely different task.
+    taken = {e["n"]: e["taken"] for e in ev if e["kind"] == "frame"}
     turns = {e.get("n"): e for e in ev if e["kind"] == "turn"}; steps = {}; carried = {e["act"]: e["done"] for e in ev if e["kind"] == "carried"}
     errors = {}
     for e in ev:
@@ -292,7 +303,7 @@ def report(out, r):
         rows.append(f"<tr class='{'q' if quiet else ''}'><td>{n}</td><td>{((tf or 0) - said) / 1e3:.2f}</td><td>{shot(f, n)}</td><td>{th}<pre>{html.escape(e['text'])}</pre>"
                     + "".join(f"<div class=err>{html.escape(x)}</div>" for x in errors.get(n, [])) + f"</td><td class=st>{st}</td><td>{lat}</td><td>{done}</td><td>{tk}</td></tr>")
     ok = r.get("status") == "done"
-    final = '<a href=final.png>final screen</a> · ' if (out / "final.png").exists() else ""
+    final = '<a href=final.png>final screen</a> · ' if r["final_saved"] else ""
     (out / "index.html").write_text(f"""<!doctype html><meta charset=utf-8><title>{html.escape(r.get('task', '')[:80])}</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{{font:13px system-ui;margin:20px;background:#111;color:#ddd}} label{{display:inline-flex;align-items:center;white-space:nowrap;gap:3px}} pre,.st{{overflow-wrap:anywhere}} h1{{font-size:17px}} table{{border-collapse:collapse;width:100%}} td,th{{border-bottom:1px solid #333;padding:6px;vertical-align:top;text-align:left}}
 img{{width:320px;border-radius:4px;display:block}} .s{{position:relative;display:inline-block}} .m{{position:absolute;width:12px;height:12px;transform:translate(-50%,-50%);border:2px solid #f33;border-radius:50%;box-shadow:0 0 0 1px #fff}} pre{{white-space:pre-wrap;margin:0;font:12px ui-monospace}} .q{{opacity:.45}} .err{{color:#f80}} .st{{font:11px ui-monospace;color:#9a9}}

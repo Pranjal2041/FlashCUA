@@ -72,7 +72,7 @@ class FormHands(win.Hands):
             return super().perform(step)
         if step[0] == "event":
             _, name, a, held = step
-            if name in ("noop", "done", "answer", "fail"):
+            if name in ("noop", "done", "answer", "fail") and not held:
                 return super().perform(step)
             if name == "click" and not held and len(a) == 2:
                 x, y = self.point(a, 0)

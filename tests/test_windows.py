@@ -6,11 +6,14 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 if sys.platform == "win32":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "live"))
+    import cli
+    import demo
     import win32desk as win
     import windows
 
@@ -111,6 +114,60 @@ class InputTests(unittest.TestCase):
             self.assertTrue(self.hands.drop().wait(1))
         self.assertEqual([str(e) for e in self.errors], ["lost focus"])
         self.assertEqual([(e.key.vk, e.key.flags) for e in self.events], [(18, 0), (18, 2)])
+
+    def test_demo_restricts_input_to_the_form(self):
+        desk = Monitor()
+        desk.window = None
+        hands = demo.FormHands(desk, typing_ms=0)
+        self.addCleanup(hands.close)
+        hands.units = 1279, 735
+        with self.assertRaisesRegex(RuntimeError, "own window"):
+            hands.perform(("text", "never"))
+        desk.window = 1
+        for step in [
+                ("event", "click", ["10", "10"], []),
+                ("event", "click", ["640", "350"], ["ctrl"]),
+                ("event", "done", [], ["win"]),
+                ("event", "key", ["alt", "f4"], []),
+                ("event", "keydown", ["win"], []),
+                ("text", "line\nbreak"), ("text", "a" * 65)]:
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                hands.perform(step)
+        self.assertFalse(self.events)
+        hands.perform(("event", "click", ["640", "350"], []))
+        self.assertEqual([e.mouse.flags for e in self.events], [0xc001, 2, 4])
+
+    def test_stop_key_is_required(self):
+        with patch.object(win, "register_hotkey", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "cannot reserve"):
+                with win.stop_key(self.fail):
+                    self.fail("cannot start a task without its emergency stop")
+
+    def test_display_change_invalidates_capture(self):
+        m = dict(left=0, top=0, width=1920, height=1080, is_primary=True)
+        with patch.object(win, "monitors", return_value=[m]):
+            with self.assertRaises(ValueError):
+                win.Desk("2")
+            desk = win.Desk()
+        with patch.object(win, "virtual_screen", return_value=(0, 0, 800, 600)):
+            with self.assertRaisesRegex(RuntimeError, "display configuration"):
+                desk.look()
+
+    def test_report_does_not_link_stale_screenshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            desk = Monitor()
+            desk.size = 1280, 736
+            run = cli.Run(SimpleNamespace(frames="none"), "test", out, desk, None)
+            (out / "frames/000000.jpg").touch()
+            (out / "final.png").touch()
+            run.log("frame", n=0, taken=0)
+            run.log("act", act=1, frame=0, text="«done!»", first=100, last=120)
+            run.finish("done")
+            self.assertEqual(run.close()["saved"], 0)
+            page = (out / "index.html").read_text(encoding="utf-8")
+            self.assertNotIn("final.png", page)
+            self.assertNotIn("000000.jpg", page)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 job objects")
