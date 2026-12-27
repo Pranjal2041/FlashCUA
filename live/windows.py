@@ -55,7 +55,8 @@ def build_capture(directory):
                     "/Fh", "capture_shader.h", "/Vn", "capture_shader", HERE / "capture.hlsl"],
                    cwd=directory, check=True)
     subprocess.run(["cl", "/nologo", "/std:c++17", "/utf-8", "/W4", "/MT", "/EHsc", "/LD", "/O2",
-                    "/I.", HERE / "capture.cpp", "/Fe:livecapture.dll", "dxgi.lib", "d3d11.lib"],
+                    "/I.", HERE / "capture.cpp", HERE / "escape.cpp", "/Fe:livecapture.dll",
+                    "dxgi.lib", "d3d11.lib", "user32.lib"],
                    cwd=directory, check=True)
 
 

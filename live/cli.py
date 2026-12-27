@@ -402,7 +402,9 @@ def url(out):
 
 
 def cmd_run(a):
-    if WINDOWS: print("Live controls this desktop. Press Ctrl+Alt+F10 to stop.", flush=True)
+    if WINDOWS:
+        from win32desk import STOP_KEY
+        print(f"Live controls this desktop. Press {STOP_KEY} to stop.", flush=True)
     options, desk, hands = setup_env(a); out = Path(a.out) if a.out else ROOT / "site/cli" / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug(a.task)}"
     try:
         r = one(a, a.task, out, desk, hands, options, a.timeout, endpoint(a))

@@ -2,7 +2,7 @@
 
 Without --relay only inference is scripted. With --relay a running Live server has
 to read the screen, focus the field, type the requested value and submit it,
-or click a sequence of blue squares with --grid N. Press Ctrl+Alt+F10 to stop.
+or click a sequence of blue squares with --grid N. Press Esc to stop.
 """
 import argparse
 import asyncio
@@ -27,7 +27,7 @@ if sys.platform == "win32":
     from demo import BLUE, H, W, FormHands, instruction, target
 
 
-def test_stop(desk, received):
+def test_stop(desk, received, model_escape):
     """Drag, wheel, then stop a real held button on the form's blank margin."""
     import win32desk as win
 
@@ -39,8 +39,16 @@ def test_stop(desk, received):
     def stop():
         hands.drop()
         stopped.set()
+
+    def press_escape():
+        desk.check()
+        win.send(*(win.Input(kind=1, key=win.Keyboard(27, 0, flags)) for flags in (0, 2)))
+
     try:
         with win.stop_key(stop):
+            hands.run(("event", "key", ["escape"], []), lambda _: None)
+            assert model_escape.wait(2) and not stopped.is_set(), "the app did not receive Live's own Escape"
+            model_escape.clear()
             for name, args in [("drag", ["100", "140", "140", "180"]),
                                ("scroll", ["-1", "140", "180"]), ("mousedown", ["100", "140"])]:
                 hands.run(("event", name, args, []), lambda _: None)
@@ -49,16 +57,16 @@ def test_stop(desk, received):
             desk.check()
             desk.check_pointer()
             assert win.user.GetAsyncKeyState(1) & 0x8000
-            # Only send our registered chord, as a single batch. Do not queue
-            # it on the worker it interrupts.
-            chord = (17, 18, 121)
-            win.send(*(win.Input(kind=1, key=win.Keyboard(k, 0, flags))
-                       for keys, flags in ((chord, 0), (reversed(chord), 2)) for k in keys))
-            assert stopped.wait(2), "global stop chord did not fire"
+            # Send an untagged Escape independently of the worker being stopped.
+            press_escape()
+            assert stopped.wait(2), "Esc did not stop Live"
             assert hands.drop().wait(2) and not hands.down and not errors, errors
-            assert not any(win.user.GetAsyncKeyState(k) & 0x8000 for k in (*chord, 1))
+            assert not any(win.user.GetAsyncKeyState(k) & 0x8000 for k in (27, 1))
             assert "drag" in received and "wheel" in received, received
-            print(f"Verified drag, scroll and {win.STOP_KEY} releasing a held mouse button.")
+            assert not model_escape.wait(.05), "the stop key also reached the app"
+        press_escape()
+        assert model_escape.wait(2), "Escape did not return to normal after the task"
+        print(f"Verified drag, scroll, {win.STOP_KEY} releasing a held mouse button and normal app Escape.")
     finally:
         hands.close()
 
@@ -117,6 +125,8 @@ def check(root, args):
         task = instruction(value)
         passed = target(root, value, fullscreen=args.fullscreen)
     received = set()
+    model_escape = threading.Event()
+    root.bind("<Escape>", lambda _: model_escape.set())
     root.bind("<B1-Motion>", lambda _: received.add("drag"))
     root.bind("<MouseWheel>", lambda _: received.add("wheel"))
     hwnd = win.ancestor(root.winfo_id(), 2)
@@ -152,7 +162,7 @@ def check(root, args):
             if grid:
                 grid.active = True
             elif not args.relay:
-                test_stop(desk, received)
+                test_stop(desk, received, model_escape)
             hands = GridHands(desk) if grid else FormHands(desk)
             options = {"dump": False, "machine": "a Windows computer", "sizes": [[W, H]]}
             try:

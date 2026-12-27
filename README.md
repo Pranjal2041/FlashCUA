@@ -94,7 +94,7 @@ python live/windows.py test --gpu --fullscreen
 python live/windows.py app
 ```
 
-**Run task** can control the selected screen. Use **Try demo** for a restricted form or press **Ctrl+Alt+F10** to interrupt. See the [Windows guide](live/WINDOWS.md) for packaging, using an existing Live server and measuring capture-to-click latency.
+**Run task** can control the selected screen. Use **Try demo** for a restricted form. Press **Esc** once to stop a task, even from another app. See the [Windows guide](live/WINDOWS.md) for packaging, using an existing Live server and measuring capture-to-click latency.
 
 [live/local.sh](live/local.sh) runs the live server on a Linux machine with its own GPU, without Modal or vLLM. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server, which must be built from a fork for now. It has been tested on one RTX 5090. [Setup and differences](live/README.md#run-locally-with-ninfer).
 

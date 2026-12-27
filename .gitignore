@@ -65,6 +65,7 @@ __pycache__/
 /live/*
 !/live/*.py
 !/live/capture.cpp
+!/live/escape.cpp
 !/live/capture.hlsl
 !/live/*.sh
 !/live/*.md

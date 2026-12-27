@@ -4,6 +4,7 @@ import ctypes as C
 from ctypes import wintypes as W
 import os
 from pathlib import Path
+import secrets
 import struct
 import threading
 import time
@@ -57,11 +58,13 @@ window_thread = api("GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWO
 layout = api("GetKeyboardLayout", W.HANDLE, W.DWORD)
 scan = api("VkKeyScanExW", C.c_short, W.WCHAR, W.HANDLE)
 set_dpi = api("SetThreadDpiAwarenessContext", W.HANDLE, W.HANDLE)
-register_hotkey = api("RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
-unregister_hotkey = api("UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
-peek_message = api("PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT)
+STOP_KEY = "Esc"
+MODEL_ESCAPE = secrets.randbits(32) or 1
 
-STOP_KEY = "Ctrl+Alt+F10"
+
+def native():
+    from cli import library
+    return C.WinDLL(str(Path(library()).resolve().with_name("livecapture.dll")))
 
 
 def physical_pixels():
@@ -73,34 +76,43 @@ def physical_pixels():
 
 @contextlib.contextmanager
 def stop_key(stop):
-    """A system-wide stop chord during control only. No keyboard hook or key logging."""
-    ready, closed, errors = threading.Event(), threading.Event(), []
+    """Consume the user's Escape during control, including while modifiers are held."""
+    import win32event
+
+    try:
+        wait = api("wait_for_escape", C.c_long, W.HANDLE, W.HANDLE, C.c_size_t, dll=native())
+    except (AttributeError, OSError) as error:
+        raise RuntimeError("Missing Esc support. Run python live/windows.py setup again.") from error
+    ready, closed = (win32event.CreateEvent(None, True, False, None) for _ in range(2))
+    errors = []
 
     def listen():
-        if not register_hotkey(None, 1, 0x4003, 0x79):  # NOREPEAT | CTRL | ALT, F10
-            errors.append(C.get_last_error())
-            ready.set()
-            return
         try:
-            ready.set()
-            message = W.MSG()
-            while not closed.wait(.015):
-                if peek_message(C.byref(message), None, 0x0312, 0x0312, 1):  # WM_HOTKEY, PM_REMOVE
-                    stop()
-                    return
+            result = wait(int(ready), int(closed), MODEL_ESCAPE)
+            if result < 0:
+                raise C.WinError(result)
+        except Exception as error:
+            errors.append(error)
+            if win32event.WaitForSingleObject(ready, 0) == win32event.WAIT_OBJECT_0:
+                stop()  # do not continue a task if the stop control fails
+        else:
+            if result == 1:
+                stop()
         finally:
-            unregister_hotkey(None, 1)
+            win32event.SetEvent(ready)
 
     thread = threading.Thread(target=listen, name="stop-key", daemon=True)
     thread.start()
     try:
-        ready.wait()
+        win32event.WaitForSingleObject(ready, win32event.INFINITE)
         if errors:
-            raise RuntimeError(f"cannot reserve {STOP_KEY} to stop Live (Windows error {errors[0]})")
+            raise RuntimeError(f"cannot reserve {STOP_KEY} to stop Live ({errors[0]})")
         yield
     finally:
-        closed.set()
+        win32event.SetEvent(closed)
         thread.join()
+        ready.Close()
+        closed.Close()
 
 
 def monitors():
@@ -125,8 +137,7 @@ class DirectCapture:
     """DXGI Desktop Duplication. The DLL returns packed, downsampled RGB."""
 
     def __init__(self, box, size):
-        from cli import library
-        dll = C.WinDLL(str(Path(library()).resolve().with_name("livecapture.dll")))
+        dll = native()
         handle = C.c_void_p
         create = api("capture_open", C.c_long, C.c_int, C.c_int, *([W.UINT] * 4), C.POINTER(handle), dll=dll)
         self.read = api("capture_read", C.c_long, handle, C.c_void_p, C.c_size_t, dll=dll)
@@ -419,7 +430,8 @@ class Hands(Actions):
         # Dedicated navigation keys, Win and keypad Enter are extended keys.
         extended = 33 <= code <= 40 or code in (45, 46, 91, 0x10D)
         flags = int(extended) | (0 if down else 2)
-        self._press_input(("key", code), Input(kind=1, key=Keyboard(code & 255, 0, flags)), down)
+        tag = MODEL_ESCAPE if code == 27 else 0
+        self._press_input(("key", code), Input(kind=1, key=Keyboard(code & 255, 0, flags, 0, tag)), down)
 
     def _move(self, p):
         self._guard()

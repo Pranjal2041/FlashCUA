@@ -2,7 +2,9 @@
 
 Use the desktop panel or CLI with a trusted Live server, or run the whole Qwen4 stack locally on an RTX 3090. The Windows client takes typed instructions. Local inference uses native Windows processes and requires neither WSL nor a cloud account.
 
-**Start with Try demo.** It opens a test form, restricts the actions the model can take, and checks whether the form actually accepted the code. **Run task** gives the model control of the real desktop. Keep the task supervised. Press **Ctrl+Alt+F10** at any time during control to interrupt the task, cancel queued actions and release held keys and mouse buttons. Live refuses to start control if it cannot register the shortcut.
+**Start with Try demo.** It opens a test form, restricts the actions the model can take, and checks whether the form actually accepted the code. **Run task** gives the model control of the real desktop. Keep the task supervised.
+
+**Press Esc once to stop a task**, even from another app. This cancels queued actions and releases held keys and mouse buttons. While a task runs, Live consumes your Esc press and lets the model send Escape to the app. Esc works normally when idle. Live refuses to start control if it cannot enable the stop key.
 
 ## Build from source
 
@@ -15,7 +17,7 @@ python live/windows.py setup
 python live/windows.py test
 ```
 
-[Setup](windows.py) installs the [client dependencies](../tools/requirements-ninfer.txt) in `.venv`, builds the [Rust QUIC transport](net/) with Cargo's lockfile, and compiles the [capture DLL](capture.cpp) and [shader](capture.hlsl). The scripted test uses a real window, real capture, loopback transport and Windows input. It exercises drag, scroll, the stop shortcut, a Ctrl+A replacement, Unicode text and submission. Leave the window uncovered and avoid using the keyboard and mouse while it runs. The test needs an unlocked interactive desktop with space for a 1280×736 window. Use `--fullscreen` to fill the primary display.
+[Setup](windows.py) installs the [client dependencies](../tools/requirements-ninfer.txt) in `.venv`, builds the [Rust QUIC transport](net/) with Cargo's lockfile, and compiles the [capture code](capture.cpp), [shader](capture.hlsl) and [Esc control](escape.cpp) into `livecapture.dll`. The scripted test uses a real window, real capture, loopback transport and Windows input. It exercises drag, scroll, stopping with Esc, sending Escape to the app, a Ctrl+A replacement, Unicode text and submission. Leave the window uncovered and avoid using the keyboard and mouse while it runs. The test needs an unlocked interactive desktop with space for a 1280×736 window. Use `--fullscreen` to fill the primary display.
 
 ### Local RTX 3090 server
 
@@ -35,7 +37,7 @@ The model command fetches the [Qwen4-35B-A3B UD-IQ4_XS model](https://huggingfac
 ## Use the panel
 
 - Wait for the local server address and **Run task** to appear. **Try demo** runs the restricted form with the connected model.
-- Select a screen, type a task and press Enter. Shift+Enter adds a line. The panel minimizes while working. A click-through overlay shows status and annotations. Restore the panel to use **Stop**, or use **Ctrl+Alt+F10** from another window.
+- Select a screen, type a task and press Enter. Shift+Enter adds a line. The panel minimizes while working. A click-through overlay shows status and annotations. Press **Esc** or restore the panel and click **Stop**.
 - Live sends the selected screen at 1280×736. The monitor selector limits capture and maps mouse coordinates. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
 - **View report** opens local timings and actions. **Save screenshots** is off by default. The panel and server still log task text, model responses and actions. These can contain private data.
 - Closing the local app stops only its own Live and NInfer child processes. The launcher assigns each child to a kill-on-close Windows job before it starts.

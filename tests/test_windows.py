@@ -141,10 +141,18 @@ class InputTests(unittest.TestCase):
         self.assertEqual([e.mouse.flags for e in self.events], [0xc001, 2, 4])
 
     def test_stop_key_is_required(self):
-        with patch.object(win, "register_hotkey", return_value=False):
+        with patch.object(win, "native"), patch.object(win, "api") as api:
+            api.return_value.return_value = -2147024891  # E_ACCESSDENIED
             with self.assertRaisesRegex(RuntimeError, "cannot reserve"):
                 with win.stop_key(self.fail):
                     self.fail("cannot start a task without its emergency stop")
+
+    def test_model_escape_is_distinct_from_user_stop(self):
+        self.execute(("event", "key", ["esc"], []), ("event", "key", ["tab"], []))
+        self.assertEqual(win.STOP_KEY, "Esc")
+        self.assertNotEqual(win.MODEL_ESCAPE, 0)
+        self.assertEqual([(e.key.vk, e.key.extra) for e in self.events],
+                         [(27, win.MODEL_ESCAPE), (27, win.MODEL_ESCAPE), (9, 0), (9, 0)])
 
     def test_display_change_invalidates_capture(self):
         m = dict(left=0, top=0, width=1920, height=1080, is_primary=True)
