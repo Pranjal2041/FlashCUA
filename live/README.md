@@ -1,8 +1,10 @@
 # Live computer use
 
-Live has a small Swift panel on macOS and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
+Live has a Swift panel on macOS, a [Windows panel and CLI](WINDOWS.md) and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
 
 ## Profiles
+
+The table describes the Modal profiles. Local Qwen4 uses [ninfer on Linux](#run-locally-with-ninfer) or a [native Windows build on the RTX 3090](WINDOWS.md).
 
 | `LIVE_MODEL` | Hardware for each candidate | Default warm-up frames | Action coordinates | Speculative decoding |
 | --- | --- | --- | --- | --- |
@@ -82,6 +84,10 @@ The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for
 
 ## Run locally with ninfer
 
+For Windows, follow the [Windows build and run instructions](WINDOWS.md). The Windows launcher builds the SM 8.6 server with FlashCUA's serialized route and starts both services. It uses Windows named memory mappings for screenshots.
+
+### Linux server
+
 [local.sh](local.sh) runs the live server on a Linux machine with its own GPU. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server that you start yourself. The script never starts, stops or reconfigures it. Input is typed text, without speech recognition.
 
 Build ninfer from the branch `flashcua-live` of a fork (`git clone -b flashcua-live https://github.com/enie123/ninfer.git`). The branch adds the route `/v1/chat/serialized`, which upstream ninfer does not have. Run ninfer on the same machine and as the same user as `local.sh`, and not in a container, because screenshots reach it through shared memory.
@@ -105,6 +111,10 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 - **Nothing is prepared ahead.** ninfer keeps its state at marks in the prompt. While idle, a changing screen is read at most twice a second.
 
 ## Clients
+
+### Windows
+
+Run `python live/windows.py setup` and then `python live/windows.py panel --relay HOST:PORT` with the server's `LIVE_KEY` for a trusted remote session. For local inference use the [Windows guide](WINDOWS.md). The panel uses typed instructions, physical monitor coordinates and a global **Ctrl+Alt+F10** stop key. Screenshot recording is off by default in the panel. The CLI records changed frames by default, configurable with `--frames none`.
 
 ### macOS
 

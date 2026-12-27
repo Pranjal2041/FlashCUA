@@ -5,6 +5,13 @@ vLLM (https://github.com/vllm-project/vllm)
 Copyright contributors to the vLLM project
 FlashCUA includes patches to vLLM, licensed under the Apache License, Version 2.0.
 
+NInfer (https://github.com/Neroued/ninfer)
+NInfer-all (https://github.com/iamwavecut/ninfer-all)
+Copyright contributors to the NInfer and NInfer-all projects
+FlashCUA includes a Windows patch for NInfer-all and implements the serialized
+prompt protocol of https://github.com/enie123/ninfer/tree/flashcua-live.
+The upstream source and forks are licensed under the Apache License, Version 2.0.
+
 PEAR (https://github.com/mit-han-lab/pear)
 Copyright contributors to the PEAR project
 See pear_run/pear/LICENSE and pear_run/pear/NOTICE for PEAR and its dependencies.

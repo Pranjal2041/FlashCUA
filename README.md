@@ -37,6 +37,8 @@ Watch FlashCUA and Skydive side by side.
 
 ## Quickstart
 
+On **Windows 11**, start with the [native Windows client](live/WINDOWS.md). It includes a desktop panel, a CLI and a source build of NInfer for the RTX 3090. The Linux quickstart below uses a private X11 desktop.
+
 ### Build and check the source
 
 Try a click on a private virtual desktop. This uses the real client, transport and session loop with scripted model replies. You can run it without a GPU, weights or cloud credentials.
@@ -81,6 +83,18 @@ For the floating **Live** panel, follow the [macOS build and connection instruct
 When finished, run `live/serve.sh stop`. The server runs detached and can keep billing after you close the terminal.
 
 ### Run Qwen4 on your own GPU
+
+On **Windows with an RTX 3090**, install the [build prerequisites](live/WINDOWS.md#build-from-source), then run these commands from PowerShell at the repository root. The two model files need about 31 GiB. The test opens a guarded window on the real desktop.
+
+```powershell
+python live/windows.py setup
+python live/windows.py build
+python live/windows.py model
+python live/windows.py test --gpu --fullscreen
+python live/windows.py app
+```
+
+**Run task** can control the selected screen. Use **Try demo** for a restricted form or press **Ctrl+Alt+F10** to interrupt. See the [Windows guide](live/WINDOWS.md) for packaging, using an existing Live server and measuring capture-to-click latency.
 
 [live/local.sh](live/local.sh) runs the live server on a Linux machine with its own GPU, without Modal or vLLM. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server, which must be built from a fork for now. It has been tested on one RTX 5090. [Setup and differences](live/README.md#run-locally-with-ninfer).
 
