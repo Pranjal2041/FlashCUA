@@ -162,11 +162,11 @@ name = "livenet"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "libc",
  "quinn",
  "rcgen",
  "reed-solomon-simd",
  "rustls",
+ "socket2",
  "tokio",
 ]
 

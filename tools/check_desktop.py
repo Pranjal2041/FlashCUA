@@ -28,7 +28,7 @@ def pair(lib):
     net = wire.Net(str(lib))
     start = net.l.ln_open
     start.restype = C.c_void_p
-    start.argtypes = [C.c_int, C.c_char_p, C.c_int]
+    start.argtypes = [C.c_size_t if sys.platform == "win32" else C.c_int, C.c_char_p, C.c_int]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
         for sock in (a, b):
             sock.bind(("127.0.0.1", 0))
