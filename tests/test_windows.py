@@ -2,6 +2,7 @@
 For the real UI, transport, stop key and input use python live/windows.py test.
 """
 import ctypes
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 if sys.platform == "win32":
+    import numpy as np
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "live"))
     import cli
     import demo
@@ -168,6 +170,61 @@ class InputTests(unittest.TestCase):
             page = (out / "index.html").read_text(encoding="utf-8")
             self.assertNotIn("final.png", page)
             self.assertNotIn("000000.jpg", page)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Win32 capture")
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, LIVE_CAPTURE="auto"))
+        self.enterContext(patch.object(win, "monitors", return_value=[
+            dict(left=0, top=0, width=3840, height=2160, is_primary=True)]))
+        self.gdi = self.enterContext(patch.object(win, "ScaledCapture"))
+        self.dd_original = win.DirectCapture
+        self.dd = self.enterContext(patch.object(win, "DirectCapture"))
+        self.desk = win.Desk()
+        self.addCleanup(self.desk.close)
+
+    def test_startup_falls_back_to_scaled_gdi(self):
+        self.dd.side_effect = OSError("display not supported")
+        self.gdi.return_value.grab.return_value = np.zeros((736, 1280, 3), np.uint8)
+        self.assertEqual(self.desk.look()[0].shape, (736, 1280, 3))
+        self.assertEqual(self.desk.backend, "gdi")
+        self.assertEqual(self.desk.fallback, "display not supported")
+        self.desk.look()
+        self.dd.assert_called_once()
+        self.desk.close()
+        self.gdi.return_value.close.assert_called_once()
+
+    def test_permission_and_access_loss_abort_the_task(self):
+        self.dd.side_effect = PermissionError("denied")
+        with self.assertRaises(PermissionError):
+            self.desk.look()
+        self.dd.side_effect = None
+        self.dd.return_value.grab.side_effect = [object(), OSError("lost access")]
+        self.desk.look()
+        with self.assertRaisesRegex(OSError, "lost access"):
+            self.desk.look()
+        self.gdi.assert_not_called()
+
+    def test_unchanged_and_post_action_frames(self):
+        capture = object.__new__(self.dd_original)
+        capture.size = 32, 32
+        capture.handle = 1
+        capture.last = None
+        updates = iter([2, None, None, 2, 3])
+        def read(handle, ptr, size):
+            value = next(updates)
+            if value is None:
+                return 1
+            ctypes.memset(ptr, value, size)
+            return 0
+        capture.read = read
+        first = capture.grab()
+        self.assertIs(capture.grab(), first)
+        self.assertFalse(first.flags.writeable)
+        with patch.object(win.time, "sleep", return_value=None), patch.object(win.time, "perf_counter", return_value=1):
+            self.assertTrue((capture.grab(after_action=True) == 3).all())
+        self.assertTrue((first == 2).all())
 
 
 @unittest.skipUnless(sys.platform == "win32", "Win32 job objects")

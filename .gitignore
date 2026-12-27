@@ -64,6 +64,8 @@ __pycache__/
 !/live/
 /live/*
 !/live/*.py
+!/live/capture.cpp
+!/live/capture.hlsl
 !/live/*.sh
 !/live/*.md
 !/live/prompt.txt

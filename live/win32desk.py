@@ -2,6 +2,8 @@
 import contextlib
 import ctypes as C
 from ctypes import wintypes as W
+import os
+from pathlib import Path
 import struct
 import threading
 import time
@@ -119,6 +121,63 @@ def virtual_screen():
     return tuple(metrics(i) for i in (76, 77, 78, 79))  # SM_X/Y/CX/CYVIRTUALSCREEN
 
 
+class DirectCapture:
+    """DXGI Desktop Duplication. The DLL returns packed, downsampled RGB."""
+
+    def __init__(self, box, size):
+        from cli import library
+        dll = C.WinDLL(str(Path(library()).resolve().with_name("livecapture.dll")))
+        handle = C.c_void_p
+        create = api("capture_open", C.c_long, C.c_int, C.c_int, *([W.UINT] * 4), C.POINTER(handle), dll=dll)
+        self.read = api("capture_read", C.c_long, handle, C.c_void_p, C.c_size_t, dll=dll)
+        self.free = api("capture_close", None, handle, dll=dll)
+        self.size = size
+        self.last = None
+        self.handle = handle()
+        self.check(create(*box, *size, C.byref(self.handle)))
+
+    @staticmethod
+    def check(hr):
+        if hr < 0:
+            if hr & 0xffffffff == 0x80070005:  # E_ACCESSDENIED
+                raise PermissionError("Windows denied access to the desktop")
+            raise OSError(f"DirectX display capture failed (HRESULT 0x{hr & 0xffffffff:08x})")
+
+    def grab(self, after_action=False):
+        # The compositor can still be presenting the result of a click when
+        # the settle interval expires. Give it two more refreshes on a 60 Hz
+        # screen. An action need not change the screen, so the wait is bounded.
+        previous = self.last
+        deadline = time.perf_counter() + .035
+        while True:
+            pixels = self._read()
+            if not after_action or previous is None or time.perf_counter() >= deadline:
+                return pixels
+            if pixels is not previous and not np.array_equal(pixels, previous):
+                return pixels
+            time.sleep(.002)
+
+    def _read(self):
+        w, h = self.size
+        pixels = np.empty((h, w, 3), dtype=np.uint8)
+        hr = self.read(self.handle, pixels.ctypes.data, pixels.nbytes)
+        self.check(hr)
+        if hr == 1 and self.last is not None:  # S_FALSE, no desktop update
+            return self.last
+        if hr:
+            raise OSError("DirectX did not supply an initial frame")
+        # Frames can outlive the next capture (delta encoding and recording).
+        pixels.setflags(write=False)
+        self.last = pixels
+        return pixels
+
+    def close(self):
+        if self.handle:
+            self.free(self.handle)
+            self.handle = None
+            self.last = None
+
+
 class ScaledCapture:
     """Scale on the way from the Windows desktop into a reusable top-down DIB.
 
@@ -180,6 +239,11 @@ class Desk(Screen):
         self.virtual = virtual_screen()
         self.capture = None
         self.scaled = None
+        self.direct = None
+        self.backend = os.getenv("LIVE_CAPTURE", "auto").lower()
+        if self.backend not in ("auto", "dxgi", "gdi"):
+            raise ValueError("LIVE_CAPTURE must be auto, dxgi or gdi")
+        self.fallback = None
         if window:
             self.box = window_box(window)
             self.name = f"window {window}"
@@ -213,10 +277,30 @@ class Desk(Screen):
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
-    def look(self):
+    def look_after_action(self):
+        return self.look(after_action=True)
+
+    def look(self, after_action=False):
+        self.check()
+        if self.backend != "gdi":
+            try:
+                if self.direct is None:
+                    self.direct = DirectCapture(self.box, self.size)
+                taken = time.perf_counter()
+                pixels = self.direct.grab(after_action)
+                self.backend = "dxgi"
+                self.check()
+                return pixels, taken
+            except OSError as error:
+                # Fall back during setup only. If we lose a live desktop or
+                # permission, stop the run rather than using stale pixels.
+                if self.backend == "dxgi" or isinstance(error, PermissionError):
+                    raise
+                self.close()
+                self.fallback = str(error)
+                self.backend = "gdi"
         if self.size == (self.W, self.H):
             return super().look()
-        self.check()
         if self.scaled is None:
             self.scaled = ScaledCapture(self.size)
         taken = time.perf_counter()
@@ -225,6 +309,9 @@ class Desk(Screen):
         return pixels, taken
 
     def close(self):
+        if self.direct is not None:
+            self.direct.close()
+            self.direct = None
         if self.scaled is not None:
             self.scaled.close()
             self.scaled = None

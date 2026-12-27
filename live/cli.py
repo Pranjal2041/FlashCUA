@@ -199,6 +199,7 @@ class Run:
         if self.units and self.hands: self.hands.units = tuple(float(x) for x in self.units)
         self.log("start", task=self.task, display=self.desk.name, screen=[self.desk.W, self.desk.H], size=list(self.desk.size), wall=time.time())
         W, H = self.desk.size; n, prev, base, nxt, said = 0, None, wire.NONE, time.perf_counter(), False; end = time.perf_counter() + timeout      # (the time allowed starts now)
+        last_drawn = 0
         try:
             while not self.over.is_set():
                 if not self.kick.wait(max(0, nxt - time.perf_counter())): nxt += .1     # (kicked: a picture at once, the ticks keep their time)
@@ -208,14 +209,20 @@ class Run:
                 if self.link.waiting(): self.stats["skipped"] += 1; self.log("skip"); continue        # (the last picture is still leaving; the next one carries its changes)
                 # A step can finish while we capture, resize or encode. Only
                 # acknowledge actions already complete when this look started.
-                acted = self.acted
-                try: cur, taken = self.desk.look()
+                acted, drawn = self.acted, self.drawn
+                try:
+                    look = self.desk.look
+                    if drawn != last_drawn:
+                        look = getattr(self.desk, "look_after_action", look)
+                    cur, taken = look()
+                    last_drawn = drawn
                 except Exception:
                     if self.result is not None: break                                     # (it has ended: the desktop may be gone already)
                     raise
                 tc = self.ms(taken)
                 if self.over.is_set(): break
                 if prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
+                elif cur is prev: payload, b, share = b"", base, 0
                 else:
                     _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
                     if share == 0: payload = b""
@@ -265,6 +272,8 @@ class Run:
         r = dict(task=self.task, **(self.result or dict(status="?")), seconds=round(self.ms() / 1e3, 2), started=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.wall0)),
                  rtt=self.rtt, units=self.units, screen=[self.desk.W, self.desk.H], size=list(self.desk.size), **self.stats, dir=str(self.out))
         r.update(recording=self.a.frames, saved=len(self.saved), final_saved=final_saved)
+        if hasattr(self.desk, "backend"):
+            r.update(capture=self.desk.backend, capture_fallback=self.desk.fallback)
         (self.out / "run.json").write_text(json.dumps(r, indent=1)); report(self.out, r, self.saved); return r
 
 

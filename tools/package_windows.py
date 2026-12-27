@@ -13,7 +13,8 @@ import panel
 
 def package():
     dll = Path(cli.library()).resolve()
-    if not dll.is_file():
+    capture = dll.with_name("livecapture.dll")
+    if not dll.is_file() or not capture.is_file():
         sys.exit("Run python live/windows.py setup first")
     work = BUILD / "package"
     work.mkdir(parents=True, exist_ok=True)
@@ -23,7 +24,8 @@ def package():
         sys.executable, "-m", "PyInstaller", "--onefile", "--windowed", "--noupx",
         "--name", "FlashCUA", "--distpath", BUILD, "--workpath", work, "--specpath", work,
         "--paths", LIVE, "--paths", ROOT / "ril", "--paths", ROOT / "tools", "--icon", icon,
-        "--add-binary", f"{dll};.", "--add-data", f"{LIVE / 'prompt.txt'};.",
+        "--add-binary", f"{dll};.", "--add-binary", f"{capture};.",
+        "--add-data", f"{LIVE / 'prompt.txt'};.",
         "--hidden-import", "mss.windows", "--hidden-import", "win32timezone",
         LIVE / "windows.py",
     ], check=True, cwd=ROOT)

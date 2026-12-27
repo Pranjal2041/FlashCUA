@@ -23,9 +23,10 @@ MODELS = {
 ARCHIVES = {
     "src": ("all.tar.gz", f"https://codeload.github.com/iamwavecut/ninfer-all/tar.gz/{REVISION}",
             "f8eeedb45cfbacf2b14bfb4cbefcd5dd548f11150e1e7d950d5363df0920a66e"),
-    "ffmpeg": ("ffmpeg.zip", "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
-               "autobuild-2026-12-26-12-40/ffmpeg-n8.1.4-49-gaa9f7a5289-win64-lgpl-shared-8.1.zip",
-               "fb5cfaaae79a99030c4f906d8b58b6107213960c9cedafc9a9ab60fc9aeeacab"),
+    # Use a retained month-end build. Daily builds disappear after two weeks.
+    "ffmpeg": ("ffmpeg-20261130.zip", "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
+               "autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-shared-8.1.zip",
+               "ee25bbe9f737686b2184ff119cada3f3db3371e73d9a5839c63feaee84537d4e"),
     "zlib": ("zlib.tar.gz", "https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.2",
              "b99a0b86c0ba9360ec7e78c4f1e43b1cbdf1e6936c8fa0f6835c0cd694a495a1"),
     "zstd": ("zstd.tar.gz", "https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.5.7",
@@ -63,7 +64,7 @@ def model():
 
 def unpack(name):
     archive = fetch(*ARCHIVES[name])
-    directory = WORK / name
+    directory = WORK / (archive.stem if name == "ffmpeg" else name)
     marker = directory / ".source-sha256"
     digest = ARCHIVES[name][-1]
     if marker.is_file() and marker.read_text().strip() == digest:
@@ -76,7 +77,7 @@ def unpack(name):
     return directory
 
 
-def toolchain():
+def load_msvc():
     # Import the build environment for this process alone, without changing the user's PATH.
     if not shutil.which("cl.exe"):
         vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
@@ -91,6 +92,10 @@ def toolchain():
             key, sep, value = line.partition("=")
             if key and sep:
                 os.environ[key] = value
+
+
+def toolchain():
+    load_msvc()
     for tool in ("cl", "nvcc", "ninja", "cmake", "git"):
         if not shutil.which(tool):
             sys.exit(f"Missing {tool}. See live/README.md for Windows build prerequisites")

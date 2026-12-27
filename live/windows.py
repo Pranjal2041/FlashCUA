@@ -43,6 +43,20 @@ if FROZEN:
     os.environ.setdefault("LIVE_RUN", str(ROOT / "runs"))
 
 
+def build_capture(directory):
+    """Use the Windows SDK shader compiler. Client-only machines need no CUDA toolkit."""
+    compiler.load_msvc()
+    directory.mkdir(parents=True, exist_ok=True)
+    if not shutil.which("fxc"):
+        sys.exit("Install the Windows SDK with the Direct3D shader compiler (fxc.exe)")
+    subprocess.run(["fxc", "/nologo", "/T", "cs_5_0", "/E", "main", "/O3",
+                    "/Fh", "capture_shader.h", "/Vn", "capture_shader", HERE / "capture.hlsl"],
+                   cwd=directory, check=True)
+    subprocess.run(["cl", "/nologo", "/std:c++17", "/utf-8", "/W4", "/MT", "/EHsc", "/LD", "/O2",
+                    "/I.", HERE / "capture.cpp", "/Fe:livecapture.dll", "dxgi.lib", "d3d11.lib"],
+                   cwd=directory, check=True)
+
+
 def setup():
     requirements = TOOLS / "requirements-ninfer.txt"
     if shutil.which("uv"):
@@ -66,7 +80,8 @@ def setup():
     target = Path(os.getenv("CARGO_TARGET_DIR", ROOT / ".target")).resolve()
     subprocess.run(["cargo", "build", "--release", "--locked", "--lib",
                     "--manifest-path", HERE / "net/Cargo.toml", "--target-dir", target], check=True)
-    print(f"Live client ready in {VENV}. Transport in {target / 'release/livenet.dll'}")
+    build_capture(target / "release")
+    print(f"Live client ready in {VENV}. Transport and capture DLLs in {target / 'release'}")
 
 
 @contextlib.contextmanager

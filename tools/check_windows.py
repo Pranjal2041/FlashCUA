@@ -89,6 +89,10 @@ async def scripted(run, options, grid=None):
 
     s._request = request
     service = asyncio.create_task(s.run())
+    def on_exit(task):
+        if not task.cancelled() and task.exception():
+            run.finish("server error", str(task.exception()))
+    service.add_done_callback(on_exit)
     try:
         with patch.object(wire.Net, "connect", return_value=client):
             result = await asyncio.to_thread(run.go, "loopback", {}, 15 + (len(grid.targets) if grid else 0))
@@ -191,8 +195,11 @@ def check(root, args):
         raise failures[0]
     events = [json.loads(line) for line in (args.out / "events.jsonl").read_text().splitlines()]
     print(" ".join(e["text"] for e in events if e["kind"] == "act"))
-    delays = [e["t"] - e["taken"] for e in events if e["kind"] == "frame"]
-    print(f"Median capture to frame queued: {median(delays):.1f} ms.")
+    delays = [e["t"] - e["taken"] for e in events if e["kind"] == "frame" and e["changed"]]
+    print(f"{result[0]['capture']} capture to frame queued, median of {len(delays)} changed "
+          f"frames: {median(delays):.1f} ms.")
+    if result[0]["capture_fallback"]:
+        print("Capture fallback:", result[0]["capture_fallback"])
     print(f"Verified task completion in {result[0]['seconds']:.2f}s, {result[0]['frames']} frames. "
           f"Report at {args.out / 'index.html'}")
 
