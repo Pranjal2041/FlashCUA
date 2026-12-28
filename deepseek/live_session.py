@@ -147,7 +147,9 @@ class Session(vllm.Session):
 
     def _select_turn(self, f, t, fresh):
         if self.awaiting_since and not self.resting and not fresh and t - self.awaiting_since > 8000:
-            self._fail("No fresh screen or action confirmation from Live.")
+            heard, self.sentences = self.sentences, []
+            self.said.clear()
+            self._fail("No fresh screen or action confirmation from Live.", heard)
             return False, None
         if self.start_task and (self.said or self.correction):
             return True, None
@@ -189,14 +191,18 @@ class Session(vllm.Session):
                 old.frame = dataclasses.replace(old.frame, raw=None, item=None)
             if i < c.cut: old.small = None
 
-    def _fail(self, message):
+    def _fail(self, message, heard):
         self.pressed.clear()
         self.n += 1
         text = ds.policy.quoted("fail", message)
         self.acts.append([self.n, max(0, self.used), True, text])
         self._send()
-        self.log.append(dict(n=self.n, failure=message, text=text, at=now()))
-        self.resting, self.need, self.awaiting_since = True, 0, 0
+        # A failed turn must acknowledge only the instructions it consumed.
+        rec = dict(n=self.n, failure=message, text=text, at=now(), heard=heard)
+        self.log.append(rec)
+        self.link.send(wire.LOG, wire.ctrl(turn=rec))
+        self.resting, self.need, self.awaiting_since = not self.said, 0, 0
+        self.start_task = bool(self.said)
 
     async def _generate_turn(self, f, say, heard, small, start):
         """One native model answer, inside the same frame and history loop."""
@@ -219,7 +225,7 @@ class Session(vllm.Session):
             ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp)
             budget = min(int(self.o.get("max_tokens", 16384)), int(self.o.get("max_model_len", 131072)) - len(ids))
             if budget < 1:
-                self._fail("The instruction is too long for the model context.")
+                self._fail("The instruction is too long for the model context.", heard)
                 return
             output = ds.Output((f.w, f.h) if f else None)
             tokens, text, first, cached = [], "", None, None
@@ -268,7 +274,9 @@ class Session(vllm.Session):
             if not again: break
             redo += 1
         if not output.closed:
-            self._fail("DeepSeek ended before completing the action.")
+            # The client carries actions in order, including any streamed prefix.
+            if act is not None: act[2] = True
+            self._fail("DeepSeek ended before completing the action.", heard)
             return
         if output.name in ("key_down", "key_up"):
             self._track_held(act[3])
