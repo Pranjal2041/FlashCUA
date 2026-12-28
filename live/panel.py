@@ -90,7 +90,11 @@ class DesktopHands(win.Hands):
         if self.give_back is not None:
             deadline, self.give_back = self.give_back, None
             try:
-                return self.q.get(timeout=max(0, deadline - time.perf_counter()))
+                job = self.q.get(timeout=max(0, deadline - time.perf_counter()))
+                # The queue barrier that acknowledges an action isn't input.
+                if job and job[1] and job[1][:2] == ("event", "noop"):
+                    self.give_back = deadline
+                return job
             except queue.Empty:
                 p = win.W.POINT()
                 if (not self.active.is_set() and not self.mouse_held

@@ -280,6 +280,39 @@ class InputTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Windows Live client")
 class PanelTests(unittest.TestCase):
+    def test_click_acknowledgment_keeps_pointer_return(self):
+        desk = Monitor()
+        desk.size = (1280, 736)
+        hands = panel.DesktopHands(desk, draw=Mock())
+        self.addCleanup(hands.close)
+        restored = threading.Event()
+        position = (30, 40)
+
+        def cursor(ptr):
+            ptr._obj.x, ptr._obj.y = position
+            return True
+
+        def click(point, button, count):
+            nonlocal position
+            hands.at = tuple(map(round, point))
+            position = desk.left + hands.at[0], desk.top + hands.at[1]
+
+        self.enterContext(patch.object(win, "cursor_pos", side_effect=cursor))
+        self.enterContext(patch.object(win, "key_state", return_value=0))
+        warp = self.enterContext(patch.object(win.user, "SetCursorPos", side_effect=lambda *_: restored.set()))
+        self.enterContext(patch.object(hands, "_click", side_effect=click))
+        with tempfile.TemporaryDirectory() as tmp:
+            run = cli.Run(SimpleNamespace(frames="none"), "click", Path(tmp), desk, hands)
+            run.link = Mock()
+            try:
+                run.on_act(1, 0, True, "«click!50,100»", run.ms())
+                self.assertTrue(run.kick.wait(1))
+                self.assertEqual(run.acted, 1)
+                self.assertTrue(restored.wait(1))
+                warp.assert_called_once_with(30, 40)
+            finally:
+                run.close()
+
     def test_delayed_pointer_return_is_cancelled_by_user_or_next_command(self):
         # No worker or real input. A fake queue lets the test expire the
         # timer or interrupt it and inspect the exact order of operations.
