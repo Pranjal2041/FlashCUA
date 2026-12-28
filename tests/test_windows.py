@@ -881,26 +881,25 @@ class VisiblePanelTests(unittest.TestCase):
             cleanup.callback(exclude.close)
             gdi = win.ScaledCapture(size)
             cleanup.callback(gdi.close)
-            for backend in ("wgc", "dxgi", "gdi"):
+            # Arm duplication before starting each WGC session. On a static
+            # desktop DXGI may have no initial presentation until WGC starts.
+            # Read both backends independently without moving the mouse.
+            with contextlib.closing(win.DirectCapture(box, size)) as dxgi:
+                with contextlib.closing(win.GraphicsCapture(box, size, None, True)) as wgc:
+                    raw = {"wgc": wgc.grab(), "dxgi": dxgi.grab()}
+            with contextlib.closing(win.CaptureDevice(box, size, panel)) as device:
+                device.warm()
+                spare = device.spare
+                self.assertFalse(spare.any(), "warm-up should only read back black pixels")
+                with contextlib.closing(win.DirectCapture(box, size, exclude)) as dxgi:
+                    with contextlib.closing(win.GraphicsCapture(box, size, panel, True, device)) as wgc:
+                        filtered = {"wgc": wgc.grab(), "dxgi": dxgi.grab()}
+                        self.assertIs(filtered["wgc"], spare)
+            raw["gdi"] = np.array(gdi.grab(box))
+            filtered["gdi"] = np.array(gdi.grab(box, exclude))
+            for backend, before in raw.items():
                 with self.subTest(backend=backend):
-                    if backend == "wgc":
-                        with contextlib.closing(win.GraphicsCapture(box, size, None, True)) as raw:
-                            before = raw.grab()
-                        with contextlib.closing(win.CaptureDevice(box, size, panel)) as device:
-                            device.warm()
-                            spare = device.spare
-                            self.assertFalse(spare.any(), "warm-up should only read back black pixels")
-                            with contextlib.closing(win.GraphicsCapture(box, size, panel, True, device)) as filtered:
-                                after = filtered.grab()
-                                self.assertIs(after, spare)
-                    elif backend == "dxgi":
-                        with contextlib.closing(win.DirectCapture(box, size)) as raw:
-                            before = raw.grab()
-                        with contextlib.closing(win.DirectCapture(box, size, exclude)) as filtered:
-                            after = filtered.grab()
-                    else:
-                        before = np.array(gdi.grab(box))
-                        after = np.array(gdi.grab(box, exclude))
+                    after = filtered[backend]
                     self.assertGreater(np.mean(np.abs(before.astype(int) - after) > 10), .05)
                     self.assertEqual(win.window_box(panel), box)
                     self.assertTrue(win32gui.IsWindowVisible(panel))
