@@ -60,10 +60,18 @@
 __pycache__/
 *.pyc
 *.log
-# Live server and Mac client
+# Live server and clients
 !/live/
 /live/*
 !/live/*.py
+!/live/capture.cpp
+!/live/window_filter.h
+!/live/escape.cpp
+!/live/win/
+/live/win/*
+!/live/win/*.cs
+!/live/win/*.xaml
+!/live/capture.hlsl
 !/live/*.sh
 !/live/*.md
 !/live/prompt.txt

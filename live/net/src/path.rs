@@ -4,7 +4,6 @@
 use crate::{Link, Opts};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 const STUN: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
@@ -25,7 +24,7 @@ pub fn outside(u: &UdpSocket) -> Vec<SocketAddr> {
     }
     out
 }
-fn ttl(u: &UdpSocket, v: libc::c_int) { unsafe { libc::setsockopt(u.as_raw_fd(), libc::IPPROTO_IP, libc::IP_TTL, &v as *const _ as *const _, 4); } }
+fn ttl(u: &UdpSocket, v: u32) { let _ = u.set_ttl(v); }
 fn line(r: &mut impl BufRead) -> Result<String, String> { let mut s = String::new(); match r.read_line(&mut s) { Ok(0) => Err("the other side hung up".into()), Ok(_) => Ok(s.trim().into()), Err(e) => Err(e.to_string()) } }
 fn addrs(s: &str) -> Vec<SocketAddr> { s.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect() }
 fn join(v: &[SocketAddr]) -> String { v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ") }
@@ -38,7 +37,7 @@ fn near_by(t: &TcpStream, u: &UdpSocket) -> Option<SocketAddr> { match t.peer_ad
 
 /// How to open, per attempt. `None`: the server sends first, which opens its NAT (the packets are dropped at ours), and we start a little later.
 /// `Some(reach)`: we first open our own NATs with packets that travel only so many hops.
-fn ways() -> Vec<Option<std::ops::RangeInclusive<i32>>> { let w = vec![None, Some(2..=8), None, Some(2..=4), Some(4..=12)]; match std::env::var("LIVE_WAY").ok().and_then(|x| x.parse::<usize>().ok()) { Some(i) => vec![w[i].clone(); WAYS], None => w } }
+fn ways() -> Vec<Option<std::ops::RangeInclusive<u32>>> { let w = vec![None, Some(2..=8), None, Some(2..=4), Some(4..=12)]; match std::env::var("LIVE_WAY").ok().and_then(|x| x.parse::<usize>().ok()) { Some(i) => vec![w[i].clone(); WAYS], None => w } }
 const WAYS: usize = 5;
 
 /// Client: meet the server behind `relay` ("host:port") and open the path. -> (relay connection, socket, the server's address)

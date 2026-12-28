@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -476,7 +477,7 @@ class FakeNinfer:
         for part in prompt:
             if isinstance(part, dict) and "pixels" in part:
                 pixels, size = part["pixels"], part["width"] * part["height"] * 3
-                memory = Path("/dev/shm", pixels["shared_memory"]).read_bytes()
+                memory = (ninfer.SHARED_MEMORY / pixels["shared_memory"]).read_bytes()
                 self.images[part["id"]] = memory[pixels["offset"]:pixels["offset"] + size]
         return all(part["id"] in self.images for part in prompt
                    if isinstance(part, dict) and part["type"] == "image")
@@ -489,6 +490,10 @@ class FakeNinfer:
 
 class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        if sys.platform == "win32":
+            # Exercise the Linux backend with its fake peer, without /dev/shm.
+            folder = self.enterContext(tempfile.TemporaryDirectory())
+            self.enterContext(patch.object(ninfer, "SHARED_MEMORY", Path(folder)))
         self.ninfer = FakeNinfer()
         self.url = await self.ninfer.start()
         self.engine = await self.enterAsyncContext(ninfer.Engine(self.url, "qwen", "secret"))
@@ -574,6 +579,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
             await turn
         self.assertEqual(files(), [])
 
+    @unittest.skipUnless(sys.platform == "linux", "only Linux leaves shared memory files behind")
     def test_leftovers_of_killed_processes(self):
         no_such_process = 99999999
         dead, alive = (ninfer.SHARED_MEMORY / f"ninfer-flashcua-{pid}-test" for pid in (no_such_process, os.getpid()))

@@ -28,7 +28,7 @@ def pair(lib):
     net = wire.Net(str(lib))
     start = net.l.ln_open
     start.restype = C.c_void_p
-    start.argtypes = [C.c_int, C.c_char_p, C.c_int]
+    start.argtypes = [C.c_size_t if sys.platform == "win32" else C.c_int, C.c_char_p, C.c_int]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
         for sock in (a, b):
             sock.bind(("127.0.0.1", 0))
@@ -110,7 +110,7 @@ async def exercise(name, size, units, out):
             await asyncio.sleep(0)
 
     s._request = scripted
-    run = cli.Run(SimpleNamespace(frames="changes"), task, out / name, desk, hands)
+    run = cli.Run(SimpleNamespace(frames="changed"), task, out / name, desk, hands)
     service = asyncio.create_task(s.run())
     # Only connection establishment is substituted. Packet reads, writes and
     # parsing run through the production Rust library and both Python clients.
@@ -127,6 +127,8 @@ async def exercise(name, size, units, out):
         raise AssertionError("released native handle is still accessible")
     assert result["status"] == "done" and result["text"] == "Stripe selected", result
     assert result["errors"] == 0 and len(received) == 2 and received[1] > received[0]
+    assert result["saved"] == result["changed"] > 0, result
+    assert (out / name / "frames" / "000000.jpg").is_file(), name
     turns = [t for t in s.log if "first" in t]
     assert turns[0]["say"] == task
     assert all(" UTC" in t["stamp"] for t in turns if t["frame"] is not None)

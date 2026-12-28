@@ -27,7 +27,7 @@ class SourceTests(unittest.TestCase):
         (self.root / "change.patch").write_text(
             "diff --git a/vllm/example.py b/vllm/example.py\n"
             "--- a/vllm/example.py\n+++ b/vllm/example.py\n"
-            "@@ -1 +1 @@\n-old\n+new\n")
+            "@@ -1 +1 @@\n-old\n+new\n", newline="\n")
         profile = dict(base="base", patches=["change.patch"], revision="example",
                        base_sha256=prepare.digest({self.name: b"old\n"}),
                        sha256=prepare.digest({self.name: b"new\n"}))
@@ -56,7 +56,7 @@ class SourceTests(unittest.TestCase):
         (self.root / "extra.patch").write_text(
             "diff --git a/vllm/extra.py b/vllm/extra.py\n"
             "new file mode 100644\n--- /dev/null\n+++ b/vllm/extra.py\n"
-            "@@ -0,0 +1 @@\n+extra\n")
+            "@@ -0,0 +1 @@\n+extra\n", newline="\n")
         extra = {"vllm/extra.py": b"extra\n"}
         shared = {self.name: b"new\n"}
         for include_all, expected in ((True, {**shared, **extra}), (False, extra)):
@@ -73,7 +73,7 @@ class SourceTests(unittest.TestCase):
         (self.source / self.name).write_bytes(b"old\n")
         tree = prepare.overlay("example")
         path = self.root / "change.patch"
-        path.write_text(path.read_text().replace("+new", "+other"))
+        path.write_text(path.read_text().replace("+new", "+other"), newline="\n")
         with self.assertRaisesRegex(ValueError, "patched sources differ"):
             prepare.overlay("example")
         self.assertEqual(prepare.read_tree(tree), {self.name: b"new\n"})

@@ -1,4 +1,4 @@
-//! The connection between the Mac app and the server: whole messages over QUIC datagrams.
+//! The connection between Live clients and the server: whole messages over QUIC datagrams.
 //!
 //! QUIC gives the handshake, path MTU, keep-alive and a connection that survives a change of network. What costs time in it is replaced:
 //! - no slow start and no waiting for acknowledgements: a fixed window; we pace at the rate the link has shown it can carry;
@@ -85,8 +85,12 @@ fn rebuild(p: &Part) -> Option<Vec<u8>> {
 impl Link {
     /// Over a UDP socket whose path to `peer` is open. The server side waits for the other one.
     pub fn open(sock: UdpSocket, peer: SocketAddr, server: bool, o: Opts) -> Result<Link, String> {
-        use std::os::fd::AsRawFd;
-        for x in [libc::SO_RCVBUF, libc::SO_SNDBUF] { for v in [8 << 20, 4 << 20, 2 << 20, 1 << 20 as libc::c_int] { if unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, x, &v as *const _ as *const _, 4) } == 0 { break } } }
+        let socket = socket2::SockRef::from(&sock);
+        for set in [socket2::Socket::set_recv_buffer_size, socket2::Socket::set_send_buffer_size] {
+            for bytes in [8 << 20, 4 << 20, 2 << 20, 1 << 20] {
+                if set(&socket, bytes).is_ok() { break }
+            }
+        }
         sock.set_nonblocking(true).map_err(|e| e.to_string())?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().build().map_err(|e| e.to_string())?;
         let mut t = quinn::TransportConfig::default();
@@ -224,14 +228,27 @@ impl Shared {
 }
 
 // ---- C interface, for Swift and for Python's ctypes
+#[cfg(unix)]
+pub type SocketHandle = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type SocketHandle = std::os::windows::io::RawSocket;
+
+/// # Safety
+/// Take ownership of a bound UDP socket. A Winsock SOCKET is pointer-sized.
+pub unsafe fn take_socket(handle: SocketHandle) -> UdpSocket {
+    #[cfg(unix)]
+    { std::os::fd::FromRawFd::from_raw_fd(handle) }
+    #[cfg(windows)]
+    { std::os::windows::io::FromRawSocket::from_raw_socket(handle) }
+}
+
 #[repr(C)]
 pub struct LnInfo { pub kind: u32, pub id: u32, pub len: u64, pub took_us: u64 }
 /// # Safety: `fd` is a bound UDP socket given away by the caller; `peer` is "ip:port".
 #[no_mangle]
-pub unsafe extern "C" fn ln_open(fd: i32, peer: *const std::ffi::c_char, server: i32) -> *mut Link {
-    use std::os::fd::FromRawFd;
+pub unsafe extern "C" fn ln_open(fd: SocketHandle, peer: *const std::ffi::c_char, server: i32) -> *mut Link {
     let Ok(Ok(p)) = std::ffi::CStr::from_ptr(peer).to_str().map(|s| s.parse()) else { return std::ptr::null_mut() };
-    match Link::open(UdpSocket::from_raw_fd(fd), p, server != 0, Opts::default()) { Ok(l) => Box::into_raw(Box::new(l)), Err(e) => { eprintln!("livenet: {e}"); std::ptr::null_mut() } }
+    match Link::open(take_socket(fd), p, server != 0, Opts::default()) { Ok(l) => Box::into_raw(Box::new(l)), Err(e) => { eprintln!("livenet: {e}"); std::ptr::null_mut() } }
 }
 /// # Safety: `l` from ln_open, `data` readable for `len` bytes.
 #[no_mangle]

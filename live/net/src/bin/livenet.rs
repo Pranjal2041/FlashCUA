@@ -4,7 +4,7 @@
 //! livenet serve <port>                 the other end of both
 //! Traffic: a frame every 100 ms and audio every 10 ms up; a token message every 4 ms down.
 use livenet::{Link, Opts};
-use std::{net::*, os::fd::FromRawFd, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
+use std::{net::*, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant}};
 const FRAME: u8 = 1; const AUDIO: u8 = 130; const TOKEN: u8 = 193; const ECHO: u8 = 131;
 fn say(n: &str, v: &mut [f64]) { if v.is_empty() { println!("  {n:22} none"); return } v.sort_by(|a, b| a.partial_cmp(b).unwrap()); let q = |p: f64| v[((v.len() - 1) as f64 * p) as usize]; println!("  {n:22} {:5} messages: median {:6.1} ms  p90 {:6.1}  p99 {:6.1}  worst {:6.1}", v.len(), q(0.5), q(0.9), q(0.99), q(1.0)); }
 struct Rng(u64); impl Rng { fn f(&mut self) -> f64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 11) as f64 / (1u64 << 53) as f64 } }
@@ -63,7 +63,7 @@ fn main() {
     } else if a[1] == "serve" {
         let l = livenet::path::Listener::new(a[2].parse().unwrap(), Opts::default()).unwrap(); loop { if let Some(k) = l.accept(Duration::from_secs(3600)) { far(Arc::new(k), Instant::now()) } }
     } else {
-        let s = unsafe { UdpSocket::from_raw_fd(a[2].parse().unwrap()) }; let l = Arc::new(Link::open(s, a[3].parse().unwrap(), a[1] == "far", Opts::default()).unwrap());
+        let s = unsafe { livenet::take_socket(a[2].parse().unwrap()) }; let l = Arc::new(Link::open(s, a[3].parse().unwrap(), a[1] == "far", Opts::default()).unwrap());
         if a[1] == "far" { far(l, t0) } else { near(l, sizes(&a[4]), t0, 300, false) }
     }
 }

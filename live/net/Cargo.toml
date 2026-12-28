@@ -12,6 +12,6 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 reed-solomon-simd = "3"
 bytes = "1"
-libc = "0.2"
+socket2 = "0.6"
 [profile.release]
 opt-level = 3
