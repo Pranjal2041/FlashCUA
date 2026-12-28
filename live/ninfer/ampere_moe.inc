@@ -177,8 +177,7 @@ bool flashcua_expert_product(GgmlType type, const MoeTable& table, const MoeRout
     // Eight selected experts per token. NInfer can group two 1,024-token
     // chunks for the expert layers during long prompt and history prefills.
     if ((!iq && !q4) || !table.aligned16 || max_active != 256 || pairs < 256 * 8 ||
-        pairs > 2048 * 8 || (reinterpret_cast<std::uintptr_t>(activation) & 15) != 0 ||
-        !flashcua_ampere())
+        pairs > 2048 * 8 || (reinterpret_cast<std::uintptr_t>(activation) & 15) != 0)
         return false;
     const int listed = (pairs + kExpertCols - 1) / kExpertCols + max_active;
     if (listed > routing.tile_capacity || !routing.sorted || !routing.tile_count) return false;

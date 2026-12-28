@@ -194,11 +194,8 @@ def vision_residency():
         if mode not in ("resident", "overlay"):
             raise ValueError("NINFER_VISION_RESIDENCY must be resident or overlay")
         return mode
-    # Sharing the grouped expert workspace saved 74 MiB on a 3090 during
-    # paired inference. Keep the previous desktop headroom on other paths.
-    shared = (os.getenv("NINFER_FLASHCUA_COMPACT", "1") == "1" and
-              os.getenv("NINFER_FLASHCUA_AMPERE") != "0")
-    minimum = 22208 if shared else 22272
+    # Only the compact Ampere path shares the grouped expert workspace.
+    minimum = 22208 if os.getenv("NINFER_FLASHCUA_COMPACT", "1") == "1" else 22272
     try:
         gpu = (os.getenv("CUDA_VISIBLE_DEVICES") or "0").split(",")[0]
         free = subprocess.check_output(

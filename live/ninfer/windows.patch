@@ -18,15 +18,7 @@ diff --git a/include/ninfer/request.h b/include/ninfer/request.h
 diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execution/vision.cpp
 --- a/src/models/qwen3_5/execution/vision.cpp
 +++ b/src/models/qwen3_5/execution/vision.cpp
-@@ -3,6 +3,7 @@
- 
- #include "core/device.h"
- #include "core/device_wait.h"
-+#include "ops/common/ampere.h"
- #include "core/layout.h"
- #include "core/nvtx.h"
- #include "models/qwen3_5/program/vision_control.h"
-@@ -28,6 +29,12 @@
+@@ -28,6 +28,12 @@
  #include <utility>
  
  namespace ninfer::models::qwen3_5::execution {
@@ -39,7 +31,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
  namespace {
  
  std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
-@@ -297,8 +304,23 @@
+@@ -297,8 +303,23 @@
      const auto tokens64                       = control.merged_count;
      nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision,
                                     static_cast<std::uint64_t>(patches64));
@@ -65,7 +57,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
          throw std::invalid_argument("Vision processor patch buffer has invalid shape");
      }
      if (output.dtype != DType::BF16 || output.ne[0] != parameters_.merger_fc2.weight.n ||
-@@ -322,7 +344,41 @@
+@@ -322,7 +343,41 @@
      const auto project = [&](const Tensor& x, const LinearParameters& p, Tensor& out,
                               const LayoutRegion& region) {
          WorkspaceArena scratch(region.bind(backing));
@@ -108,7 +100,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
      };
      Tensor position_ids = layout.position_ids.bind(backing);
      Tensor x            = layout.x.bind(backing);
-@@ -333,7 +389,22 @@
+@@ -333,7 +388,22 @@
          nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision,
                                        static_cast<std::uint64_t>(patches64));
          copy_host(control.position_ids.data(), position_ids, stream);
@@ -132,7 +124,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
          if (weight_stream != nullptr) { weight_stream->prelude_ready(stream); }
          project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
          ops::add_bias(parameters_.patch_embedding_bias, x, stream);
-@@ -365,7 +436,6 @@
+@@ -365,7 +435,6 @@
                      ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
                      project(h, block.qkv, qkv, layout.qkv_scratch);
                  }
@@ -140,7 +132,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
                  const std::int32_t plane      = dimension(config_.hidden_size);
                  const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
                  Tensor q(qkv.data, DType::BF16,
-@@ -380,8 +450,17 @@
+@@ -380,8 +449,16 @@
                  q.nb[2] = qkv.nb[1];
                  k.nb[2] = qkv.nb[1];
                  v.nb[2] = qkv.nb[1];
@@ -149,8 +141,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
 +                const Tensor& bias = block.qkv_bias;
 +                if (!item.screenshots.empty() && !item.reference_ops && config_.num_heads == 16 &&
 +                    plane == 1152 && bias.dtype == DType::BF16 && bias.numel() == 3 * plane &&
-+                    bias.ne[0] == 3 * plane && aligned(bias) && aligned(qkv) &&
-+                    ops::flashcua_ampere()) {
++                    bias.ne[0] == 3 * plane && aligned(bias) && aligned(qkv)) {
 +                    CUDA_CHECK(screenshot_qkv(position_ids.data, bias.data, qkv.data, patches, stream));
 +                } else {
 +                    ops::add_bias(bias, qkv, stream);
@@ -160,7 +151,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
                  Tensor attended_heads =
                      attended.view({dimension(config_.hidden_size / config_.num_heads),
                                     dimension(config_.num_heads), patches});
-@@ -395,8 +474,7 @@
+@@ -395,8 +472,7 @@
              }
              Tensor projected = layout.projected.bind(backing);
              project(attended, block.output, projected, layout.projection_scratch);
@@ -170,7 +161,7 @@ diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execut
          }
          {
              nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer,
-@@ -408,11 +486,9 @@
+@@ -408,11 +484,9 @@
                  ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
                  project(h, block.fc1, up, layout.up_scratch);
              }
@@ -494,15 +485,7 @@ diff --git a/src/models/qwen3_5/frontend/processor.h b/src/models/qwen3_5/fronte
 diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
 --- a/src/models/qwen4_exp/executor.cpp
 +++ b/src/models/qwen4_exp/executor.cpp
-@@ -74,6 +74,7 @@
- #include "ninfer/ops/sparse_attention.h"
- #include "ninfer/ops/speculative_round.h"
- #include "ninfer/ops/weight_input.h"
-+#include "ops/common/ampere.h"
- #include "ops/common/device_route_lookup.h"
- #include "ops/common/device_tier.h"
- #include "ops/linear/gguf/ggml_bridge.h"
-@@ -1728,6 +1729,8 @@
+@@ -1728,6 +1728,8 @@
      // the widest chunk takes there, within which a call over fewer blocks selects in wider spans.
      std::size_t select_span_bytes = 0;
      std::uint32_t max_logit_rows = 0;
@@ -511,7 +494,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
  
      // A verification takes at most kMaximumSpeculativeRows sequences, or kMaximumMtpRows with
      // device experts and the MTP block; more decode in plain steps.
-@@ -2006,7 +2009,14 @@
+@@ -2006,7 +2008,14 @@
          if (options.ngram) {
              table = std::make_unique<NgramTableReader>(options.ngram->layout, options.ngram_read);
          }
@@ -527,7 +510,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
          if (!std::isfinite(options.draft_min_p) || options.draft_min_p < 0 ||
              options.draft_min_p > 1 || (options.draft_min_p != 0 && options.draft_tokens == 0)) {
              throw std::invalid_argument(
-@@ -2171,7 +2181,7 @@
+@@ -2171,7 +2180,7 @@
                                                                           : 128U;
                      options.prefill_chunk =
                          std::min(options.prefill_chunk, std::max(chunk, minimum));
@@ -536,7 +519,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
                  }
              } else {
                  fit_residency = true;
-@@ -3455,6 +3465,18 @@
+@@ -3455,6 +3464,18 @@
                             round_up(std::uint64_t(config.hidden_size) * t * 8));
          }
          if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -544,7 +527,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
 +        // scratch sequentially. Their persistent inputs and results live in
 +        // separate buffers. Reserve the largest scratch requirement once.
 +        if (rank == 0 && live_compact && !stream_slots && span_chunks == 2 &&
-+            has_vision() && gguf_experts() && ops::flashcua_ampere()) {
++            has_vision() && gguf_experts()) {
 +            if (const auto n = planned_span_tokens()) {
 +                bytes = std::max(bytes, group_workspace(n));
 +            }
@@ -555,7 +538,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
          if (include_vision && lent && rank == 0) { bytes = std::max(bytes, vision_window); }
          std::vector<const LayerPlan*> planned;
          for (const auto& plan : layers) {
-@@ -3943,7 +3965,13 @@
+@@ -3943,7 +3964,13 @@
          if (!has_vision()) { return; }
          RankBinding bind(device, 0);
          if (!model.vision_overlay()) {
@@ -570,7 +553,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
              vision_context = std::make_unique<qwen3_5::execution::VisionContext>(
                  device, *model.vision_config(), *vision_parameters, ranks[0].stream);
              memory.ranks[0].workspace_bytes += vision_backing.bytes;
-@@ -3969,7 +3997,8 @@
+@@ -3969,7 +3996,8 @@
      // workspace, two layer slots taking turns ahead of the encode. A window that reaches the
      // workspace the expert cache borrows takes it back first, as a wide pass does. Returns the
      // bytes of the tower it uploaded.
@@ -580,7 +563,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
          const auto& control = *item.control;
          const auto& vision  = *model.vision_config();
          const auto& layout  = *model.vision_overlay();
-@@ -4026,8 +4055,8 @@
+@@ -4026,8 +4054,8 @@
          const DeviceSpan backing{base + staging, plan.capacity_bytes};
          Tensor output =
              qwen3_5::execution::VisionContext::bind_output(backing, plan, control.merged_count);
@@ -591,7 +574,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
          CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(), cudaMemcpyDeviceToDevice,
                                     ranks[0].stream));
          CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
-@@ -4192,6 +4221,8 @@
+@@ -4192,6 +4220,8 @@
          return uploaded;
      }
  
@@ -600,7 +583,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
      MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
                           std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
                           runtime::VisionEmbeddingCache* cache) {
-@@ -4208,11 +4239,20 @@
+@@ -4208,11 +4238,20 @@
          }
          std::vector<std::int32_t> columns(tokens, -1);
          RankBinding bind(device, 0);
@@ -623,7 +606,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
              const auto& control = *item.control;
              // An item wholly inside the prefix the sequence holds is in its state already.
              const auto& scatter = control.scatter_indices;
-@@ -4232,9 +4272,10 @@
+@@ -4232,9 +4271,10 @@
                  throw std::invalid_argument("Vision wave cannot use the serial embedding cache");
              }
              const runtime::VisionEmbeddingKey& key = item.key;
@@ -637,7 +620,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
              const bool usable_hit = hit && hit.elements == key.elements();
              if (!item.encoded.empty()) {
                  if (item.encoded.size() != control.merged_count * h) {
-@@ -4248,18 +4289,32 @@
+@@ -4248,18 +4288,32 @@
                                             cudaMemcpyHostToDevice, ranks[0].stream));
                  // Keep the charged lease alive until the transfer has completed.
                  CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
@@ -681,7 +664,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
              }
              if (!usable_hit && cache && key.elements() == control.merged_count * h) {
                  (void)cache->capture(key, [&](std::span<std::uint16_t> output) {
-@@ -10368,6 +10423,11 @@
+@@ -10368,6 +10422,11 @@
      // device has free then.
      void plan_span_chunks() {
          span_chunks = kSpanChunks;
@@ -693,12 +676,12 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
          {
              RankBinding bind(device, 0);
              std::size_t total = 0;
-@@ -10557,9 +10617,11 @@
+@@ -10557,9 +10616,11 @@
              if (tokens <= options.prefill_chunk) { return; }
              if (stream_slots != 0 && tokens < planned) { return; }
              const std::uint64_t call = gguf_experts() ? group_workspace(tokens) : 0;
 -            if (span_plane_bytes(tokens, tokens) + call > free - reserve) { continue; }
-+            const bool reuse = live_compact && !stream_slots && ops::flashcua_ampere() &&
++            const bool reuse = live_compact && !stream_slots &&
 +                               call <= ranks[0].workspace->capacity();
 +            if (span_plane_bytes(tokens, tokens) + (reuse ? 0 : call) > free - reserve) { continue; }
              allocate_span_planes(tokens, tokens);
@@ -707,7 +690,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
                  group_arena = std::make_unique<DeviceArena>(call);
                  memory.ranks[0].workspace_bytes += call;
                  memory.span_bytes += call;
-@@ -10809,9 +10871,9 @@
+@@ -10809,9 +10870,9 @@
                      rank.kv_staged     = nullptr;
                      rank.kv_staged_end = 0;
                  }
@@ -720,7 +703,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
              }
              add_group_shared(plan, rank, chunks, first, last);
              return;
-@@ -10877,7 +10939,7 @@
+@@ -10877,7 +10938,7 @@
      void forward_span(std::uint32_t s, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const std::int32_t> next,
                        PromptCut cut, std::uint32_t state_at = 0, const ScoreRows& score = {}) {
@@ -729,7 +712,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
          if (span_tokens == 0 || tokens.size() > span_tokens) {
              throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
          }
-@@ -10919,7 +10981,7 @@
+@@ -10919,7 +10980,7 @@
                 const LogitRows& take) {
          const ScoreRows rows{.take = &take, .first = first_row};
          if (span_tokens == 0 || !options.hybrid_experts.record_profile.empty()) {
@@ -738,7 +721,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
                           [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
                               forward(s, part, logit_rows, {});
                               return row_logits(part.size());
-@@ -13549,8 +13611,10 @@
+@@ -13549,8 +13610,10 @@
                  follow_step(sequence, f, i, sampled);
              } else {
                  tails[i - 1].append_if(s, [&](cudaGraphConditionalHandle h) {
@@ -750,7 +733,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
                  });
              }
          }
-@@ -13631,7 +13695,12 @@
+@@ -13631,7 +13694,12 @@
                  if (!std::isfinite(logprobs[i])) {
                      throw std::runtime_error("qwen4_exp: non-finite draft confidence");
                  }
@@ -764,7 +747,7 @@ diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.c
              }
          }
          for (std::size_t i = 0; i < k; ++i) { out[i] = i < ran ? proposed[i] : -1; }
-@@ -14969,6 +15038,11 @@
+@@ -14969,6 +15037,11 @@
      return impl_->load_image(sequence, image, pages, page_bytes);
  }
  
@@ -820,15 +803,7 @@ diff --git a/src/models/qwen4_exp/executor.h b/src/models/qwen4_exp/executor.h
 diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_exp_core.cpp
 --- a/src/runtime/engine/qwen4_exp_core.cpp
 +++ b/src/runtime/engine/qwen4_exp_core.cpp
-@@ -17,6 +17,7 @@
- #include "models/proposal_rows.h"
- #include "models/direction.h"
- #include "models/qwen3_5/frontend/steering.h"
-+#include "ops/common/ampere.h"
- #include "models/qwen3_5/frontend/prepared_prompt.h"
- #include "models/qwen3_5/program/vision_control.h"
- #include "models/qwen3_5/program/vision_embedding_key.h"
-@@ -62,6 +63,8 @@
+@@ -62,6 +62,8 @@
  #include <bit>
  #include <condition_variable>
  #include <cstdio>
@@ -837,13 +812,12 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
  #include <cstring>
  #include <deque>
  #include <filesystem>
-@@ -622,6 +625,13 @@
+@@ -622,6 +624,12 @@
      executor.max_context     = options.max_context;
      executor.sequences       = options.max_concurrency;
      executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
 +    const char* live = std::getenv("NINFER_FLASHCUA_COMPACT");
-+    if (mtp && !dmtp && live && std::string_view(live) == "1" && options.max_concurrency == 1 &&
-+        ops::flashcua_ampere()) {
++    if (mtp && !dmtp && live && std::string_view(live) == "1" && options.max_concurrency == 1) {
 +        const auto& ids = instance->frontend.default_stop_policy().token_ids;
 +        std::copy_n(ids.begin(), std::min(ids.size(), std::size(executor.draft_stops.ids)),
 +                    executor.draft_stops.ids);
@@ -851,7 +825,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
      executor.lookup_tokens   = lookup_drafts;
      executor.widen_lookup    = lookup_drafts != 0 && speculative.lookup_draft_tokens == 0;
      executor.dflash2         = dflash2;
-@@ -1231,6 +1241,7 @@
+@@ -1231,6 +1239,7 @@
      // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
      // so the store keeps no image of its end.
      bool disposable = false;
@@ -859,7 +833,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
      // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
      // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
      bool loop_cd_off = false;
-@@ -1340,6 +1351,10 @@
+@@ -1340,6 +1349,10 @@
          std::uint32_t hold_tokens = 0;
          std::uint64_t last_used = 0;
          bool disposable         = false; // its last request's
@@ -870,7 +844,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          // When rest_idle first saw it without a request.
          std::optional<Clock::time_point> idle_since;
      };
-@@ -1965,6 +1980,8 @@
+@@ -1965,6 +1978,8 @@
      // The slot's sequence holds nothing the context cache can resume from.
      static void forget(Slot& slot) {
          slot.hold_tokens = 0;
@@ -879,7 +853,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          slot.fed.clear();
          slot.anchor.clear();
          slot.media.clear();
-@@ -2481,6 +2498,30 @@
+@@ -2481,6 +2496,30 @@
                                 "prepared prompt exceeds Engine max_context");
          }
          r.admitted = Clock::now();
@@ -910,7 +884,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          if (executor.shared_context()) { hold_context(s, context_grant(r)); }
          // Resume from the sequence's live state when the prompt continues it, else from the
          // snapshot at the end of its last prompt when the prompt continues that, else from the
-@@ -2499,17 +2540,31 @@
+@@ -2499,17 +2538,31 @@
                  stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
                      ? 0
                      : prefix_reuse(slot.fed, slot.media, r, whole);
@@ -944,7 +918,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
                  bool restored = false;
                  try {
                      restored = restore_stored(s, tokens, media, r.lora_key);
-@@ -2524,7 +2579,7 @@
+@@ -2524,7 +2577,7 @@
                      r.reuse_path = path;
                  }
              } else if (anchored > live) {
@@ -953,7 +927,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
                      slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
                      store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
                  }
-@@ -2563,6 +2618,7 @@
+@@ -2563,6 +2616,7 @@
          slot.hold_tokens = 0;
          slot.last_used   = ++use_clock;
          slot.disposable  = stable_chunk || r.disposable;
@@ -961,7 +935,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          r.reused = r.prefilled = reused;
          r.seen_publication = store.publication();
          place_departure(r, reused);
-@@ -3230,7 +3286,8 @@
+@@ -3230,7 +3284,8 @@
                                                            *data.media_payloads.at(index), 0,
                                                            control.items[i].merged_count,
                                                            instance.model->config().hidden_size),
@@ -971,7 +945,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
              }
              const auto handoff_start = Clock::now();
              const auto round =
-@@ -3263,6 +3320,14 @@
+@@ -3263,6 +3318,14 @@
              return std::nullopt;
          }
          return step;
@@ -986,7 +960,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
      }
  
      // Books a prompt step of `n` tokens that ran for the request, its last token's logits column
-@@ -3293,7 +3358,8 @@
+@@ -3293,7 +3356,8 @@
                  media.push_back(mark);
              }
              if (whole) {
@@ -996,7 +970,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
                              cut == r.checkpoint_at || cut == r.departure_at
                                  ? PrefixReusePath::PrivateLongAnchor
                                  : PrefixReusePath::SharedStablePrefix);
-@@ -3307,16 +3373,32 @@
+@@ -3307,16 +3371,32 @@
                              : PrefixReusePath::SharedStablePrefix);
          }
          // The last full chunk before the logits token also serves a repeat in the same slot.
@@ -1034,7 +1008,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
                      stable_chunk ? PrefixReusePath::PrivateLongAnchor : anchor_path(r);
                  slot.anchor       = slot.fed;
                  slot.anchor_media = slot.media;
-@@ -3385,10 +3467,12 @@
+@@ -3385,10 +3465,12 @@
          }
          models::qwen4_exp::PromptCut cut;
          if (step.cut != 0) {
@@ -1051,7 +1025,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          }
          // Each full chunk may become a checkpoint after this pass has started. Keep its
          // drafter window complete even if no peer has requested that boundary yet.
-@@ -3904,6 +3988,7 @@
+@@ -3904,6 +3986,7 @@
          Slot& slot = slots[r.slot];
          if (!r.decoding || !r.words_fed || slot.fed.size() != *r.words_fed) { return; }
          r.words_wanted = false;
@@ -1059,7 +1033,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          instance.executor->snapshot(r.slot, slot.hold);
          slot.hold_tokens = static_cast<std::uint32_t>(slot.fed.size());
      }
-@@ -3960,6 +4045,7 @@
+@@ -3960,6 +4043,7 @@
          r.hold_wanted = false;
          Slot& slot    = slots[r.slot];
          if (!holds_ready || !r.decoding || r.feed.empty()) { return; }
@@ -1067,7 +1041,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          instance.executor->snapshot(r.slot, slot.hold);
          slot.hold_tokens = static_cast<std::uint32_t>(slot.fed.size());
      }
-@@ -4596,6 +4682,20 @@
+@@ -4596,6 +4680,20 @@
                  batch[j]->budget->remaining());
              draft_extents[j] =
                  static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
@@ -1075,7 +1049,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
 +            // token would stop this request, let that column sample it: an
 +            // accepted stop ends the turn and a rejection ends the round.
 +            // No column after it can contribute to the committed prefix.
-+            if (batch[j]->live_history && ops::flashcua_ampere() && !plans && !adapts &&
++            if (batch[j]->live_history && !plans && !adapts &&
 +                !looked_up[j] && draft_extents[j] > 0) {
 +                const auto* proposed = all_drafts.data() + j * verify_drafts;
 +                for (std::uint32_t d = 0; d < draft_extents[j]; ++d) {
@@ -1088,7 +1062,7 @@ diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_ex
          }
          // Block-drafted requests verify one width, the one their drafts' probabilities,
          // what such drafts kept lately and the measured round times favour.
-@@ -5247,6 +5347,33 @@
+@@ -5247,6 +5345,33 @@
              }
          }
          request->disposable = data.tap_hints.disposable;
@@ -1374,15 +1348,7 @@ diff --git a/src/text/structured_output.cpp b/src/text/structured_output.cpp
 diff --git a/src/ops/hyper_connection/prompt_read.cu b/src/ops/hyper_connection/prompt_read.cu
 --- a/src/ops/hyper_connection/prompt_read.cu
 +++ b/src/ops/hyper_connection/prompt_read.cu
-@@ -17,6 +17,7 @@
- #include "ops/hyper_connection/prompt_read.h"
- 
- #include "core/device_launch.h"
-+#include "ops/common/ampere.h"
- #include "ops/common/math.cuh"
- #include "ops/common/memory.cuh"
- #include "ops/common/mma.cuh"
-@@ -527,6 +528,8 @@
+@@ -527,6 +527,8 @@
          }
      }
  }
@@ -1391,11 +1357,11 @@ diff --git a/src/ops/hyper_connection/prompt_read.cu b/src/ops/hyper_connection/
  
  template <int Hidden>
  void launch_norm(const PromptRead& read, const PromptWrite& write,
-@@ -666,6 +669,18 @@
+@@ -666,6 +668,18 @@
      };
      switch (read.hidden) {
      case 2048:
-+        if (up.format == Format::Q8_0 && read.tokens <= 32768 && flashcua_ampere() &&
++        if (up.format == Format::Q8_0 && read.tokens <= 32768 &&
 +            (reinterpret_cast<std::uintptr_t>(read.stack) & 7) == 0 &&
 +            (reinterpret_cast<std::uintptr_t>(read.scales) & 15) == 0 &&
 +            (reinterpret_cast<std::uintptr_t>(low) & 3) == 0 &&
@@ -1413,16 +1379,15 @@ diff --git a/src/ops/hyper_connection/prompt_read.cu b/src/ops/hyper_connection/
 diff --git a/src/ops/softmax_attention/dense/packed/launch.cu b/src/ops/softmax_attention/dense/packed/launch.cu
 --- a/src/ops/softmax_attention/dense/packed/launch.cu
 +++ b/src/ops/softmax_attention/dense/packed/launch.cu
-@@ -2,6 +2,8 @@
+@@ -2,6 +2,7 @@
  
  #include "ops/softmax_attention/dense/packed/kernel.cuh"
  #include "core/device_launch.h"
-+#include "ops/common/ampere.h"
 +#include "ops/softmax_attention/dense/packed/ampere_vision.inc"
  
  #include <cstdint>
  #include <stdexcept>
-@@ -17,6 +19,25 @@
+@@ -17,6 +18,25 @@
  void launch_flash_d(const Tensor& q, const Tensor& k, const Tensor& v,
                      const PackedAttentionTile* tiles, std::int32_t uniform_segment_length,
                      std::int32_t query_tiles, Tensor& out, cudaStream_t stream) {
@@ -1434,7 +1399,7 @@ diff --git a/src/ops/softmax_attention/dense/packed/launch.cu b/src/ops/softmax_
 +        // The uniform entry already validated head stride and divisibility.
 +        if (!tiles && uniform_segment_length > 0 && uniform_segment_length <= 65536 &&
 +            q.ne[2] / uniform_segment_length <= 65535 && interleaved(q) && interleaved(k) &&
-+            interleaved(v) && flashcua_ampere()) {
++            interleaved(v)) {
 +            const dim3 blocks((uniform_segment_length + Br - 1) / Br, 16,
 +                              q.ne[2] / uniform_segment_length);
 +            flashcua_vision72<<<blocks, 128, kVisionBytes, stream>>>(
@@ -1451,15 +1416,7 @@ diff --git a/src/ops/softmax_attention/dense/packed/launch.cu b/src/ops/softmax_
 diff --git a/src/ops/sparse_attention/sparse_attention.cu b/src/ops/sparse_attention/sparse_attention.cu
 --- a/src/ops/sparse_attention/sparse_attention.cu
 +++ b/src/ops/sparse_attention/sparse_attention.cu
-@@ -18,6 +18,7 @@
- #include "ninfer/ops/kv_stream.h"
- 
- #include "core/device_launch.h"
-+#include "ops/common/ampere.h"
- #include "core/layout.h"
- #include "core/paged_kv_storage.h"
- #include "core/pdl_arch.cuh"
-@@ -1072,11 +1073,21 @@
+@@ -1072,11 +1072,19 @@
      }
  }
  
@@ -1471,12 +1428,10 @@ diff --git a/src/ops/sparse_attention/sparse_attention.cu b/src/ops/sparse_atten
                           float scale, std::int32_t tokens, __nv_bfloat16* out, cudaStream_t stream) {
      if (!tensor_cores_faster<Group, Storage>(current_device_tier())) { return false; }
 +    if constexpr (Group == 8 && Storage == KvCacheStorage::BFloat16 && Shift == 6) {
-+        if (flashcua_ampere()) {
-+            flashcua_sparse_bf16<<<dim3(tokens, planes.heads), kTcThreads, kFlashSparseBytes, stream>>>(
-+                q, first, selected, counts, planes, table, scale, out);
-+            CUDA_CHECK(cudaGetLastError());
-+            return true;
-+        }
++        flashcua_sparse_bf16<<<dim3(tokens, planes.heads), kTcThreads, kFlashSparseBytes, stream>>>(
++            q, first, selected, counts, planes, table, scale, out);
++        CUDA_CHECK(cudaGetLastError());
++        return true;
 +    }
      constexpr int kBytes = TcLayout<!std::is_same_v<TileElement<Storage>, __nv_bfloat16>>::kBytes;
      constexpr int kDevices = 64;
@@ -1484,16 +1439,15 @@ diff --git a/src/ops/sparse_attention/sparse_attention.cu b/src/ops/sparse_atten
 diff --git a/src/ops/linear/gguf/ggml_bridge.cu b/src/ops/linear/gguf/ggml_bridge.cu
 --- a/src/ops/linear/gguf/ggml_bridge.cu
 +++ b/src/ops/linear/gguf/ggml_bridge.cu
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,7 @@
  #include "matrix_activation.cuh"
  #include "q8_1_value.cuh"
  
 +#include "../../../core/device_shared_memory.h"
-+#include "../../common/ampere.h"
  #include "../../common/device_tier.h"
  #include "../../common/fixed_point.cuh"
  #include "../../common/bf16_lt.h"
-@@ -2112,12 +2114,17 @@
+@@ -2112,12 +2113,17 @@
  }
  
  

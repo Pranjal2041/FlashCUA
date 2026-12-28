@@ -119,7 +119,6 @@ def apply_overlay(src):
                          ("serialized_vision.inc", "src/models/qwen3_5/frontend"),
                          ("screenshot_batch.inc", "src/models/qwen4_exp"),
                          ("screenshot.cu", "src/models/qwen3_5/execution"),
-                         ("ampere.h", "src/ops/common"),
                          ("ampere_vision.inc", "src/ops/softmax_attention/dense/packed"),
                          ("ampere_sparse.inc", "src/ops/sparse_attention"),
                          ("ampere_moe.inc", "src/ops/linear/gguf"),

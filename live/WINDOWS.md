@@ -87,9 +87,8 @@ To connect to an existing Live server, set `LIVE_KEY` to its key over a trusted 
 | `LIVE_CAPTURE` | `auto` starts with Windows.Graphics.Capture (WGC) for local tasks. It can fall back to DXGI Desktop Duplication and then GDI at startup. Remote clients start with DXGI. Set `wgc`, `dxgi` or `gdi` to test a specific backend. Losing capture during a task stops control. |
 | `LIVE_CLICK` | By default, eligible single left clicks on the foreground window use [pen taps](pointer.cpp). A site can see `pointerType="pen"`. Set `mouse` for apps that handle a pen differently. Right clicks, modified clicks, drags and background targets use mouse input. For a target under the bar, Live temporarily enables click-through and checks the exposed window. |
 | `LIVE_PROFILE` | Set to `1` before startup to log native request timings and show a stage breakdown after local GPU grid tests. |
-| `NINFER_FLASHCUA_AMPERE` | Set to `0` before startup to use the original NInfer kernels and verification widths for [GPU comparisons](#comparing-the-gpu-kernels). |
-| `NINFER_DRAFT_TOKENS`, `NINFER_DRAFT_MIN_P` | The Windows launcher uses at most five MTP proposals. It stops proposing after a draft with probability at or below 0.75. Set these to `3` and `0` for the previous fixed width. |
-| `NINFER_VISION_RESIDENCY` | The launcher chooses `resident` at 22,208 MiB or more of reported free GPU memory (22,272 MiB when compact mode or the Ampere optimizations are off). With less memory or no reading from nvidia-smi it uses `overlay` to stream the vision weights. Set either value to override the choice. |
+| `NINFER_DRAFT_TOKENS`, `NINFER_DRAFT_MIN_P` | The Windows launcher uses at most five MTP proposals. It stops proposing after a draft with probability at or below 0.75. |
+| `NINFER_VISION_RESIDENCY` | The launcher chooses `resident` at 22,208 MiB or more of reported free GPU memory (22,272 MiB when compact mode is off). With less memory or no reading from nvidia-smi it uses `overlay` to stream the vision weights. Set either value to override the choice. |
 | `LIVE_OPTIONS` | JSON overrides for Live. Defaults include `{"sizes":[[1280,736]],"dump":false,"keep":[8,32],"full":14000}`. The launcher increases the history budget for larger configured frames. Match the CLI capture size to the first configured size. |
 | `NINFER_KV_DTYPE` | `bf16` by default. `rk8v4` leaves more memory for the desktop at the cost of reduced precision. |
 | `NINFER_URL`, `NINFER_MODEL`, `NINFER_API_KEY` | For `python live/windows.py serve` against an existing patched NInfer on this Windows machine, in the same login session. The managed launcher generates a fresh local NInfer key on each startup. |
@@ -102,7 +101,7 @@ After input, Windows can present a cursor movement, a pressed button or an unrel
 
 Direct3D scales the desktop to RGB. For local WGC, the client writes each result to its own Windows mapping, sends a read-only view to Live and passes the mapping name to NInfer over authenticated loopback HTTP. [CUDA kernels](ninfer/screenshot.cu) convert the RGB bytes to BF16 image patches and fuse vision projection biases with the next activation or residual addition, keeping the original BF16 rounding. HTTP carries prompt text, token IDs and the streamed answer. No image bytes traverse the socket.
 
-Live makes a 448×256 thumbnail while each request runs. With the resident vision tower it can encode that thumbnail during the redraw without changing the current text sequence. When the next turn requires a history rebuild, it starts prefilling the known prefix while Windows draws the result. [Batched vision](ninfer/screenshot_batch.inc) keeps each thumbnail's positions and attention independent. Live still shrinks full screenshots in batches of eight, collapses older images and can trim history before the engine limit. Rebuilding can outlast the wait for the next frame. For comparisons, set `vision_ahead` to `false` in `LIVE_OPTIONS` to disable thumbnail pre-encoding or `shrink_ahead` to `false` to disable both kinds of advance work.
+Live makes a 448×256 thumbnail while each request runs. With the resident vision tower it can encode that thumbnail during the redraw without changing the current text sequence. When the next turn requires a history rebuild, it starts prefilling the known prefix while Windows draws the result. [Batched vision](ninfer/screenshot_batch.inc) keeps each thumbnail's positions and attention independent. Live still shrinks full screenshots in batches of eight, collapses older images and can trim history before the engine limit. Rebuilding can outlast the wait for the next frame. Set `vision_ahead` to `false` in `LIVE_OPTIONS` to disable thumbnail pre-encoding or `shrink_ahead` to `false` to disable both kinds of advance work.
 
 With the automatic local history budget, a trim that falls partway through an eight-image batch can wait for the resize. Live then applies the trim to the original turns and includes the new turns in the same rebuild. This avoids prefilling full-size images immediately before replacing them. It checks both the estimated size and the previous request's token usage against the available context, reserving 2,500 tokens for the next image and instruction plus the configured answer allowance. A custom `full` or `"batch_trim": false` restores immediate trimming.
 
@@ -216,83 +215,3 @@ Open [the offline click test](../tools/windows_click_test.html) from disk in a m
 > Click the blue circle once each time it moves. Keep clicking until the page says Complete at 30 of 30, then finish. Stay on this page.
 
 The page counts trusted clicks, misses in the page and pointer types. It measures the 29 intervals from the first successful click to the last, including app rendering, retries and history rebuilds. Reload for another run. The page makes no network requests.
-
-
-### Comparing the GPU kernels
-
-With the local app closed, run the following from the checkout root after rebuilding NInfer.
-
-```powershell
-.\.venv\Scripts\python.exe -X utf8 -B tools/compare_ninfer_gpu.py --turns 60 --pairs 2
-```
-
-To repeat the comparison on the earlier Windows grid, add `--grid-run .build/verified-grid` to the command. It reads the original task from `run.json`, the target order and geometry from `grid.json` and the JPEG saved for each successful click. It maps the model's answers back to native pixels for scoring. Only a hit advances the target. Choose a turn count no larger than the number of recorded hits. This replay measures inference on saved images. It does not exercise capture, the floating bar or Windows input delivery.
-
-The [comparison](../tools/compare_ninfer_gpu.py) starts fresh servers from the same binary, alternates which path goes first and keeps vision residency fixed. By default it uses generated screens with a moving button. No desktop is captured or clicked. A scripted client clock keeps the time since the previous action identical in both prompts, including after waits. Timings come from the server's real clock. It checks every final token sequence, sampling seed, prompt timestamp, prompt length, number of newly computed tokens and volume of streamed vision weights. Low-accuracy runs are flagged and retained for comparison. Raw server logs are under `.build/gpu/compare-*`.
-
-By default the command compares the complete profiles. Add `--compare kernels` to hold drafting at three or `--compare drafting` to hold the optimized engine fixed. The Windows kernels preserve the model formats, 32,768-token context, BF16 KV cache, 920 visual tokens, action grammar and sampling settings. The original implementations remain available for other layouts and for comparisons.
-
-* [Vision attention](ninfer/ampere_vision.inc) stages the vision encoder's 72-element heads directly. Each warp keeps its queries in registers and pads the last tensor core operation with zeros.
-* [QKV preparation](ninfer/screenshot.cu) combines the vision bias and rotary embedding in one pass. The bias still rounds to BF16 before rotation.
-* [Sparse attention](ninfer/ampere_sparse.inc) shares the lookup for four consecutive positions between K and V. The transposed value calculation fills the eight-head dimension and preserves the three BF16 terms of each FP32 probability.
-* [Expert products](ninfer/ampere_moe.inc) unpack IQ4_XS and Q4_K weights into registers on the 512×2048 and 2048×512 projections. Each warp processes 16 rows. The kernels skip unused groups of eight columns at the end of each expert's work. They cover 256 to 2,048 tokens, including pairs of 1,024-token chunks during prompt rebuilds.
-* The [hyper-connection mix](ninfer/ampere_mix.inc) loads the 256 input values for the Q8 projection into registers. Each thread computes two neighboring hidden values per token. Sharing only the weights reduces shared memory per block from 52,224 to 33,792 bytes.
-* During MTP speculation the GPU already checks confidence before proposing more tokens. It can now end a draft chain on a stop token from the model's defaults. The target model still samples the final token and the request's stop policy decides when generation ends. The verification pass omits any columns after a proposed stop.
-* Vision, attention and grouped experts use the same temporary storage at different times in the single-sequence Windows profile. On the tested card this reduced workspace from 596 to 501 MiB at five drafts. The original three-draft profile left 301 MiB free during the grid replay and the optimized profile left 375 MiB.
-
-#### Measured server times on an RTX 3090
-
-Both comparisons used CUDA 12.8, resident vision weights and first sampling seed 59000. The grid used a 60-target Windows recording at seed 4032 and two pairs in opposite orders. The moving button used generated screens at seed 3090 and one 60-turn pair. Both paths hit every target and produced identical output token IDs in both comparisons.
-
-The medians cover 102 incremental grid turns and 50 incremental button turns per configuration. Each incremental turn read 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Rates are medians of per-turn rates. Server time includes image encoding and generation and excludes screen capture and input delivery.
-
-| Measure | Grid, original | Grid, optimized | Button, original | Button, optimized |
-| --- | ---: | ---: | ---: | ---: |
-| Vision | 92.09 ms | 85.94 ms | 89.29 ms | 84.31 ms |
-| Prefill | 185.41 ms | 155.05 ms | 176.70 ms | 151.33 ms |
-| Prefill tokens/s | 5,178 | 6,192 | 5,433 | 6,344 |
-| Decode | 49.67 ms | 40.32 ms | 80.38 ms | 66.64 ms |
-| Decode tokens/s | 342.5 | 368.6 | 324.1 | 397.1 |
-| Time to first token | 280.80 ms | 244.38 ms | 269.50 ms | 238.59 ms |
-| Server time per turn | 324.43 ms | 285.31 ms | 348.95 ms | 304.40 ms |
-| Total server time including first prompts and rebuilds | 53.769 s | 47.385 s | 27.703 s | 24.243 s |
-
-On the 54 incremental grid turns with at most 15 output tokens, median decode went from 40.35 to 32.85 ms (297 to 364 tokens/s). Across all incremental grid turns, p95 server time went from 406 to 361 ms. The GPU reached 87 °C and reported thermal throttling on both paths. These are paired measurements on one machine. A separate 32-turn run with streamed vision weights and screen seed 7413 had 28 hits, three misses and one wait on both paths. Every output token matched. Its median incremental server time fell from 323.70 to 288.85 ms.
-
-In a separate 60-turn benchmark with normal sampling, screen seed 3090 and automatic vision placement, the launcher chose resident weights. The optimized server scored 50 hits, six misses and four waits. Replaying that sequence of sampling seeds with the scripted client clock gave both paths 54 hits, four misses and two waits. The clock changes the prompt after a wait. Every output token matched between the two replays, and median incremental server time fell from 352.50 to 308.83 ms.
-
-### Desktop latency before the GPU changes
-
-Windows 11, a 3840×2160 display at 59 Hz, WGC, resident vision weights and Qwen4-35B-A3B UD-IQ4_XS. The model saw a 1280×736 image (920 tokens) on each turn. Times in milliseconds include every button-down, including the first one, misses and history rebuilds.
-
-| Stage | Grid median | Grid p95 | Animated median | Animated p95 |
-| --- | ---: | ---: | ---: | ---: |
-| Capture, filtering, scaling and readback | 1.10 | 1.53 | 1.07 | 1.44 |
-| Local handoff | 0.18 | 0.23 | 0.19 | 0.23 |
-| Active through NInfer arrival | 2.28 | 3.20 | 2.28 | 2.99 |
-| Active through native prompt preparation | 3.50 | 4.31 | 3.48 | 4.19 |
-| Active through Windows input submission | 4.69 | 5.85 | 4.77 | 5.62 |
-| Active through target button-down | 6.92 | 8.74 | 7.26 | 8.78 |
-| Residual through target button-down | 7.12 | 8.99 | 7.48 | 9.47 |
-| Wait for a fresh frame | 37.59 | 45.58 | 38.43 | 48.55 |
-| Wall time to NInfer arrival | 40.87 | 340.00 | 42.99 | 343.75 |
-| Wall time outside model stages | 33.16 | 40.88 | 32.54 | 45.77 |
-| Total capture request to button-down | 365.45 | 721.03 | 377.69 | 669.15 |
-
-The grid took 24.91 s at seed 4032, with 60 hits in 60 clicks. The animated grid took 26.18 s at seed 300, with 60 hits in 61 clicks and one wait. The missed click was one cell to the right of the visible target. The first pen press took longer for Windows to deliver. Active overhead through receipt was 27.53 and 35.38 ms for the first clicks. All 119 subsequent clicks were below 10 ms on both active and residual measurements. Waiting for the target application and Windows to display new pixels can take multiple refreshes.
-
-[Figure 2 in the FlashCUA post](https://pranjal2041.github.io/realtime-vlm-blog/) illustrates a 1080p turn on a MacBook and remote B300. Its ~25 ms capture and upload stage is about 11 times the local active median through NInfer arrival. The post's ~20 ms return and execution stage compares with 3.11 ms on the grid. The endpoints, hardware and workloads differ. The separate 219 ms Human Benchmark result includes browser rendering.
-
-For the grid's 52 incremental turns, median vision was 91.26 ms, screenshot prefill 190.41 ms and decode through the click 39.82 ms. The post shows 16, 20 and ~19 ms respectively. Thumbnail encoding fit into the redraw. On seven history rebuilds, median prefix prefill was 325.68 ms and the median time still blocking after frame arrival was 304.06 ms. The single-sequence server can overlap only part of a rebuild.
-
-Before aligning the trim with the resize, the same 60 targets took 30.45 s. Nine rebuilds blocked for 5.38 s in total, with a maximum of 1.53 s. With alignment the corresponding times were 2.59 s and 0.69 s. Decode through the clicks also varied from 5.30 s to 2.58 s in total, so only part of the speedup came from the new schedule.
-
-The packaged bar completed two offline Edge runs with resident vision weights, 30 pen clicks and zero misses each. The page measured median intervals of 380 ms at seed 3090 and 384 ms at seed 114, with means of 415 and 419 ms. The client measured active overhead through Windows submission of 5.79 and 5.41 ms median, 8.29 and 7.33 ms p95. The first submissions took 11.29 and 10.43 ms. All subsequent submissions took under 10 ms. These traces stop at input submission. The browser page measures intervals separately.
-
-An independent receiver on the regular desktop measured the packaged bar at seed 4032. The grid completed in 29.55 s with 60 hits in 61 clicks. One click landed three pixels to the left of its target. Capture and local transfer together took 1.64 ms median and 3.29 ms p95. Active time through submission was 5.31/7.25 ms (median/p95), through native pointer down 6.13/8.48 ms, through mouse down 13.63/17.83 ms and through the Tk handler 13.91/18.20 ms. Desktop presentation wait was 25.18/40.87 ms. The first native press took 25.83 ms of active time. Only the submission measurement was under 10 ms on every click.
-
-Before delaying the ring, the receiver saw 60 hits in 60 clicks in 25.99 s. Active time to native pointer down was 8.27/11.24 ms and to mouse down 19.98/24.40 ms. The shorter overall run reflects different model responses. For an input-only comparison, delaying the ring dropped median native pointer delivery from 1.81 to 0.99 ms and mouse delivery from 11.73 to 7.64 ms over 28 marked clicks each.
-
-A third run at seed 4032 with overlay vision weights also hit 30 of 30 with zero misses. The browser measured a 488 ms median and 702 ms mean. Active overhead through submission was 5.53 ms median and 7.47 ms p95. Decoding the longest action alone took 1.76 s. The runs differ in generated response lengths as well as vision residency.
-
-The foreground form was submitted correctly in 1.65 s. The server-only benchmark at seed 3090 scored 60 hits in 60 turns with a 354 ms median to complete an incremental action. An earlier build at the same seed had 55 hits, three misses and two waits. The target sequence alone does not determine the model's answers. During sustained testing this GPU reached 85 °C and reported thermal throttling.
