@@ -515,7 +515,7 @@ class Session:
             elif self.since is None: self.since = self.need
             self.need, self.need_at = self.n, t_end
         if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
-        if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
+        if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = not self.said
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
         rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids) if out.prompt_tokens is None else out.prompt_tokens, say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)

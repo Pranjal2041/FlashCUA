@@ -129,11 +129,14 @@ class Run:
                 self.units = d["units"]; self.settle = d.get("after_input_ms", 0) / 1e3; self.log("units", units=d["units"])
                 if self.hands: self.hands.units = tuple(float(x) for x in d["units"])
                 self.ready.set()
-            elif "turn" in d: self.log("turn", **d["turn"])
+            elif "turn" in d: self.on_turn(d["turn"])
             elif "resync" in d: self.resync = True; self.log("resync", **d)
             elif "stuck" in d: self.log("stuck", **d); self.finish("stuck")
             elif "error" in d: self.log("server", **d); self.finish("server error", str(d["error"]))
             else: self.log("server", **d)
+
+    def on_turn(self, turn):
+        self.log("turn", **turn)
 
     def on_act(self, n, frame, fin, text, t):
         """The whole text so far of action n (each message repeats it): its new steps to the hands; once it and those before it are final and carried out, it counts."""
@@ -171,7 +174,7 @@ class Run:
         self.finish(status, text)
 
     def requests(self, frame):
-        return (self.task,) if frame == 0 else ()
+        return ((self.ms(), self.task),) if frame == 0 else ()
 
     def next_tick(self, nxt):
         if self.local:
@@ -301,8 +304,8 @@ class Run:
                     self.saver.submit(self.save, n, cur)
                 prev, base, n = cur, n, n + 1
                 if not self.local and n % 20 == 0: self.link.send(wire.CTRL, wire.ctrl(ping=self.ms()))
-                for words in self.requests(n - 1):
-                    self.link.send(wire.SAY, wire.say(self.ms(), words))
+                for sent, words in self.requests(n - 1):
+                    self.link.send(wire.SAY, wire.say(sent, words))
                     self.log("say", text=words)
                 if self.local:
                     self.desk.prepare_next()

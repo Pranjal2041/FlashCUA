@@ -129,7 +129,11 @@ class Conversation(cli.Run):
         self.active = threading.Event()
         self.words = []
         self.serial = 0
+        self.overlap = False
         self.request_frame = 0
+        self.request_time = None
+        self.request_turn = None
+        self.pending_end = None
         self.last = None
         self.working_ms = 0.
         self.active_from = None
@@ -138,7 +142,9 @@ class Conversation(cli.Run):
         with self.state:
             if self.over.is_set():
                 return False
-            self.serial = serial
+            self.serial, self.task = serial, text
+            self.overlap = self.active.is_set()
+            self.pending_end = None
             self.deadline = time.perf_counter() + self.a.timeout
             self.words.append(text)
             if self.active_from is None:
@@ -155,9 +161,27 @@ class Conversation(cli.Run):
     def requests(self, frame):
         with self.state:
             words, self.words = self.words, []
-            if words:
-                self.request_frame = frame
-            return () if self.over.is_set() else words
+            if self.over.is_set() or not words:
+                return ()
+            requests = tuple((self.ms(), word) for word in words)
+            self.request_frame = frame
+            self.request_time = requests[-1][0]
+            self.request_turn = None
+            return requests
+
+    def on_turn(self, turn):
+        super().on_turn(turn)
+        # A retry can reuse an older screenshot, and a text-only turn has no
+        # new frame. The server echoes the client time of each SAY it used.
+        with self.state:
+            if (self.request_time is None or self.words or not self.capturing()
+                    or not any(sent == self.request_time for _, sent in turn.get("heard", ()))):
+                return
+            self.request_turn = turn["n"]
+            self.request_time = None
+            pending, self.pending_end = self.pending_end, None
+            if pending and pending[0] >= self.request_turn:
+                self._complete(*pending[1:])
 
     def next_tick(self, nxt):
         if not self.active.is_set():
@@ -179,19 +203,30 @@ class Conversation(cli.Run):
 
     def completed(self, status, text, *, frame=None):
         with self.state:
-            if (self.over.is_set() or self.active_from is None or self.words
-                    or (frame is not None and frame < self.request_frame)):
+            if self.over.is_set() or self.active_from is None or self.words:
                 return
-            self.active.clear()
-            self.hands.drop()
-            self.last = status, text
-            elapsed = self.ms() - self.active_from
-            self.working_ms += elapsed
-            self.active_from = None
-            self.log("completed", status=status, text=text, elapsed_ms=round(elapsed, 2))
-            with self.evl:
-                self.ev.flush()
-            self.events.put(("result", (self, self.serial, status, text)))
+            if self.request_turn is not None:
+                if self.acted < self.request_turn:
+                    return
+            elif self.overlap or (frame is not None and frame < self.request_frame):
+                # The input worker can finish before the turn log arrives.
+                self.pending_end = self.acted, status, text
+                return
+            self._complete(status, text)
+
+    def _complete(self, status, text):
+        # Called under self.state by either the input or the receive thread.
+        self.active.clear()
+        self.pending_end = None
+        self.hands.drop()
+        self.last = status, text
+        elapsed = self.ms() - self.active_from
+        self.working_ms += elapsed
+        self.active_from = None
+        self.log("completed", task=self.task, status=status, text=text, elapsed_ms=round(elapsed, 2))
+        with self.evl:
+            self.ev.flush()
+        self.events.put(("result", (self, self.serial, status, text)))
 
     def duration(self, outcome):
         # A conversation can sit open for hours between requests.

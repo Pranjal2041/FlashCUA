@@ -458,6 +458,93 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(client.queued)
         self.assertEqual(notices, ["ready", "stopped"])
 
+    def test_follow_up_during_generation(self):
+        from backends import Delta
+
+        async def exercise(streaming, intermediate):
+            client, server = windows_local.Link.pair()
+            frames = ninfer.Frames(ninfer.Engine("", ""))
+            s = windows_local.LocalSession(frames.engine, server, frames, dict(
+                dump=False, prime=False, small=[], shrink_ahead=False, settle_ms=0))
+            replies = iter(['done!"old"', *intermediate, 'done!"latest"'])
+
+            async def request(ids, images, budget):
+                action = next(replies)
+                prefix = "ok</think>"
+                if action == 'done!"old"':
+                    if streaming:
+                        yield Delta("ok", s.ctx.enc("ok"), False, num_cached_tokens=0)
+                        prefix = "</think>"
+                    run.say("second", 2)
+                    while not s.said and not s.closed:
+                        await asyncio.sleep(.001)
+                text = prefix + "«" + action + "»"
+                yield Delta(text, s.ctx.enc(text), True, num_cached_tokens=0)
+
+            s._request = request
+            desk = Monitor()
+            desk.name, desk.size = "test", (1280, 736)
+            image = np.zeros((736, 1280, 3), dtype=np.uint8)
+            desk.look = desk.look_after_action = lambda *_: (image, time.perf_counter())
+            desk.prepare_next = Mock()
+            hands = win.Hands(desk)
+            hands.prepare_input = Mock()
+            events = queue.SimpleQueue()
+            with tempfile.TemporaryDirectory() as tmp:
+                run = panel.Conversation(SimpleNamespace(timeout=20, frames="none"),
+                                         "first", Path(tmp), desk, hands, events)
+                run.say("first", 1)
+                service = asyncio.create_task(s.run())
+                relay = SimpleNamespace(connect=lambda: client)
+                work = asyncio.create_task(asyncio.to_thread(run.go, relay, {}, 20))
+                try:
+                    result = await asyncio.to_thread(events.get, True, 2)
+                    self.assertEqual(result, ("result", (run, 2, "done", "latest")))
+                    self.assertFalse(run.capturing())
+                finally:
+                    run.finish("interrupted")
+                    await work
+                    await asyncio.wait_for(service, 2)
+                    hands.close()
+
+        # Before the first token the server retries with both instructions.
+        # After a token it finishes the old answer, then takes a text-only turn.
+        for streaming, intermediate in [(False, []), (True, []), (True, ["noop!"])]:
+            with self.subTest(streaming=streaming, intermediate=intermediate):
+                asyncio.run(exercise(streaming, intermediate))
+
+    def test_follow_up_waits_for_its_own_turn_in_either_order(self):
+        for log_first in (False, True):
+            with self.subTest(log_first=log_first), tempfile.TemporaryDirectory() as tmp:
+                desk = Monitor()
+                desk.size = 1280, 736
+                events = queue.SimpleQueue()
+                run = panel.Conversation(SimpleNamespace(timeout=20, frames="none"),
+                                         "first", Path(tmp), desk, Mock(), events)
+                try:
+                    run.say("first", 1)
+                    (before, _), = run.requests(0)
+                    run.say("second", 2)
+                    run.say("third", 3)
+                    (middle, _), (sent, _) = run.requests(1)
+                    run.acted = 1
+                    run.completed("done", "old", frame=1)
+                    run.on_turn(dict(n=1, heard=[[0, before], [1, middle]]))
+                    self.assertTrue(run.capturing())
+                    turn = dict(n=2, heard=[[1, sent]])
+                    if log_first:
+                        run.on_turn(turn)
+                        self.assertTrue(run.capturing())
+                    run.acted = 2
+                    run.completed("answer", "latest", frame=0)
+                    if not log_first:
+                        self.assertTrue(run.capturing())
+                        run.on_turn(turn)
+                    self.assertEqual(events.get_nowait(), ("result", (run, 3, "answer", "latest")))
+                    self.assertTrue(events.empty())
+                finally:
+                    run.close()
+
     def test_follow_up_keeps_session_and_idle_ignores_input(self):
         events = queue.SimpleQueue()
         desk = Monitor()
@@ -472,15 +559,20 @@ class PanelTests(unittest.TestCase):
                 for i, word in enumerate(["first", "second"], 1):
                     run.ms.return_value = i * 60_000.
                     self.assertTrue(run.say(word, i))
-                    self.assertEqual(run.requests(i), [word])
+                    self.assertEqual(run.requests(i), ((run.ms(), word),))
                     run.completed("answer", "stale", frame=i - 1)
                     self.assertTrue(run.capturing())
                     run.ms.return_value += 1250.
-                    run.completed("answer", word)
+                    reply = f"reply to {word}"
+                    run.completed("answer", reply)
                     run.completed("answer", "duplicate", frame=i)
                     self.assertFalse(run.active.is_set())
                     self.assertFalse(run.over.is_set())
-                    self.assertEqual(events.get_nowait(), ("result", (run, i, "answer", word)))
+                    self.assertEqual(events.get_nowait(), ("result", (run, i, "answer", reply)))
+                    run.write_report(dict(status=run.last[0], text=run.last[1]))
+                    report = json.loads((run.out / "run.json").read_text())
+                    self.assertEqual((report["task"], report["text"]), (word, reply))
+                    self.assertIn(f"<h1>{word}</h1>", (run.out / "index.html").read_text(encoding="utf-8"))
                     run.schedule(("text", "late"), lambda _: self.fail("late input"))
                     drain = threading.Event()
                     hands.run(("event", "noop", [], []), lambda _: drain.set())
@@ -488,11 +580,15 @@ class PanelTests(unittest.TestCase):
                 self.assertTrue(events.empty())
                 self.assertEqual(run.duration({"at": 125_000}), dict(seconds=2.5, session_seconds=125))
                 send.assert_not_called()
-                run.finish("interrupted")
+                run.finish(*run.last)
                 self.assertFalse(run.say("late", 3))
             finally:
-                run.close()
+                final = run.close()
                 hands.close()
+            self.assertEqual((final["task"], final["text"]), ("second", "reply to second"))
+            log = [json.loads(line) for line in (run.out / "events.jsonl").read_text().splitlines()]
+            self.assertEqual([(e["task"], e["text"]) for e in log if e["kind"] == "completed"],
+                             [("first", "reply to first"), ("second", "reply to second")])
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows in-process Live")
