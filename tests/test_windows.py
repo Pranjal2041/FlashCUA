@@ -444,6 +444,24 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(sent.count(wire.FRAME), 1)
             self.assertEqual(sent.count(wire.SAY), 1)
 
+    def test_display_change_after_a_request(self):
+        args = SimpleNamespace(relay="localhost:9000", display=None, cmd="ctrl",
+                               machine=cli.WINDOWS_MACHINE, typing_ms=1, timeout=10)
+        emit = Mock()
+        client = panel.Client(args, emit, queue.SimpleQueue(), False)
+        client.cancelled = threading.Event()
+        client.queued.append(dict(text="check", screen=2, save=False))
+        with patch.object(cli, "load_key"), patch.object(cli, "capture"), \
+                patch.object(panel, "DesktopHands"), patch.object(panel, "Conversation"):
+            client.submit()
+            client.worker.join(1)
+        monitor = dict(width=1920, height=1080)
+        with patch.object(win, "monitors", side_effect=[[monitor, monitor], [monitor]]):
+            client.event("screens", {})
+            self.assertEqual(emit.call_args.kwargs["selected"], 2)
+            client.event("screens", {})
+            self.assertEqual(emit.call_args.kwargs["selected"], 1)
+
     def test_escape_during_startup_discards_queued_request(self):
         events = queue.SimpleQueue()
         notices = []

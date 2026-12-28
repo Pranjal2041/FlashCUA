@@ -310,7 +310,7 @@ class Client:
         text = " ".join(item["text"] for item in self.queued)
         args = self.args
         recording = "changed" if data["save"] else "none"
-        display = str(data["screen"])
+        display = int(data["screen"])
         if self.run and (args.frames != recording or args.display != display or self.run.over.is_set()):
             self.run.finish("interrupted")
             self.run = None
