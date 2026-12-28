@@ -6,9 +6,10 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "live"))
 import cli
@@ -57,3 +58,72 @@ class FrameTest(unittest.TestCase):
                 logged = [e["acted"] for e in map(json.loads, events) if e["kind"] == "frame"]
                 self.assertEqual(sent, [0, 0, 1])
                 self.assertEqual(logged, sent)
+
+
+class RunReportTest(unittest.TestCase):
+    def new_run(self, frames="none", hands=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        desk = SimpleNamespace(W=32, H=32, size=(32, 32), grab=lambda: Image.new("RGB", (32, 32)))
+        run = cli.Run(SimpleNamespace(frames=frames), "test", Path(tmp.name), desk, hands)
+        self.addCleanup(run.ev.close)
+        return run
+
+    def test_close_waits_only_when_drop_returns_an_event(self):
+        for released in (None, Mock()):
+            with self.subTest(released=released):
+                run = self.new_run(hands=SimpleNamespace(drop=lambda: released))
+                run.finish("done")
+                run.close()
+                if released is not None:
+                    released.wait.assert_called_once_with()
+                self.assertEqual(json.loads((run.out / "run.json").read_text())["status"], "done")
+
+    def test_timeout_saves_final_screen_only_for_recorded_runs(self):
+        for mode, frames, saved in (("changed", 1, True), ("all", 1, True), ("none", 1, False), ("all", 0, False)):
+            with self.subTest(mode=mode, frames=frames), patch.object(cli.time, "sleep"):
+                run = self.new_run(mode)
+                run.link = Mock()
+                run.stats["frames"] = frames
+                run.finish("timeout")
+                result = run.close()
+                run.link.send.assert_called_once_with(wire.CTRL, wire.ctrl(stop=True))
+                self.assertEqual(result["final_saved"], saved)
+                self.assertEqual((run.out / "final.png").exists(), saved)
+
+    def test_only_the_final_turn_log_is_accepted_after_completion(self):
+        run = self.new_run(hands=Mock())
+        run.on_act(1, 0, True, '«done!"ok"»', run.ms())
+
+        def messages():
+            # The input worker finishes while the receiver waits for the next packet.
+            run.carried(1, time.perf_counter())
+            yield wire.TOKENS, wire.tokens([(2, 0, True, '«click!30,20»'.encode())])
+            yield wire.LOG, wire.ctrl(turn=dict(n=2))
+            yield wire.LOG, wire.ctrl(turn=dict(n=1, prompt=157, tokens=6))
+
+        run.link = Mock()
+        run.link.recv.side_effect = messages()
+        run.receive()
+        run.close()
+        events = list(map(json.loads, (run.out / "events.jsonl").read_text().splitlines()))
+        self.assertEqual([e["act"] for e in events if e["kind"] == "act"], [1])
+        self.assertEqual([e["n"] for e in events if e["kind"] == "turn"], [1])
+        self.assertIn("157 / 6", (run.out / "index.html").read_text())
+
+    def test_missing_turn_log_cannot_hold_the_connection_open(self):
+        run = self.new_run()
+        run.link = Mock()
+        run.ms = Mock(return_value=0)
+        run.acted = 1
+        run.completed("answer", "ok")
+
+        def recv(timeout):
+            self.assertGreater(timeout, 0)
+            run.ms.return_value += timeout
+            return wire.LOG, wire.ctrl(turn=dict(n=2))
+
+        run.link.recv.side_effect = recv
+        run.receive()
+        run.link.recv.assert_called_once_with(100)
+        self.assertEqual(run.close()["status"], "answer")

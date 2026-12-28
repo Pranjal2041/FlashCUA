@@ -30,6 +30,7 @@ from frame_codec import delta_frame                            # noqa: E402
 from ril import Reader, problem                                # noqa: E402
 
 ENDINGS = ("done", "fail", "answer")
+RECV_MS = 100
 FRAME_MODES = ("changed", "all", "none")
 WINDOWS = sys.platform == "win32"
 WINDOWS_MACHINE = "a Windows computer (use ctrl for shortcuts and win for the Windows key)"
@@ -75,6 +76,7 @@ class Run:
         self.acts, self.order, self.acted, self.units = {}, 1, 0, None; self.over = threading.Event(); self.result = None; self.resync = False
         self.saver = ThreadPoolExecutor(2); self.rtt, self.stats = None, dict(frames=0, changed=0, bytes=0, skipped=0, steps=0, errors=0)
         self.saved = []
+        self.turn_log_until = 0
         self.settle, self.drawn = 0.0, 0.0                                     # settle: s that the server wants between an action and the next picture; drawn: when that is over
         self.local = False
         self.ready = threading.Event()
@@ -93,6 +95,8 @@ class Run:
         with self.state:
             if self.over.is_set():
                 return
+            if status in ENDINGS:
+                self.turn_log_until = self.ms() + RECV_MS
             self.over.set()
             self.ready.set()
             self.kick.set()
@@ -111,17 +115,33 @@ class Run:
 
     # ---- down
     def receive(self):
-        while not self.over.is_set():
-            try: m = self.link.recv(100)
+        last_turn = 0
+        while True:
+            timeout = RECV_MS
+            if self.over.is_set():
+                # The server can finish streaming an action before it sends the turn log.
+                timeout = int(self.turn_log_until - self.ms())
+                if timeout <= 0 or last_turn == self.acted:
+                    return
+            try: m = self.link.recv(timeout)
             except ConnectionError: self.finish("disconnected"); return
-            if m is None or self.over.is_set(): continue
+            if m is None: continue
             kind, data, t = m[0], m[1], self.ms()
             if kind == wire.TOKENS:
+                if self.over.is_set(): continue
                 for n, f, fin, text in wire.parse_tokens(data): self.on_act(n, f, fin, text, t)
                 continue
             try: d = json.loads(data)
             except ValueError: self.log("server", raw=data[:200].hex()); continue
-            if "pong" in d:
+            if self.over.is_set():
+                if t >= self.turn_log_until or last_turn == self.acted:
+                    return
+                if kind != wire.LOG or d.get("turn", {}).get("n") != self.acted:
+                    continue
+            if "turn" in d:
+                last_turn = d["turn"].get("n")
+                self.on_turn(d["turn"])
+            elif "pong" in d:
                 rtt = t - d["pong"]
                 if self.rtt is None or rtt < self.rtt: self.rtt = rtt; self.link.send(wire.CTRL, wire.ctrl(clock=time.time() * 1e3 - self.ms(), offset=d["at"] - (t + d["pong"]) / 2, rtt=rtt))
                 self.log("pong", rtt=round(rtt, 2))
@@ -129,7 +149,6 @@ class Run:
                 self.units = d["units"]; self.settle = d.get("after_input_ms", 0) / 1e3; self.log("units", units=d["units"])
                 if self.hands: self.hands.units = tuple(float(x) for x in d["units"])
                 self.ready.set()
-            elif "turn" in d: self.on_turn(d["turn"])
             elif "resync" in d: self.resync = True; self.log("resync", **d)
             elif "stuck" in d: self.log("stuck", **d); self.finish("stuck")
             elif "error" in d: self.log("server", **d); self.finish("server error", str(d["error"]))
@@ -323,7 +342,9 @@ class Run:
     def close(self):
         self.over.set()
         if self.hands:
-            self.hands.drop().wait()
+            released = self.hands.drop()
+            if released is not None:
+                released.wait()
             self.hands.on_error = None
         if self.result and self.result["status"] not in ENDINGS and hasattr(self, "link"):
             try: self.link.send(wire.CTRL, wire.ctrl(stop=True))
@@ -333,7 +354,8 @@ class Run:
         if hasattr(self, "link"):
             self.link.close()
         final_saved = False
-        if self.save_final and self.a.frames != "none" and self.stats["frames"] and self.result and self.result["status"] in ENDINGS:
+        if (self.save_final and self.a.frames != "none" and self.stats["frames"]
+                and self.result and self.result["status"] in (*ENDINGS, "timeout")):
             time.sleep(.3)
             try:
                 g = self.desk.grab()
