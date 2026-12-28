@@ -16,6 +16,10 @@ import wire
 
 
 class FrameTest(unittest.TestCase):
+    def test_unknown_recording_mode_does_not_silently_disable_screenshots(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "recording mode"):
+            cli.Run(SimpleNamespace(frames="changes"), "test", Path(tmp), None, None)
+
     def test_action_finishing_during_frame(self):
         # An action on frame 0 completes either while taking frame 1 or
         # while sending it. Only frame 2 can show the result in either case.

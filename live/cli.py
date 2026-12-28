@@ -30,6 +30,7 @@ from frame_codec import delta_frame                            # noqa: E402
 from ril import Reader, problem                                # noqa: E402
 
 ENDINGS = ("done", "fail", "answer")
+FRAME_MODES = ("changed", "all", "none")
 WINDOWS = sys.platform == "win32"
 WINDOWS_MACHINE = "a Windows computer (use ctrl for shortcuts and win for the Windows key)"
 
@@ -67,6 +68,8 @@ class Run:
     """One task in one session: a picture every 100 ms up, actions down and into the hands; everything into `out`."""
     save_final = True
     def __init__(self, a, task, out, desk, hands):
+        if a.frames not in FRAME_MODES:
+            raise ValueError(f"Unknown frame recording mode {a.frames!r}")
         self.a, self.task, self.out, self.desk, self.hands = a, task, out, desk, hands; (out / "frames").mkdir(parents=True, exist_ok=True)
         self.t0 = time.perf_counter(); self.wall0 = time.time(); self.ev = open(out / "events.jsonl", "w"); self.evl = threading.Lock()
         self.acts, self.order, self.acted, self.units = {}, 1, 0, None; self.over = threading.Event(); self.result = None; self.resync = False
@@ -643,7 +646,7 @@ def main():
         p.add_argument("--cmd", default="ctrl", choices=["ctrl", "super"], help="what cmd! means here"); p.add_argument("--typing-ms", type=float, default=1.0, help="ms between typed characters")
     for name in ("run", "batch"):
         p = sub.add_parser(name); p.add_argument("task" if name == "run" else "file"); common(p)
-        p.add_argument("--relay"); p.add_argument("--timeout", type=float, default=300); p.add_argument("--out", help="the run's folder" + ("; an earlier batch's: the tasks in its results.jsonl are not run again" if name == "batch" else "")); p.add_argument("--frames", default="changed", choices=["changed", "all", "none"])
+        p.add_argument("--relay"); p.add_argument("--timeout", type=float, default=300); p.add_argument("--out", help="the run's folder" + ("; an earlier batch's: the tasks in its results.jsonl are not run again" if name == "batch" else "")); p.add_argument("--frames", default="changed", choices=FRAME_MODES)
         p.add_argument("--machine", default=WINDOWS_MACHINE if WINDOWS else "an Ubuntu Linux computer", help="what the prompt calls the machine ({MACHINE}); empty: the server's"); p.add_argument("--options", help="JSON: more session options for the server")
         if name == "batch": p.add_argument("--only", help="ids, comma separated"); p.add_argument("--setup-timeout", type=float, default=300); p.add_argument("--settle", type=float, default=1.0, help="s after setup")
     p = sub.add_parser("look"); common(p); p.add_argument("--save")
