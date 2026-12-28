@@ -1,6 +1,6 @@
 # Developing FlashCUA
 
-Follow the [Linux quickstart](../README.md#build-and-check-the-source) first. Run the commands below from the repository root with the same virtual environment active.
+Follow the [Linux quickstart](../README.md#build-and-check-the-source) first. Run the commands below from the repository root with the same virtual environment active. For the Windows client, see [Windows development and testing](../live/WINDOWS.md).
 
 ## Run the checks
 
@@ -19,7 +19,7 @@ The unit tests compare the Python and Swift action parsers when `swiftc` is avai
 
 ## Live backends and models
 
-The [server](../live/server.py) opens one engine and binds a new session for each connection. The [session](../live/session.py) handles frame order, action receipts, streaming, history and timing. The [macOS](../live/mac/) and [Linux](../live/cli.py) clients use the same [wire protocol](../live/wire.py).
+The [server](../live/server.py) opens one engine and binds a new session for each connection. The [session](../live/session.py) handles frame order, action receipts, streaming, history and timing. The [macOS](../live/mac/), [Windows](../live/windows.py) and [Linux](../live/cli.py) clients use the same [wire protocol](../live/wire.py).
 
 | Change | Start here |
 | --- | --- |
@@ -47,6 +47,8 @@ The unit tests and the virtual desktop check cover [ninfer backend](../live/back
 ```
 
 After a change to the history, also run it with `--turns 230`. The oldest screenshots are only collapsed in a session of that length.
+
+Run `python live/windows.py test` for scripted Win32 input, Unicode, drag, scroll and emergency-stop coverage. Use `--relay HOST:PORT` to exercise an existing Live server.
 
 ## Reconstruct the vLLM changes
 

@@ -37,6 +37,8 @@ Watch FlashCUA and Skydive side by side.
 
 ## Quickstart
 
+On **Windows 11**, use the [native Windows client](live/WINDOWS.md) to connect the floating bar or CLI to an existing Live server. The Linux quickstart below uses a private X11 desktop.
+
 ### Build and check the source
 
 Try a click on a private virtual desktop. This uses the real client, transport and session loop with scripted model replies. You can run it without a GPU, weights or cloud credentials.

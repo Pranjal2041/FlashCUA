@@ -1,6 +1,6 @@
 # Live computer use
 
-Live has a small Swift panel on macOS and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
+Live has a Swift panel on macOS, a [Windows panel and CLI](WINDOWS.md) and a command-line client for Linux. A Rust link transports frames, microphone samples or text, and streamed actions. The [server](server.py) runs a shared [session loop](session.py) with the selected [inference backend](backends/). Live handles one active session. A new connection can replace an older connection.
 
 ## Profiles
 
@@ -105,6 +105,12 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 - **Nothing is prepared ahead.** ninfer keeps its state at marks in the prompt. While idle, a changing screen is read at most twice a second.
 
 ## Clients
+
+### Windows
+
+Follow the [Windows guide](WINDOWS.md) for build requirements and packaging. For a trusted remote session, run `python live/windows.py setup` and then `python live/windows.py panel --relay HOST:PORT` with the server's `LIVE_KEY`.
+
+Click **Control computer** in the floating bar and press **Enter** to send your request. The microphone uses local Windows dictation. Follow-ups keep the session history. Press **Esc** once to stop a task, even from another app. Hover and click **×** to pause, then **×** again to quit. Screenshot recording is off by default in the bar. The CLI records changed frames by default, configurable with `--frames none`.
 
 ### macOS
 

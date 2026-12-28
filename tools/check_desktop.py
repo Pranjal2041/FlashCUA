@@ -110,7 +110,7 @@ async def exercise(name, size, units, out):
             await asyncio.sleep(0)
 
     s._request = scripted
-    run = cli.Run(SimpleNamespace(frames="changes"), task, out / name, desk, hands)
+    run = cli.Run(SimpleNamespace(frames="changed"), task, out / name, desk, hands)
     service = asyncio.create_task(s.run())
     # Only connection establishment is substituted. Packet reads, writes and
     # parsing run through the production Rust library and both Python clients.
@@ -127,6 +127,8 @@ async def exercise(name, size, units, out):
         raise AssertionError("released native handle is still accessible")
     assert result["status"] == "done" and result["text"] == "Stripe selected", result
     assert result["errors"] == 0 and len(received) == 2 and received[1] > received[0]
+    assert result["saved"] == result["changed"] > 0, result
+    assert (out / name / "frames" / "000000.jpg").is_file(), name
     turns = [t for t in s.log if "first" in t]
     assert turns[0]["say"] == task
     assert all(" UTC" in t["stamp"] for t in turns if t["frame"] is not None)

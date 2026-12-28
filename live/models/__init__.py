@@ -33,7 +33,7 @@ def coordinates(model, options):
 
 def configure(ctx, model, options):
     (w, h), units = coordinates(model, options)
-    system = options.get("system") or (Path(__file__).parents[1] / "prompt.txt").read_text().strip()
+    system = options.get("system") or (Path(__file__).parents[1] / "prompt.txt").read_text(encoding="utf-8").strip()
     words = bool(options.get("words", False))
     hint = TIME_PATIENT if model in ("inkling", "deepseek") else TIME
     system = system.replace("{FORM}", WORDS if words else PLAIN)
