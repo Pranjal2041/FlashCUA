@@ -87,13 +87,14 @@ To connect to an existing Live server, set `LIVE_KEY` to its key over a trusted 
 | `LIVE_CAPTURE` | `auto` starts with Windows.Graphics.Capture (WGC) for local tasks. It can fall back to DXGI Desktop Duplication and then GDI at startup. Remote clients start with DXGI. Set `wgc`, `dxgi` or `gdi` to test a specific backend. Losing capture during a task stops control. |
 | `LIVE_CLICK` | By default, eligible single left clicks on the foreground window use [pen taps](pointer.cpp). A site can see `pointerType="pen"`. Set `mouse` for apps that handle a pen differently. Right clicks, modified clicks, drags and background targets use mouse input. For a target under the bar, Live temporarily enables click-through and checks the exposed window. |
 | `LIVE_PROFILE` | Set to `1` before startup to log native request timings and show a stage breakdown after local GPU grid tests. |
-| `NINFER_FLASHCUA_AMPERE` | Set to `0` before startup to use the original NInfer kernels for [GPU comparisons](#comparing-the-gpu-kernels). The Windows build enables the optimized kernels by default. |
+| `NINFER_FLASHCUA_AMPERE` | Set to `0` before startup to use the original NInfer kernels and verification widths for [GPU comparisons](#comparing-the-gpu-kernels). |
+| `NINFER_DRAFT_TOKENS`, `NINFER_DRAFT_MIN_P` | The Windows launcher uses at most five MTP proposals. It stops proposing after a draft with probability at or below 0.75. Set these to `3` and `0` for the previous fixed width. |
 | `NINFER_VISION_RESIDENCY` | The launcher chooses `resident` at 22,272 MiB or more of reported free GPU memory. With less memory or no reading from nvidia-smi it uses `overlay` to stream the vision weights. Set either value to override the choice. |
 | `LIVE_OPTIONS` | JSON overrides for Live. Defaults include `{"sizes":[[1280,736]],"dump":false,"keep":[8,32],"full":14000}`. The launcher increases the history budget for larger configured frames. Match the CLI capture size to the first configured size. |
 | `NINFER_KV_DTYPE` | `bf16` by default. `rk8v4` leaves more memory for the desktop at the cost of reduced precision. |
 | `NINFER_URL`, `NINFER_MODEL`, `NINFER_API_KEY` | For `python live/windows.py serve` against an existing patched NInfer on this Windows machine, in the same login session. The managed launcher generates a fresh local NInfer key on each startup. |
 
-The 3090 profile uses one sequence, a 32,768-token engine context, 1,024-token prefill chunks and three MTP draft tokens. Embeddings and the n-gram table live in system memory. The 920 image tokens and the usual text for a new turn fit in one chunk. Warm-up caches the same system prompt used by the Windows client.
+The 3090 profile uses one sequence, a 32,768-token engine context, 1,024-token prefill chunks and up to five MTP draft tokens. Embeddings and the n-gram table live in system memory. The 920 image tokens and the usual text for a new turn fit in one chunk. Warm-up caches the same system prompt used by the Windows client.
 
 The [local client](windows_local.py) runs the Live session in process. It prepares the Direct3D shader and readback buffers on a synthetic black texture at startup. It calls `StartCapture` only during an active request and releases the active pool on pause or completion. The standalone server and remote clients still use the network transport.
 
@@ -225,26 +226,29 @@ With the local app closed, run the following from the checkout root after rebuil
 .\.venv\Scripts\python.exe -X utf8 -B tools/compare_ninfer_gpu.py --turns 24 --pairs 2
 ```
 
-The [comparison](../tools/compare_ninfer_gpu.py) starts fresh servers from the same binary, alternates which path goes first and keeps vision residency fixed. It uses generated screens with a moving button. No desktop is captured or clicked. It checks every final token sequence, sampling seed, prompt length, number of newly computed tokens and volume of streamed vision weights. Raw server logs are under `.build/gpu/compare-*`.
+The [comparison](../tools/compare_ninfer_gpu.py) starts fresh servers from the same binary, alternates which path goes first and keeps vision residency fixed. It uses generated screens with a moving button. No desktop is captured or clicked. A scripted client clock keeps the time since the previous action identical in both prompts, including after waits. Timings come from the server's real clock. It checks every final token sequence, sampling seed, prompt timestamp, prompt length, number of newly computed tokens and volume of streamed vision weights. Low-accuracy runs are flagged and retained for comparison. Raw server logs are under `.build/gpu/compare-*`.
 
-The Windows kernels preserve the model formats, 32,768-token context, BF16 KV cache, 920 visual tokens, action grammar and sampling settings. The original implementations remain available for other layouts and for comparisons.
+By default the command compares the complete profiles. Add `--compare kernels` to hold drafting at three or `--compare drafting` to hold the optimized engine fixed. The Windows kernels preserve the model formats, 32,768-token context, BF16 KV cache, 920 visual tokens, action grammar and sampling settings. The original implementations remain available for other layouts and for comparisons.
 
 * [Vision attention](ninfer/ampere_vision.inc) stages the vision encoder's 72-element heads directly. Each warp keeps its queries in registers and pads the last tensor core operation with zeros.
+* [QKV preparation](ninfer/screenshot.cu) combines the vision bias and rotary embedding in one pass. The bias still rounds to BF16 before rotation.
 * [Sparse attention](ninfer/ampere_sparse.inc) shares the lookup for four consecutive positions between K and V. The transposed value calculation fills the eight-head dimension and preserves the three BF16 terms of each FP32 probability.
 * [Expert products](ninfer/ampere_moe.inc) unpack IQ4_XS and Q4_K weights into registers on the 512×2048 and 2048×512 projections. Each warp processes 16 rows. It skips the unused groups of eight columns at the end of an expert's work.
 * The [hyper-connection mix](ninfer/windows.patch) uses 32-wide slices for the 2048-wide Q8 projection. Reducing shared memory from 52,224 to 44,032 bytes lets two blocks run concurrently per SM.
+* For local sessions the target model still samples the final token when an MTP proposal predicts a stop. Columns after that proposal cannot contribute to the current round. Leaving them out saves GPU work whether the target accepts or rejects the proposed stop.
 
-The first paired run on an RTX 3090 with CUDA 12.8, resident vision, three MTP drafts, screen seed 3090 and first sampling seed 59000 produced identical output token IDs for 24 turns and 24 hits. The table shows medians over the 21 incremental turns. Each had 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Server time includes image encoding and generation, and excludes screen capture and input delivery.
+A paired run on an RTX 3090 with CUDA 12.8, resident vision, screen seed 3090 and first sampling seed 59000 produced identical output token IDs and 24 hits on both paths. The table shows medians over the 21 incremental turns. Each had 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Server time includes image encoding and generation, and excludes screen capture and input delivery.
 
-| Measure | Original | Optimized |
+| Measure | Original, 3 drafts | Optimized, up to 5 drafts |
 | --- | ---: | ---: |
-| Vision | 89.87 ms | 86.25 ms |
-| Prefill | 178.35 ms | 153.15 ms |
-| Prefill tokens/s | 5,383 | 6,268 |
-| Decode tokens/s | 322 | 321 |
-| Time to first token | 271.02 ms | 242.31 ms |
-| Server time per turn | 351.62 ms | 323.48 ms |
-| Total server time across all 24 turns, including first prompt and rebuilds | 10.374 s | 9.631 s |
+| Vision | 88.99 ms | 83.69 ms |
+| Prefill | 175.99 ms | 151.53 ms |
+| Prefill tokens/s | 5,455 | 6,335 |
+| Decode | 80.64 ms | 68.41 ms |
+| Decode tokens/s | 324 | 391 |
+| Time to first token | 267.99 ms | 238.10 ms |
+| Server time per turn | 348.75 ms | 305.47 ms |
+| Total server time across all 24 turns, including first prompt and rebuilds | 10.271 s | 9.212 s |
 
 ### Measured latency on one RTX 3090
 

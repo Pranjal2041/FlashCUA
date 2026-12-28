@@ -1,4 +1,4 @@
-"""Compare both SM 8.6 paths in the same Windows NInfer binary on synthetic screens.
+"""Compare GPU kernels and MTP settings in a single Windows NInfer build on synthetic screens.
 
 Run with the project Python. The service starts afresh for each case. This never
 captures the desktop or sends mouse input. Only the benchmark fixes sampling seeds.
@@ -43,24 +43,26 @@ class Replay(ninfer.Engine):
 async def play(args):
     async with Replay(args.sample_seed) as engine:
         await engine.check()
-        log, actions = await check_ninfer.play(engine, args.turns, 1280, 736, args.seed)
-        check_ninfer.report(log, actions, 1280, 736)
+        log, actions = await check_ninfer.play(engine, args.turns, 1280, 736, args.seed, replay_clock=True)
+        # Keep even low-accuracy seeds. Dropping them biases the performance
+        # results, and we still require every token (including misses) to match.
+        check_ninfer.report(log, actions, 1280, 736, check_accuracy=False)
         if len(engine.answers) != args.turns:
             raise RuntimeError(f"Expected {args.turns} final token sequences, got {len(engine.answers)}")
-        return engine.answers
+        return engine.answers, [turn["stamp"] for turn in log]
 
 
-def read_results(path, answers):
+def read_results(path, answers, stamps):
     records = {}
     for line in (path / "timings.jsonl").read_text(encoding="utf-8").splitlines():
         event = json.loads(line)
         if event["event"] == "request_done":
             records[event["request"]["request_id"]] = event
     results = []
-    for key, ids in answers.items():
+    for (key, ids), stamp in zip(answers.items(), stamps, strict=True):
         event = records[key]
         r, t = event["result"], event["timings_seconds"]
-        results.append(dict(ids=ids, prompt=r["prompt_tokens"], new=r["computed_prefill_tokens"],
+        results.append(dict(stamp=stamp, ids=ids, prompt=r["prompt_tokens"], new=r["computed_prefill_tokens"],
                             generated=r["completion_tokens"], seed=event["request"]["sampling"]["seed"],
                             seconds=t, staged=event["vision_overlay"]["staged_bytes"]))
     return results
@@ -70,7 +72,7 @@ def compare(before, after):
     if not before or len(before) != len(after):
         raise RuntimeError("Unpaired turns")
     for turn, (a, b) in enumerate(zip(before, after), 1):
-        for key in ("seed", "ids", "generated", "prompt", "new", "staged"):
+        for key in ("seed", "stamp", "ids", "generated", "prompt", "new", "staged"):
             if a[key] != b[key]:
                 raise RuntimeError(f"Turn {turn} differs in {key}")
     print(f"Matched token IDs and prompt reuse on all {len(before)} turns.")
@@ -101,6 +103,9 @@ def main():
     parser.add_argument("--seed", type=int, default=3090, help="screen generator seed")
     parser.add_argument("--sample-seed", type=int, default=59000, help="first sampling seed")
     parser.add_argument("--pairs", type=int, default=1, help="alternate the run order across pairs")
+    parser.add_argument("--compare", choices=("all", "kernels", "drafting"), default="all",
+                        help="compare the complete profiles, just the kernels at three drafts, "
+                             "or just the draft settings with optimized kernels")
     args = parser.parse_args()
     if args.turns < 3 or args.pairs < 1 or args.seed < 0 or args.sample_seed < 0:
         parser.error("use at least three turns, one pair and nonnegative seeds")
@@ -118,10 +123,16 @@ def main():
         for label in list(samples)[::1 if i % 2 == 0 else -1]:
             path = root / f"{i}-{label}"
             path.mkdir(parents=True)
-            os.environ.update(LIVE_RUN=str(path), NINFER_FLASHCUA_AMPERE="1" if label == "optimized" else "0")
+            kernels = label == "optimized" or args.compare == "drafting"
+            drafting = label == "optimized" and args.compare != "kernels"
+            os.environ.update(LIVE_RUN=str(path), NINFER_FLASHCUA_AMPERE="1" if kernels else "0",
+                              NINFER_DRAFT_TOKENS="5" if drafting else "3",
+                              NINFER_DRAFT_MIN_P="0.75" if drafting else "0")
+            print(f"Pair {i + 1} {label}   optimized kernels {kernels}   "
+                  f"MTP {'up to 5, cutoff 0.75' if drafting else 'fixed 3'}")
             with windows.inference(path):
-                answers = asyncio.run(play(args))
-            pair[label] = read_results(path, answers)
+                answers, stamps = asyncio.run(play(args))
+            pair[label] = read_results(path, answers, stamps)
             samples[label].extend(pair[label])
         compare(pair["original"], pair["optimized"])
     for label, rows in samples.items():

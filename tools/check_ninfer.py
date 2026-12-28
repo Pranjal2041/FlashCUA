@@ -119,7 +119,7 @@ class Client:
             self.turns.put_nowait(turn)
 
 
-async def play(engine, turns, w, h, seed=None):
+async def play(engine, turns, w, h, seed=None, *, replay_clock=False):
     """-> the turns as the session logs them, and how often the model did what"""
     game, client, did, log = Game(w, h, seed), Client(), Counter(), []
     machine = "a Windows computer" if sys.platform == "win32" else "an Ubuntu Linux computer"
@@ -133,13 +133,18 @@ async def play(engine, turns, w, h, seed=None):
     async with asyncio.TaskGroup() as group:
         group.create_task(session.run())
         before = None
+        # Only the synthetic client clock is scripted in paired runs. A wait
+        # keeps the previous action's time. Wall time would then put the speed
+        # of the previous decode into the next prompt, changing the task.
+        start = now()
         for n in range(turns):
             page = game.page
             if before is None:
                 payload, base = wire.whole(page.tobytes()), wire.NONE
             else:
                 payload, base = delta_frame(page, before, "", "")[1], n - 1
-            session._pixels(now(), wire.frame(n, now(), base, w, h, n, payload, 500, 500))
+            captured = start + 400 * n if replay_clock else now()
+            session._pixels(now(), wire.frame(n, captured, base, w, h, n, payload, 500, 500))
             before = page
 
             async with asyncio.timeout(20):
@@ -157,13 +162,14 @@ async def play(engine, turns, w, h, seed=None):
             else:
                 did["misses"] += 1
                 print(f"  not on the button at {game.x},{game.y}: {turn['text']}")
-            session._ctrl(now(), wire.ctrl(did=n + 1, done=now()))
+            done = captured + 390 if replay_clock else now()
+            session._ctrl(now(), wire.ctrl(did=n + 1, done=done))
         session.closed = True
         session.wake.set()
     return log, did
 
 
-def report(log, did, w, h):
+def report(log, did, w, h, *, check_accuracy=True):
     # Usually a turn goes on from the prompt before it. ninfer has to read more when a batch of
     # screenshots has become small, and nearly everything when the oldest ones have been collapsed.
     kinds = {"ordinary": [], "made small": [], "collapsed": []}
@@ -193,7 +199,10 @@ def report(log, did, w, h):
     read = median(turn["read"] for turn in kinds["ordinary"])
     assert read < ninfer.image_tokens(w, h) + room_for_words, "ninfer did not go on from the prompt before"
     clicks = did["hits"] + did["misses"]
-    assert did["hits"] >= max(.8 * clicks, len(log) / 2), "the clicks miss the button"
+    if did["hits"] < max(.8 * clicks, len(log) / 2):
+        if check_accuracy:
+            raise AssertionError("the clicks miss the button")
+        print("  Accuracy below the benchmark threshold. Retaining these turns for paired comparison.")
 
 
 async def main(turns, size, seed=None):

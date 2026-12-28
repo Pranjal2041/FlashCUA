@@ -962,6 +962,24 @@ class LauncherTests(unittest.TestCase):
             self.assertFalse(options["batch_trim"])
             self.assertEqual(options["full"], 12000)
 
+    def test_mtp_drafting_and_fixed_width_override(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, NINFER_VISION_RESIDENCY="resident"), \
+                patch.object(windows, "service") as launch, patch.object(windows, "until_ready"), \
+                patch.object(windows.compiler, "WORK", Path(tmp)), \
+                patch.object(windows.compiler, "EXE", Path(tmp) / "server.exe"):
+            for name in ("server.exe", windows.compiler.MODEL, windows.compiler.TABLE):
+                (Path(tmp) / name).touch()
+            os.environ.pop("NINFER_DRAFT_TOKENS", None)
+            os.environ.pop("NINFER_DRAFT_MIN_P", None)
+            for n, p in (("5", "0.75"), ("3", "0")):
+                with windows.inference(Path(tmp)):
+                    args = launch.call_args.args[1]
+                    for flag, value in (("--spec", "mtp"), ("--draft-tokens", n), ("--draft-min-p", p)):
+                        self.assertEqual(args[args.index(flag) + 1], value)
+                    self.assertIn("--structured-output", args)
+                    self.assertIn("--vision", args)
+                os.environ.update(NINFER_DRAFT_TOKENS="3", NINFER_DRAFT_MIN_P="0")
+
     def test_vision_uses_available_vram_and_explicit_override(self):
         with patch.dict(os.environ, NINFER_VISION_RESIDENCY="", CUDA_VISIBLE_DEVICES="2,3"), \
                 patch.object(windows.subprocess, "check_output") as query:

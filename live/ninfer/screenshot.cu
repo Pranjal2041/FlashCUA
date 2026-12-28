@@ -6,6 +6,7 @@
 #include <cstdint>
 #include "ops/kernel/add_bias.cuh"
 #include "ops/kernel/gelu.cuh"
+#include "ops/kernel/rope.cuh"
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -41,6 +42,52 @@ __global__ void finish_projection(const void* bias, Bf16x8Pack* projection,
     ops::store_vec((Gelu ? projection : residual) + i, value);
 }
 
+// Qwen4 ViT uses 16 heads of 72 channels per projection. The 288
+// threads cover one pair of frequencies each, first for Q, then K.
+// Use the upstream frequency table and the same BF16 bias rounding.
+// On SM 8.6 the reference rotation contracts the product of the first
+// component in both outputs. Make that order explicit for the fused op.
+__global__ void __launch_bounds__(288)
+rotate_qkv(const std::int32_t* positions, const __nv_bfloat16* bias,
+           __nv_bfloat16* data, int tokens) {
+    constexpr int plane = 16 * 72;
+    const int tid = threadIdx.x;
+    const int token = blockIdx.x;
+    data += std::int64_t(token) * (3 * plane);
+    __shared__ float cosine[36], sine[36];
+    if (tid < 36) {
+        ops::fixed_sincos<ops::RopeKernelMode::Vision2D>(
+            positions, tokens, token, tid, &sine[tid], &cosine[tid]);
+    }
+    __syncthreads();
+    const auto* add = reinterpret_cast<const __nv_bfloat162*>(bias);
+    auto* pairs = reinterpret_cast<__nv_bfloat162*>(data);
+    const int part = tid % 18;
+    const int freq = 2 * part;
+    const float c0 = cosine[freq], c1 = cosine[freq + 1];
+    const float s0 = sine[freq], s1 = sine[freq + 1];
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int i = p * (plane / 2) + (tid / 18) * 36 + part;
+        const float2 a = __bfloat1622float2(ops::add_bias_pair(pairs[i], add[i]));
+        const float2 b = __bfloat1622float2(ops::add_bias_pair(pairs[i + 18], add[i + 18]));
+        pairs[i] = __floats2bfloat162_rn(__fmaf_rn(a.x, c0, -__fmul_rn(b.x, s0)),
+                                          __fmaf_rn(a.y, c1, -__fmul_rn(b.y, s1)));
+        pairs[i + 18] = __floats2bfloat162_rn(__fmaf_rn(a.x, s0, __fmul_rn(b.x, c0)),
+                                               __fmaf_rn(a.y, s1, __fmul_rn(b.y, c1)));
+    }
+    // V has only the bias.
+    if (tid < plane / 8) {
+        auto* v = reinterpret_cast<Bf16x8Pack*>(data + 2 * plane) + tid;
+        const auto bv = ops::load_vec<Bf16x8Pack>(
+            reinterpret_cast<const Bf16x8Pack*>(bias + 2 * plane) + tid);
+        auto x = ops::load_vec<Bf16x8Pack>(v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) x.pair[j] = ops::add_bias_pair(x.pair[j], bv.pair[j]);
+        ops::store_vec(v, x);
+    }
+}
+
 __global__ void unpack_rgb(const std::uint8_t* rgb, __nv_bfloat16* out, unsigned width) {
     const unsigned patch = blockIdx.x;
     const unsigned cell = patch / 4;
@@ -57,6 +104,14 @@ __global__ void unpack_rgb(const std::uint8_t* rgb, __nv_bfloat16* out, unsigned
     }
 }
 } // namespace
+
+cudaError_t screenshot_qkv(const void* positions, const void* bias, void* data,
+                           int patches, cudaStream_t stream) {
+    rotate_qkv<<<patches, 288, 0, stream>>>(static_cast<const std::int32_t*>(positions),
+                                           static_cast<const __nv_bfloat16*>(bias),
+                                           static_cast<__nv_bfloat16*>(data), patches);
+    return cudaGetLastError();
+}
 
 cudaError_t screenshot_bias(const void* bias, bool fp32, void* projection, void* residual,
                             unsigned channels, unsigned rows, cudaStream_t stream) {

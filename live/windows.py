@@ -227,7 +227,9 @@ def inference(run, closing=None):
             "--prefill-chunk", "1024",
             "--embedding-residency", "host", "--host-cache-mib", "2048",
             "--vision", "--vision-residency", vision,
-            "--vision-max-merged", "2048", "--spec", "mtp", "--draft-tokens", "3",
+            "--vision-max-merged", "2048", "--spec", "mtp",
+            "--draft-tokens", os.getenv("NINFER_DRAFT_TOKENS", "5"),
+            "--draft-min-p", os.getenv("NINFER_DRAFT_MIN_P", "0.75"),
             "--structured-output", "--log-colours", "off", "--log-stats-panel", "off"]
     if os.getenv("LIVE_PROFILE") == "1":
         args += ["--request-log-jsonl", run / "timings.jsonl"]
