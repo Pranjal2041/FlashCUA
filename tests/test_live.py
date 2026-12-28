@@ -489,6 +489,26 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x[1] for x in images], ["1"])
         self.assertEqual(bytes(s.ctx.turns[-1].reply[:-1]).decode(), "click!1100,800»<|end_message|>")
 
+    async def test_optional_preencode_sender(self):
+        # An image grid is present even if the engine didn't enable pre-encoding.
+        s = make_session()
+        s.busy = True  # A frame received during a turn is processed at its end.
+        f, raw = frame(1), bytearray(b"rgb")
+        f.item = {"image_grid_thw": SimpleNamespace(data=torch.tensor([[1, 46, 80]]))}
+        hints = SimpleNamespace(preencode_sender=None)
+        calls = []
+        with patch.dict(sys.modules, {"vllm": SimpleNamespace(rt_frame_hints=hints)}):
+            s._frame(f, raw)
+            s._see()
+            self.assertIsNone(s.held)
+            self.assertIsNone(getattr(f, "v", None))
+            hints.preencode_sender = lambda *args: calls.append(args)
+            s._frame(f, raw)
+            s._see()
+            s._see()
+            self.assertEqual(calls, [(raw, (1280, 736), (46, 80), f.ident)])
+            self.assertIsNotNone(f.v)
+
     async def test_frame_resync(self):
         s = make_session()
         # Keep execution synchronous so no vLLM process is required.

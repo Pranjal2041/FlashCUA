@@ -199,9 +199,12 @@ class Session(session.Session):
             return
         from vllm import rt_frame_hints as hints
 
+        send = hints.preencode_sender
+        if send is None:
+            return  # Pre-encoding is off. The next request still sends the pixels.
         grid = f.item["image_grid_thw"].data.view(-1).tolist()
         f.v = now()
-        hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
+        send(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
 
     def _request(self, ids, at, max_tokens, *, keep_special=False, keep_pixels=False):
         from vllm.inputs.engine import mm_input
