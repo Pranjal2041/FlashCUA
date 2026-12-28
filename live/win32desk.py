@@ -2,6 +2,7 @@
 import contextlib
 import ctypes as C
 from ctypes import wintypes as W
+import mmap
 import os
 from pathlib import Path
 import secrets
@@ -217,6 +218,159 @@ class DirectCapture:
             self.last = None
 
 
+class ScreenMap(mmap.mmap):
+    """One published picture per section. NInfer can outlive the Python handle."""
+
+    @staticmethod
+    def allocate(w, h):
+        name = "ninfer-flashcua-" + secrets.token_hex(16)
+        mapping = ScreenMap(-1, w * h * 3, tagname="Local\\" + name)
+        mapping.shared_name = name
+        return np.ndarray((h, w, 3), np.uint8, buffer=mapping)
+
+
+class CaptureDevice:
+    """A reusable D3D11 device, shader and unstarted capture session."""
+    def __init__(self, box, size, panel=None):
+        dll = native()
+        create = api("capture_stream_prepare", C.c_long, C.c_int, C.c_int, *([W.UINT] * 4),
+                     W.HWND, C.POINTER(C.c_void_p), dll=dll)
+        self.free = api("capture_close", None, C.c_void_p, dll=dll)
+        self.box, self.size = box, size
+        self.lock = threading.Lock()
+        self.spare = None
+        self.handle = C.c_void_p()
+        DirectCapture.check(create(*box, *size, panel, C.byref(self.handle)))
+
+    def warm(self):
+        """Exercise D3D readback on black pixels before any capture has started."""
+        warm = api("capture_stream_warm", C.c_long, C.c_void_p, C.c_void_p, C.c_size_t, dll=native())
+        pixels = ScreenMap.allocate(*self.size)
+        DirectCapture.check(warm(self.handle, pixels.ctypes.data, pixels.nbytes))
+        self.spare = pixels
+
+    def prepare_next(self):
+        if self.spare is None:
+            self.spare = ScreenMap.allocate(*self.size)
+            self.spare.reshape(-1)[::4096] = 0
+
+    def close(self):
+        with self.lock:
+            if self.handle:
+                self.free(self.handle)
+                self.handle = None
+
+
+class GraphicsCapture(DirectCapture):
+    """Windows.Graphics.Capture with per-session exclusions and frame arrival events."""
+    compare = C.CDLL("msvcrt").memcmp
+    compare.argtypes = C.c_void_p, C.c_void_p, C.c_size_t
+    compare.restype = C.c_int
+
+    def __init__(self, box, size, panel, shared, device=None):
+        dll = native()
+        handle = C.c_void_p
+        start = api("capture_stream_start", C.c_long, handle, W.HWND, dll=dll)
+        self.stop = api("capture_stream_stop", None, handle, W.BOOL, dll=dll)
+        self.read = api("capture_stream_read", C.c_long, handle, C.c_void_p, C.c_size_t,
+                        C.c_double, C.c_double, C.c_int, C.c_int, W.DWORD, C.POINTER(C.c_double), dll=dll)
+        self.size, self.shared = size, shared
+        self.extent = box[2:]
+        self.last = self.pending = None
+        self.borrowed = (device is not None and device.box == box and device.size == size
+                         and device.lock.acquire(blocking=False))
+        self.device = device if self.borrowed else CaptureDevice(box, size, panel)
+        if self.shared:
+            self.pending, self.device.spare = self.device.spare, None
+        self.handle = self.device.handle
+        try:
+            self.check(start(self.handle, panel))
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.device is not None:
+            self.stop(self.handle, self.borrowed)
+            if self.borrowed:
+                if self.shared:
+                    self.device.spare = self.pending
+                self.device.lock.release()
+            else:
+                self.device.close()
+            self.device = self.handle = self.last = self.pending = None
+
+    def allocate(self):
+        w, h = self.size
+        if not self.shared:
+            return np.empty((h, w, 3), np.uint8)
+        return ScreenMap.allocate(w, h)
+
+    def prepare_next(self):
+        if self.pending is None:
+            if self.shared:
+                self.device.prepare_next()
+                self.pending, self.device.spare = self.device.spare, None
+            else:
+                self.pending = self.allocate()
+
+    def grab(self, after=0.0, tap=None):
+        # A desktop can be static (or present an identical frame). On input,
+        # wake immediately on a change and bound the wait for a no-op.
+        waited = C.c_double()
+        contact, x, y = tap or (0.0, -1, -1)
+        # Give a slow first pen promotion the same redraw budget as later
+        # clicks. The deadline is a ceiling, never a sleep before capture.
+        deadline = max(time.perf_counter(), contact) + .080
+        if self.pending is None:
+            self.pending = self.allocate()
+        pixels = self.pending
+        changed = False
+        if tap:
+            # WGC can report the entire browser surface as dirty for a
+            # presentation that still shows the old button. Check a small
+            # patch in the actual downsampled picture as well. Coordinates
+            # here are relative to the captured monitor or window.
+            w, h = self.size
+            col, row = x * w // self.extent[0], y * h // self.extent[1]
+            patch = np.s_[max(0, row - 4):row + 5, max(0, col - 4):col + 5]
+        while True:
+            timeout = max(0, round(1000 * (deadline - time.perf_counter()))) if after else 0
+            hr = self.read(self.handle, pixels.ctypes.data, pixels.nbytes, after, contact,
+                           x, y, timeout, C.byref(waited))
+            self.check(hr)
+            if hr == 1:
+                if self.last is None:
+                    raise OSError("Windows did not supply an initial frame")
+                break
+            if self.last is None:
+                changed = True
+                break
+            changed = bool(self.compare(self.last.ctypes.data, pixels.ctypes.data, pixels.nbytes))
+            if changed and not tap:
+                break
+            if changed:
+                # A browser may first remove the translucent pressed-state
+                # highlight from an otherwise unchanged button. Treat small
+                # shifts (< 25% of a channel) as provisional. A substantial
+                # change wakes immediately. Always keep the latest picture
+                # if the click only changed something elsewhere.
+                delta = np.subtract(pixels[patch], self.last[patch], dtype=np.int16)
+                # A software pointer can arrive a refresh ahead of the
+                # app, even with WGC cursor capture disabled. Require a
+                # majority of this patch, including at a screen edge.
+                repaint = np.any(np.abs(delta) >= 64, axis=2)
+                if np.count_nonzero(repaint) * 2 > repaint.size:
+                    break
+            if not after or time.perf_counter() >= deadline:
+                break
+        if changed:
+            pixels.setflags(write=False)
+            self.last, self.pending = pixels, None
+        self.waited = waited.value
+        return self.last
+
+
 class ScaledCapture:
     """Scale on the way from the Windows desktop into a reusable top-down DIB.
 
@@ -278,13 +432,16 @@ class Desk(Screen):
             raise ValueError("the picture's sides must be positive multiples of 32")
         self.window = window
         self.panel = self.window_filter = None
+        self.local, self.waited = False, 0.0
+        self.contact = None
+        self.device = None
         self.virtual = virtual_screen()
         self.capture = None
         self.scaled = None
         self.direct = None
         self.backend = os.getenv("LIVE_CAPTURE", "auto").lower()
-        if self.backend not in ("auto", "dxgi", "gdi"):
-            raise ValueError("LIVE_CAPTURE must be auto, dxgi or gdi")
+        if self.backend not in ("auto", "wgc", "dxgi", "gdi"):
+            raise ValueError("LIVE_CAPTURE must be auto, wgc, dxgi or gdi")
         self.fallback = None
         if window:
             self.box = window_box(window)
@@ -319,11 +476,29 @@ class Desk(Screen):
         self.check()
         return Image.frombuffer("RGB", s.size, s.raw, "raw", "BGRX", 0, 1)
 
-    def look_after_action(self):
-        return self.look(after_action=True)
+    def look_after_action(self, after=None):
+        return self.look(after_action=True, after=after)
 
-    def look(self, after_action=False):
+    def look(self, after_action=False, after=None):
         self.check()
+        self.waited = 0.0
+        if self.backend == "wgc" or (self.backend == "auto" and self.local):
+            try:
+                if self.direct is None:
+                    self.direct = GraphicsCapture(self.box, self.size, self.panel, self.local, self.device)
+                taken = time.perf_counter()
+                tap, self.contact = self.contact, None
+                pixels = self.direct.grab((after or taken) if after_action else 0.0,
+                                          tap if after_action else None)
+                self.waited = self.direct.waited
+                self.backend = "wgc"
+                self.check()
+                return pixels, taken
+            except OSError as error:
+                if self.backend == "wgc" or isinstance(error, PermissionError):
+                    raise
+                self.pause()
+                self.fallback = str(error)
         if self.panel and self.window_filter is None:
             self.window_filter = WindowFilter(self.panel, self.box)
         if self.backend != "gdi":
@@ -359,6 +534,10 @@ class Desk(Screen):
             self.direct.close()
             self.direct = None
 
+    def prepare_next(self):
+        if self.backend == "wgc":
+            self.direct.prepare_next()
+
     def close(self):
         self.pause()
         if self.scaled is not None:
@@ -383,9 +562,15 @@ class Desk(Screen):
         if p is None:
             raise RuntimeError("pointer is outside the selected screen")
         if self.window:
-            hit = window_at(W.POINT(self.left + p[0], self.top + p[1]))
-            if ancestor(hit, 2) != self.window:  # GA_ROOT
-                raise RuntimeError("another window covers the test target")
+            self.target(self.left + p[0], self.top + p[1])
+        return p
+
+    def target(self, x, y):
+        hit = window_at(W.POINT(x, y))
+        root = ancestor(hit, 2) if hit else None  # GA_ROOT
+        if self.window and root != self.window:
+            raise RuntimeError("another window covers the test target")
+        return root
 
 
 VK = {
@@ -416,7 +601,16 @@ class Hands(Actions):
     def __init__(self, desk, cmd="ctrl", typing_ms=1.0, *, draw=None):
         self.down = []  # actual presses, including transient chords and drag buttons
         self.draw = draw
+        self.pen = None
+        self.tap_enabled = os.getenv("LIVE_CLICK", "auto") != "mouse"
+        self.taps = 0
         super().__init__(desk, cmd, typing_ms)
+
+    def close(self):
+        super().close()
+        if self.pen:
+            self.close_pen(self.pen)
+            self.pen = None
 
     def _guard(self):
         if self.active.is_set():
@@ -482,16 +676,90 @@ class Hands(Actions):
         dy = absolute(self.desk.top + self.at[1], y, h)
         send(Input(mouse=Mouse(dx, dy, 0, 0xC001)))  # ABSOLUTE | VIRTUALDESK | MOVE
 
+    def _click(self, p, b, n):
+        if n != 1 or not getattr(self.desk, "local", False):
+            return super()._click(p, b, n)
+        if p and b == 1 and not self.down and self.tap_enabled and self._tap_at(p):
+            return
+        # SendInput serializes the events. Keep the pointer/focus and
+        # click-through checks between move and press, without timer gaps.
+        if p:
+            self._move(p)
+        self._button(b, True)
+        self._button(b, False)
+
+    def _glide(self, p):
+        # The model may send down and up on separate turns at the same
+        # coordinates. Avoid ten identical moves, but honor a real drag
+        # or a cursor that has moved since the previous action.
+        if getattr(self.desk, "local", False) and self.at == (round(p[0]), round(p[1])):
+            self._guard()
+            if self.desk.pointer() == self.at:
+                return
+        super()._glide(p)
+
+    def prepare_input(self):
+        # Register the device during inference. No input is sent here.
+        if self.pen is not None or not self.tap_enabled:
+            return
+        dll = native()
+        self.tap = api("pen_tap", C.c_long, W.HANDLE, W.LONG, W.LONG, dll=dll)
+        self.close_pen = api("pen_close", None, W.HANDLE, dll=dll)
+        self.pen = api("pen_open", W.HANDLE, dll=dll)()
+        if not self.pen:
+            self.tap_enabled = False
+
+    def _tap_target(self, x, y):
+        return self.desk.target(x, y)
+
+    def _tap_at(self, p):
+        self._guard()
+        self.prepare_input()
+        if not self.pen:
+            return False
+        x, y = round(p[0]), round(p[1])
+        px, py = self.desk.left + x, self.desk.top + y
+        # Background windows, menus and held modifiers keep
+        # mouse semantics. Never send directly to a background HWND.
+        target = self._tap_target(px, py)
+        if not target or target != foreground() or any(
+                key_state(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 91, 92)):
+            return False
+        self._guard()
+        hr = self.tap(self.pen, px, py)
+        if hr != 0:
+            self.close_pen(self.pen)
+            self.pen = None
+            self.tap_enabled = False
+            if hr < 0:
+                raise OSError(f"Windows could not deliver the tap (HRESULT 0x{hr & 0xffffffff:08x})")
+            return False
+        self.at = x, y
+        # Windows promoted the first pen contact to mouse input in about
+        # 20-30 ms here, then 2-4 ms. Coalesce early presentations while
+        # input is in flight, without holding up the input worker.
+        self.desk.contact = (time.perf_counter() + (.004 if self.taps else .032), x, y)
+        self.taps += 1
+        return True
+
     def _button(self, button, down):
+        point = None
         if down:
             self._guard()
-            self.desk.check_pointer()
+            point = self.desk.check_pointer()
         if button in (4, 5):
             if down:
                 send(Input(mouse=Mouse(0, 0, 120 if button == 4 else -120, 0x0800)))
             return
         flag = BUTTON[button][0 if down else 1]
         self._press_input(("button", button), Input(mouse=Mouse(0, 0, 0, flag)), down)
+        if getattr(self.desk, "local", False):
+            # The fallback mouse path can race unrelated presentations too.
+            # Remember the hit before DesktopHands restores the user's cursor.
+            if not down and self.mouse_held:
+                point = self.at
+            if point is not None:
+                self.desk.contact = (time.perf_counter(), *point)
 
     def type(self, text):
         for ch in text:

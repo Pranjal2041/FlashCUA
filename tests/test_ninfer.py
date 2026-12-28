@@ -4,10 +4,10 @@ Run from the repository root with python -m unittest discover -s tests.
 """
 import asyncio
 import json
+import mmap
 import os
 import re
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -219,6 +219,20 @@ class HistoryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(collapsed.index(True), collapse)
                 self.assertEqual(s.ctx.shown(s.ctx.cut), 24 + turns - collapse)
 
+    async def test_windows_history(self):
+        """Shorten stale visual history, keep the goal and reuse each ordinary prefix."""
+        for w, h in [(1280, 736), (1920, 1088)]:
+            with self.subTest(w=w, h=h):
+                s = await self.play(49, w, h, **ninfer.windows_history(w, h))
+                self.assertEqual(s.keep, (8, 32))
+                prompts = self.engine.prompts
+                self.assertEqual(len(images(prompts[7])), 8)
+                self.assertLess(len(images(prompts[-1])), 33)
+                self.assertIn("Play the game.", text(prompts[-1]))
+                self.assertEqual((images(prompts[-1])[-1].w, images(prompts[-1])[-1].h), (w, h))
+                reused = sum(self.goes_on(prev, current) for prev, current in zip(prompts, prompts[1:]))
+                self.assertGreaterEqual(reused, 36)
+
     def goes_on(self, old, new):
         """Does `new` start with all of `old`? If not, `old` must have a mark where the two part."""
         old_parts = [part for part in old if part is not ninfer.CACHE_MARK]
@@ -360,14 +374,14 @@ class GrammarTest(unittest.TestCase):
         "scroll!-3,500,500,(ctrl,)", "scroll!10", "scroll!0,4,5",
         "key!ctrl,a", 'key!ctrl,"+"', 'key!"1"', "key!F5", "keydown!shift,right", "keyup!", "keyup!shift",
         'type!"text"', 'type!"x"', r'type!"\n"', r'type!"a \"b\" \\ \n \u00abc\u00bb é 你好 > , !"',
-        'answer!"42"', "noop!", 'done!"I did it."', "done!", 'fail!"no"',
+        'answer!"42"', 'type!"ª¬º¼ 🖱 Ω 漢字"', "noop!", 'done!"I did it."', "done!", 'fail!"no"',
         "point!1,2", "mark!1,2,3,4", "arrow!1,2,3,4", 'note!5,6,"here"', "clear!",
     ]
     BAD = [
         "click!1", "click!1,2,3", "click", "Click!1,2", "click!-1,2", "click!12345,2", "jump!1,2",
         "drag!1,2", "scroll!1,2",
         'type!text', 'type!""', 'type!"a', 'type!"a"b"', 'type!"«"', 'type!"\n"', r'type!"\q"', r'type!"\u12"',
-        "key!", "key!1", "noop!:", "note!1,2", "click!1,2:noop!", "click!1,2>noop!",
+        'type!"a»b"', 'type!"a«b"', "key!", "key!1", "noop!:", "note!1,2", "click!1,2:noop!", "click!1,2>noop!",
     ]
 
     def test_events(self):
@@ -477,8 +491,12 @@ class FakeNinfer:
         for part in prompt:
             if isinstance(part, dict) and "pixels" in part:
                 pixels, size = part["pixels"], part["width"] * part["height"] * 3
-                memory = (ninfer.SHARED_MEMORY / pixels["shared_memory"]).read_bytes()
-                self.images[part["id"]] = memory[pixels["offset"]:pixels["offset"] + size]
+                start, name = pixels["offset"], pixels["shared_memory"]
+                if sys.platform == "win32":
+                    with mmap.mmap(-1, start + size, tagname="Local\\" + name, access=mmap.ACCESS_READ) as memory:
+                        self.images[part["id"]] = memory[start:start + size]
+                else:
+                    self.images[part["id"]] = (ninfer.SHARED_MEMORY / name).read_bytes()[start:start + size]
         return all(part["id"] in self.images for part in prompt
                    if isinstance(part, dict) and part["type"] == "image")
 
@@ -490,10 +508,6 @@ class FakeNinfer:
 
 class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        if sys.platform == "win32":
-            # Exercise the Linux backend with its fake peer, without /dev/shm.
-            folder = self.enterContext(tempfile.TemporaryDirectory())
-            self.enterContext(patch.object(ninfer, "SHARED_MEMORY", Path(folder)))
         self.ninfer = FakeNinfer()
         self.url = await self.ninfer.start()
         self.engine = await self.enterAsyncContext(ninfer.Engine(self.url, "qwen", "secret"))
@@ -567,6 +581,19 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
     async def test_shared_memory_is_cleaned_up(self):
         """Also when the request is cancelled before ninfer answers."""
         def files():
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                # mmap.mmap would recreate a missing section, so only open it.
+                open_mapping = ctypes.windll.kernel32.OpenFileMappingW
+                open_mapping.restype = wintypes.HANDLE
+                part = next(p for p in self.ninfer.requests[0]["prompt"] if isinstance(p, dict) and "pixels" in p)
+                name = "Local\\" + part["pixels"]["shared_memory"]
+                handle = open_mapping(4, False, name)     # FILE_MAP_READ
+                if not handle:
+                    return []
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+                return [name]
             return list(ninfer.SHARED_MEMORY.glob(f"ninfer-flashcua-{os.getpid()}-*"))
 
         self.ninfer.delay = 5
@@ -675,7 +702,7 @@ class ClientTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.engine, "model", "other"):
             await assert_refused("serves qwen, not other")
         with patch.object(ninfer, "ROUTE", "/v1/other"):
-            await assert_refused("flashcua-live")
+            await assert_refused("FlashCUA Windows" if sys.platform == "win32" else "flashcua-live")
         self.ninfer.context = 8192
         await assert_refused("takes 8192 tokens.*--max-context")
         async with ninfer.Engine("http://127.0.0.1:9", "qwen") as nobody:

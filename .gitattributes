@@ -4,3 +4,5 @@
 *.py text eol=lf
 *.cu text eol=lf
 *.cuh text eol=lf
+live/ninfer/*.h text eol=lf
+live/ninfer/*.inc text eol=lf

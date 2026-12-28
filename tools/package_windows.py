@@ -1,4 +1,4 @@
-"""Bundle the Windows control panel and Rust transport into FlashCUA.exe."""
+"""Bundle the Windows control panel, local Live server and Rust transport into FlashCUA.exe."""
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +30,7 @@ def package():
         "--name", "FlashCUA", "--distpath", BUILD, "--workpath", work, "--specpath", work,
         "--paths", LIVE, "--paths", ROOT / "ril", "--paths", ROOT / "tools", "--icon", icon,
         "--add-binary", f"{dll};.", "--add-binary", f"{capture};.", "--add-binary", f"{bar};.",
+        "--add-data", f"{LIVE / 'prompt.txt'};.",
         "--hidden-import", "mss.windows", "--hidden-import", "win32timezone",
         LIVE / "windows.py",
     ], check=True, cwd=ROOT)

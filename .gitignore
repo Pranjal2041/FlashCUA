@@ -14,6 +14,7 @@
 /tools/*
 !/tools/*.py
 !/tools/*.sh
+!/tools/windows_click_test.html
 !/tools/overlays.json
 !/tools/requirements*.txt
 !/tests/
@@ -66,7 +67,9 @@ __pycache__/
 !/live/*.py
 !/live/capture.cpp
 !/live/window_filter.h
+!/live/graphics_capture.h
 !/live/escape.cpp
+!/live/pointer.cpp
 !/live/win/
 /live/win/*
 !/live/win/*.cs
@@ -88,6 +91,12 @@ __pycache__/
 /live/mac/Live.app/
 !/live/net/
 /live/net/target/
+!/live/ninfer/
+/live/ninfer/*
+!/live/ninfer/*.h
+!/live/ninfer/*.cu
+!/live/ninfer/*.inc
+!/live/ninfer/*.patch
 !/live/real/
 !/live/evals/
 !/asr/

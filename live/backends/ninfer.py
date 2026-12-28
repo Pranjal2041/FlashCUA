@@ -10,7 +10,9 @@ import asyncio
 import contextlib
 import json
 import math
+import mmap
 import os
+import secrets
 import signal
 import sys
 import tempfile
@@ -56,6 +58,10 @@ SHARED_MEMORY = Path("/dev/shm")
 # type!A1:G2001. When it was held to a quote there, it closed the quote at once, typed nothing and
 # tried the same again.
 PLAIN = r'[^"\\«»\x00-\x1f]'
+if sys.platform == "win32":
+    # The bundled XGrammar compiles negated classes against ASCII only. Spell
+    # out the permitted Unicode scalar values so « and » stay delimiters.
+    PLAIN = r'[\x20-\x21\x23-\x5b\x5d-\u00aa\u00ac-\u00ba\u00bc-\ud7ff\ue000-\U0010ffff]'
 ESCAPE = r'"\\" (["\\/ntr] | "u" [0-9a-fA-F]{4})'
 GRAMMAR = r'''
 root ::= "«" event "»"
@@ -89,6 +95,16 @@ class NinferError(RuntimeError):
 
 def image_tokens(w, h):
     return (w // 32) * (h // 32)
+
+
+def windows_history(w, h):
+    """Bound stale screenshots and the cost of rebuilding a prefix on the 3090.
+
+    The budget is for 1280x736. Leave space for a whole batch even at 1920x1088.
+    Session._settings still caps this by the actual server context.
+    """
+    extra = max(0, image_tokens(w, h) - image_tokens(1280, 736))
+    return {"keep": [8, 32], "full": 14000 + DEFAULTS["full_keep"] * extra}
 
 
 # ---- the history
@@ -210,6 +226,33 @@ class Context(session.Context):
 @contextlib.contextmanager
 def shared_pixels(frames):
     """Put the pixels of `frames` into shared memory for one request. -> where ninfer finds them, by name"""
+    if not frames:
+        yield {}
+        return
+    if sys.platform == "win32":
+        # Local capture writes RGB straight into an immutable named section.
+        # The memoryview keeps it alive for retries and for history rebuilds.
+        places, remaining = {}, []
+        for frame in frames:
+            pixels = getattr(frame.raw, "obj", None)
+            name = getattr(getattr(pixels, "base", None), "shared_name", None)
+            if name and not pixels.flags.writeable and frame.raw.readonly:
+                places[frame.ident] = {"shared_memory": name, "offset": 0, "immutable": True}
+            else:
+                remaining.append(frame)
+        if not remaining:
+            yield places
+            return
+        # Windows keeps the section alive until the last handle closes, even on
+        # cancellation or process exit. Keep our handle until the HTTP reply.
+        name = "ninfer-flashcua-" + secrets.token_hex(16)
+        size = sum(len(frame.raw) for frame in remaining)
+        with mmap.mmap(-1, size, tagname="Local\\" + name) as mapping:
+            for frame in remaining:
+                places[frame.ident] = {"shared_memory": name, "offset": mapping.tell()}
+                mapping.write(frame.raw)
+            yield places
+        return
     # mkstemp makes a file that only this user can open.
     fd, path = tempfile.mkstemp(prefix=f"ninfer-flashcua-{os.getpid()}-", dir=SHARED_MEMORY)
     places, offset = {}, 0
@@ -240,9 +283,11 @@ class Engine:
         self.model = model
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.context = math.inf     # tokens that the server takes. check() asks for it
+        self.can_preencode = False
 
     async def __aenter__(self):
-        remove_leftovers()
+        if sys.platform != "win32":
+            remove_leftovers()
         # ninfer takes 7 ms to accept a connection, so it is kept from one turn to the next.
         # ninfer closes it after 5 idle seconds, so none is used again after 4.
         connector = aiohttp.TCPConnector(keepalive_timeout=4)
@@ -267,6 +312,9 @@ class Engine:
         if self.model not in models:
             raise NinferError(f"{self.url} serves {', '.join(models)}, not {self.model}")
         if not has_route:
+            if sys.platform == "win32":
+                raise NinferError(f"the ninfer server at {self.url} has no {ROUTE}: "
+                                  "build the FlashCUA Windows server (live/README.md)")
             raise NinferError(f"the ninfer server at {self.url} has no {ROUTE}: "
                               "it must be built from the branch flashcua-live (live/README.md)")
         self.context = models[self.model]["max_model_len"]
@@ -293,15 +341,32 @@ class Engine:
         if grammar:
             options["structured_outputs"] = {"grammar": grammar}
 
+        trace = self.last_request = {"begin": now()}
         response = await self._ask(options, prompt)
+        trace["headers"] = now()
+        self.can_preencode = response.headers.get("X-FlashCUA-Preencode") == "1"
+        if request_id := response.headers.get("X-FlashCUA-Request"):
+            trace["request"] = int(request_id)
+            if "X-FlashCUA-Prepared" in response.headers:
+                trace["received"] = float(response.headers["X-FlashCUA-Received"])
+                trace["prepared"] = float(response.headers["X-FlashCUA-Prepared"])
         events = self._events(response)
         answer = Answer(thinking)
         history = [answer]
         try:
             async for event in events:
+                trace.setdefault("stream", now())
                 text = answer.add(event)
                 if not text and not answer.finished:
                     continue
+                trace.setdefault("first", now())
+                trace["last"] = now()
+                # NInfer can sample control tokens before there is text to
+                # publish. The native cumulative observation ends at the
+                # current delta, unlike the full decode timer after drain.
+                if (timings := event.get("timings")) and "predicted_ms" in timings:
+                    trace["decode_ms"] = timings["predicted_ms"]
+                    trace.setdefault("before_first_delta_ms", timings["predicted_ms"])
                 yield Delta(
                     text=text, token_ids=history,
                     finished=answer.finished,
@@ -324,6 +389,23 @@ class Engine:
                             answer.add(event)
             # ninfer cancels a request whose connection is closed. After the end of the stream this does nothing.
             response.close()
+            trace["closed"] = now()
+
+    async def preencode(self, image):
+        """Warm the image embedding cache without touching the active text sequence."""
+        if not self.can_preencode:
+            raise NinferError("NInfer did not advertise image pre-encoding")
+        start = now()
+        options = {"model": self.model, "preencode": True, "max_tokens": 1, "stream": False}
+        async with await self._ask(options, [image]) as response:
+            body = await response.json()
+            if body.get("usage", {}).get("completion_tokens") != 0:
+                raise NinferError("Image pre-encoding returned language tokens")
+            # This is an aggregate response. HTTP headers reach us after
+            # the work finishes, so use native admission for the start.
+            return dict(request=int(response.headers["X-FlashCUA-Request"]), begin=start,
+                        headers=float(response.headers.get("X-FlashCUA-Prepared", start)),
+                        closed=now(), thumbnail=True)
 
     async def _ask(self, options, prompt):
         """The response to a prompt."""
@@ -383,7 +465,8 @@ class Engine:
 async def client(argv=()):
     """The checked Engine for the server that the environment names. Problems with it end the program."""
     # local.sh stops server.py with SIGTERM. End as after an error, so that no pixels stay in shared memory.
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    if sys.platform != "win32":
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
     url = os.environ.get("NINFER_URL", "http://127.0.0.1:8000")
     model = os.environ.get("NINFER_MODEL", "qwen4-35b-a3b")
     try:
@@ -424,8 +507,8 @@ class Session(session.Session):
         super()._settings()
         self.link.send(wire.LOG, wire.ctrl(units=self.units, after_input_ms=self.settle))
         # 2500: the newest screenshot and new words. They and the answer come on top of the history.
-        room = self.engine.context - int(self.o.get("max_tokens", 1500)) - 2500
-        self.full = min(self.full, room)
+        self.history_room = self.engine.context - int(self.o.get("max_tokens", 1500)) - 2500
+        self.full = min(self.full, self.history_room)
         # The grammar allows one event and no words before it.
         self.grammar = GRAMMAR if self.one and not self.words else None
         self.ctx.mark_newest = self.grammar is None

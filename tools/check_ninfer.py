@@ -1,4 +1,4 @@
-"""Check the local profile with the real model, on a running ninfer server. Takes less than a minute.
+"""Check the local profile with the real model, on a running ninfer server.
 
   python tools/check_ninfer.py [--turns 60] [--size 1280x736]
 
@@ -45,7 +45,7 @@ LETTERS = np.array(list("abcdefghijklmnopqrstuvwxyz"))
 async def typing_speed(engine, grammar):
     """Tokens per second in one long type! event."""
     context = ninfer.Context(ninfer.Frames(engine))
-    context.start((ROOT / "live/prompt.txt").read_text(), False, "qwen4", "tool", "low")
+    context.start((ROOT / "live/prompt.txt").read_text(encoding="utf-8"), False, "qwen4", "tool", "low")
     pieces, shown, _ = context.prompt(0, 0, say=STORY)
     prompt = context.parts(pieces, shown)
     sampling = {"temperature": 1.0, "top_p": .95, "top_k": 20}
@@ -69,9 +69,9 @@ async def check_typing(engine):
 class Game:
     """A page of text with a green button."""
 
-    def __init__(self, w, h):
+    def __init__(self, w, h, seed=None):
         self.w, self.h = w, h
-        self.random = np.random.default_rng(int(time.time()))
+        self.random = np.random.default_rng(seed)
         self.move()
 
     def move(self):
@@ -111,14 +111,23 @@ class Client:
 
     def send(self, kind, data):
         if kind == wire.LOG and "turn" in (message := json.loads(data)):
-            self.turns.put_nowait(message["turn"])
+            # Capture these alongside the log. An idle prime can shrink the
+            # history before the consumer gets a chance to inspect it.
+            turn = message["turn"]
+            turn["history"] = len(self.ctx.turns)
+            turn["full_from"] = self.ctx.full_from
+            self.turns.put_nowait(turn)
 
 
-async def play(engine, turns, w, h):
+async def play(engine, turns, w, h, seed=None):
     """-> the turns as the session logs them, and how often the model did what"""
-    game, client, did, log = Game(w, h), Client(), Counter(), []
-    options = {"dump": False, "machine": "an Ubuntu Linux computer", "settle_ms": 0}
+    game, client, did, log = Game(w, h, seed), Client(), Counter(), []
+    machine = "a Windows computer" if sys.platform == "win32" else "an Ubuntu Linux computer"
+    options = {"dump": False, "machine": machine, "settle_ms": 0}
+    if sys.platform == "win32":
+        options.update(ninfer.windows_history(w, h))
     session = ninfer.Session(engine, client, ninfer.Frames(engine), options)
+    client.ctx = session.ctx
     session._say(now(), 0, GAME)
     # An error in the session also ends the loop below.
     async with asyncio.TaskGroup() as group:
@@ -160,9 +169,11 @@ def report(log, did, w, h):
     kinds = {"ordinary": [], "made small": [], "collapsed": []}
     for n, turn in enumerate(log[1:], 1):
         turn["read"] = turn["prompt"] - turn["cached"]
-        if turn["cut"] != log[n - 1]["cut"]:
+        prev = log[n - 1]
+        # A trim can remove turns and leave cut unchanged.
+        if turn["cut"] != prev["cut"] or turn["history"] != prev["history"] + 1:
             kinds["collapsed"].append(turn)
-        elif n % ninfer.DEFAULTS["full_keep"] == 0:
+        elif turn["full_from"] != prev["full_from"]:
             kinds["made small"].append(turn)
         else:
             kinds["ordinary"].append(turn)
@@ -185,11 +196,14 @@ def report(log, did, w, h):
     assert did["hits"] >= max(.8 * clicks, len(log) / 2), "the clicks miss the button"
 
 
-async def main(turns, size):
+async def main(turns, size, seed=None):
     w, h = map(int, size.split("x"))
+    if seed is None:
+        seed = int(time.time())
+    print(f"test screens {w}x{h}, seed {seed}")
     async with ninfer.client() as engine:
         await check_typing(engine)
-        report(*await play(engine, turns, w, h), w, h)
+        report(*await play(engine, turns, w, h, seed), w, h)
 
 
 if __name__ == "__main__":
@@ -198,5 +212,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--turns", type=int, default=60)
     parser.add_argument("--size", default="1280x736", help="of the screens")
+    parser.add_argument("--seed", type=int, help="repeat the same button positions and screen text")
     args = parser.parse_args()
-    asyncio.run(main(args.turns, args.size))
+    if args.turns < 2:
+        parser.error("at least two turns are needed to test prompt reuse")
+    asyncio.run(main(args.turns, args.size, args.seed))

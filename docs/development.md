@@ -1,6 +1,6 @@
 # Developing FlashCUA
 
-Follow the [Linux quickstart](../README.md#build-and-check-the-source) first. Run the commands below from the repository root with the same virtual environment active. For the Windows client, see [Windows development and testing](../live/WINDOWS.md).
+Follow the [Linux quickstart](../README.md#build-and-check-the-source) first. Run the commands below from the repository root with the same virtual environment active. For the Windows client and local GPU build, see [Windows development and testing](../live/WINDOWS.md).
 
 ## Run the checks
 
@@ -46,9 +46,9 @@ The unit tests and the virtual desktop check cover [ninfer backend](../live/back
 .venv/bin/python tools/check_ninfer.py
 ```
 
-After a change to the history, also run it with `--turns 230`. The oldest screenshots are only collapsed in a session of that length.
+After a change to the history, also run it with `--turns 230` to include repeated history changes. On Windows, `python live/windows.py benchmark --turns 230 --seed 3090` starts and stops a private NInfer process, runs the [serialized route checks](../tools/check_ninfer_windows.py) and exercises the shorter Windows history. A seed fixes the screen sequence. Sampling can still vary.
 
-Run `python live/windows.py test` for scripted Win32 input, Unicode, drag, scroll and emergency-stop coverage. Use `--relay HOST:PORT` to exercise an existing Live server.
+Run `python live/windows.py test` for scripted Win32 input, Unicode, drag, scroll and emergency-stop coverage. Use `python live/windows.py test --gpu --grid 16 --fullscreen` to time receipt of the actual mouse presses on a guarded grid. The [Windows guide](../live/WINDOWS.md#measure-the-local-gpu) distinguishes these measurements from the model-only benchmark.
 
 ## Reconstruct the vLLM changes
 

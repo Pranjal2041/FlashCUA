@@ -4,6 +4,8 @@ Live has a Swift panel on macOS, a [Windows panel and CLI](WINDOWS.md) and a com
 
 ## Profiles
 
+The table describes the Modal profiles. Local Qwen4 uses [ninfer on Linux](#run-locally-with-ninfer) or a [native Windows build on the RTX 3090](WINDOWS.md).
+
 | `LIVE_MODEL` | Hardware for each candidate | Default warm-up frames | Action coordinates | Speculative decoding |
 | --- | --- | --- | --- | --- |
 | `qwen4` (default) | One B300 or B200 | 1280×736 and 1920×1088 | 0–1279, 0–735 | MTP, 5 draft tokens, 6-token verify kernel |
@@ -82,6 +84,10 @@ The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for
 
 ## Run locally with ninfer
 
+For Windows, follow the [Windows build and run instructions](WINDOWS.md). The desktop app runs the Live loop in the client process. It shares screenshots with the native SM 8.6 NInfer server through named Windows memory mappings. The separate Live server remains available for the CLI and remote clients.
+
+### Linux server
+
 [local.sh](local.sh) runs the live server on a Linux machine with its own GPU. The model runs in a [ninfer](https://github.com/Neroued/ninfer) server that you start yourself. The script never starts, stops or reconfigures it. Input is typed text, without speech recognition.
 
 Build ninfer from the branch `flashcua-live` of a fork (`git clone -b flashcua-live https://github.com/enie123/ninfer.git`). The branch adds the route `/v1/chat/serialized`, which upstream ninfer does not have. Run ninfer on the same machine and as the same user as `local.sh`, and not in a container, because screenshots reach it through shared memory.
@@ -108,7 +114,7 @@ The [ninfer backend](backends/ninfer.py) uses the same [Qwen chat template](mode
 
 ### Windows
 
-Follow the [Windows guide](WINDOWS.md) for build requirements and packaging. For a trusted remote session, run `python live/windows.py setup` and then `python live/windows.py panel --relay HOST:PORT` with the server's `LIVE_KEY`.
+For local inference use the [Windows guide](WINDOWS.md). For a trusted remote session, run `python live/windows.py setup` and then `python live/windows.py panel --relay HOST:PORT` with the server's `LIVE_KEY`.
 
 Click **Control computer** in the floating bar and press **Enter** to send your request. The microphone uses local Windows dictation. Follow-ups keep the session history. Press **Esc** once to stop a task, even from another app. Hover and click **×** to pause, then **×** again to quit. Screenshot recording is off by default in the bar. The CLI records changed frames by default, configurable with `--frames none`.
 

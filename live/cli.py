@@ -76,6 +76,7 @@ class Run:
         self.saver = ThreadPoolExecutor(2); self.rtt, self.stats = None, dict(frames=0, changed=0, bytes=0, skipped=0, steps=0, errors=0)
         self.saved = []
         self.settle, self.drawn = 0.0, 0.0                                     # settle: s that the server wants between an action and the next picture; drawn: when that is over
+        self.local = False
         self.ready = threading.Event()
         self.kick = threading.Event(); self.on_end = None                     # kick: a picture now, not at the next tick; on_end(status, text): the moment it has ended
         self.state = threading.Lock()
@@ -176,6 +177,13 @@ class Run:
         return ((self.ms(), self.task),) if frame == 0 else ()
 
     def next_tick(self, nxt):
+        if self.local:
+            # Only a new command or completed action needs a new frame.
+            # Ticking during inference can consume the action's first
+            # changed frame before that action has been acknowledged.
+            self.kick.wait(max(0, self.deadline - time.perf_counter()))
+            self.kick.clear()
+            return time.perf_counter()
         if not self.kick.wait(max(0, nxt - time.perf_counter())):
             nxt += .1  # an action can kick an immediate frame without shifting the ticks
         self.kick.clear()
@@ -212,8 +220,9 @@ class Run:
 
     def open(self, relay, options):
         """Connect and have the session set up (before the task, if there is time: nothing here needs the desktop). True once the server has answered."""
+        self.local = hasattr(relay, "connect")
         self.log("open", relay=str(relay), options=options, wall=self.wall0, monotonic_ms=self.t0 * 1000)
-        try: self.link = wire.Net(library()).connect(relay)
+        try: self.link = relay.connect() if self.local else wire.Net(library()).connect(relay)
         except ConnectionError as e: self.finish("no server", str(e)); return False
         if self.over.is_set(): return False
         self.log("connected", rtt=round(self.link.rtt(), 2)); self._start(self.receive)
@@ -224,7 +233,12 @@ class Run:
             for _ in range(10):
                 if self.over.is_set(): return
                 self.link.send(wire.CTRL, wire.ctrl(ping=self.ms())); time.sleep(.03)
-        self._start(pings)
+        if self.local:
+            self.desk.local, self.rtt = True, 0
+            self.desk.device = getattr(relay, "device", None)
+            if self.hands: self.hands.prepare_input()
+        else:
+            self._start(pings)
         t = time.perf_counter()
         while self.units is None and time.perf_counter() - t < 30 and not self.over.is_set():      # (the session answers once it is set up)
             if self.ready.wait(.005): break
@@ -240,6 +254,7 @@ class Run:
         W, H = self.desk.size; n, prev, base, nxt = 0, None, wire.NONE, time.perf_counter()
         self.deadline = time.perf_counter() + timeout
         last_drawn = 0
+        if self.local: self.kick.set()
         try:
             while not self.over.is_set():
                 nxt = self.next_tick(nxt)
@@ -254,6 +269,8 @@ class Run:
                 try:
                     if drawn == last_drawn:
                         cur, taken = self.desk.look()
+                    elif self.local:
+                        cur, taken = self.desk.look_after_action(drawn - self.settle)
                     else:
                         cur, taken = getattr(self.desk, "look_after_action", self.desk.look)()
                     last_drawn = drawn
@@ -263,14 +280,21 @@ class Run:
                 tc = self.ms(taken)
                 captured = self.ms()
                 if not self.capturing(): continue
-                if prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
+                if self.local:
+                    payload, b, share = b"", wire.NONE, int(cur is not prev)
+                elif prev is None or self.resync: payload, b, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
                 elif cur is prev: payload, b, share = b"", base, 0
                 else:
                     _, payload, share = delta_frame(cur, prev, "x", "y"); b = base
                     if share == 0: payload = b""
                 p = self.desk.pointer(); x, y = (wire.OFF, wire.OFF) if p is None else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
                 if not self.capturing(): continue
-                self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
+                if self.local:
+                    # The prompt needs the time we observed these pixels, not
+                    # when we started waiting for the desktop to update.
+                    self.link.send_frame(n, captured, acted, cur, share, x, y)
+                else:
+                    self.link.send(wire.FRAME, wire.frame(n, tc, b, W, H, acted, payload, x, y))
                 self.stats["frames"] += 1; self.stats["bytes"] += len(payload)
                 self.log("frame", n=n, requested=round(requested, 2), taken=round(tc, 2), captured=round(captured, 2),
                          present_wait=round(getattr(self.desk, "waited", 0) * 1000, 3),
@@ -279,10 +303,12 @@ class Run:
                 if self.a.frames == "all" or (share > 0 and self.a.frames == "changed"):
                     self.saver.submit(self.save, n, cur)
                 prev, base, n = cur, n, n + 1
-                if n % 20 == 0: self.link.send(wire.CTRL, wire.ctrl(ping=self.ms()))
+                if not self.local and n % 20 == 0: self.link.send(wire.CTRL, wire.ctrl(ping=self.ms()))
                 for sent, words in self.requests(n - 1):
                     self.link.send(wire.SAY, wire.say(sent, words))
                     self.log("say", text=words)
+                if self.local:
+                    self.desk.prepare_next()
         except KeyboardInterrupt: self.finish("interrupted")
         return self.close()
 
@@ -319,7 +345,9 @@ class Run:
         return self.write_report(self.result or dict(status="?"), final_saved)
 
     def duration(self, outcome):
-        return dict(seconds=round(self.ms() / 1e3, 2))
+        # The local task is over before the final screenshot and report I/O.
+        elapsed = outcome.get("at") if self.local else None
+        return dict(seconds=round((elapsed if elapsed is not None else self.ms()) / 1e3, 2))
 
     def write_report(self, outcome, final_saved=False):
         r = dict(task=self.task, **outcome, **self.duration(outcome), started=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.wall0)),
@@ -327,20 +355,48 @@ class Run:
         r.update(recording=self.a.frames, saved=len(self.saved), final_saved=final_saved)
         if hasattr(self.desk, "backend"):
             r.update(capture=self.desk.backend, capture_fallback=self.desk.fallback)
+        if self.local:
+            r.update(transport="local", pen_taps=getattr(self.hands, "taps", 0))
         (self.out / "run.json").write_text(json.dumps(r, indent=1)); report(self.out, r, list(self.saved)); return r
 
 
 # ---- the page of a run
+def local_timings(events):
+    from windows_latency import client_summary
+    try:
+        count, stages = client_summary(events)
+    except (KeyError, ValueError, TypeError):
+        # A missing or interrupted trace must not prevent the task report.
+        return "<p>Click timings unavailable for this session.</p>"
+    if not count:
+        return ""
+    tiles = "".join(
+        f"<div>{label}<strong>{median:.2f} ms</strong><small>p95 &nbsp;{p95:.2f} ms</small></div>"
+        for label, median, p95 in stages)
+    return f"""<section class=latency>
+<h2>Median timings for {count} single-click {'turn' if count == 1 else 'turns'}</h2>
+<div class=metrics>{tiles}</div>
+<p>Active overhead excludes desktop wait, model streaming and time blocked on earlier history work.
+Total runs from the capture request through Windows input submission. Target receipt is measured separately in the grid test.</p>
+</section>"""
+
+
 def report(out, r, frames):
     ev = [json.loads(l) for l in (out / "events.jsonl").read_text().splitlines() if l.strip()]
     # A reused --out can contain pictures from an entirely different task.
-    taken = {e["n"]: e["taken"] for e in ev if e["kind"] == "frame"}
+    local = r.get("transport") == "local"
+    result = r.get("text") or ""
+    if local:
+        result = display_result(result)
+    taken = {e["n"]: e.get("requested", e["taken"]) if local else e["taken"] for e in ev if e["kind"] == "frame"}
     turns = {e.get("n"): e for e in ev if e["kind"] == "turn"}; steps = {}; carried = {e["act"]: e["done"] for e in ev if e["kind"] == "carried"}
     errors = {}
     for e in ev:
         if e["kind"] == "step": steps.setdefault(e["act"], []).append(e)
         if e["kind"] == "error": errors.setdefault(e["act"], []).append(e["error"])
-    U = r.get("units") or [1279, 735]; said = next((e["t"] for e in ev if e["kind"] == "say"), 0)
+    U = r.get("units") or [1279, 735]
+    origin = min(taken.values(), default=0) if local else next((e["t"] for e in ev if e["kind"] == "say"), 0)
+    show_screen = bool(frames) or not local
     def marks(n):
         """where the action's steps point, over its screenshot"""
         out = []
@@ -362,21 +418,36 @@ def report(out, r, frames):
         st = "<br>".join(html.escape(f"{s['step'][1] + '!' + ','.join(s['step'][2]) if s['step'][0] == 'event' else 'type ' + repr(s['step'][1])}  {s['done'] - s['got']:.0f} ms") for s in steps.get(n, []) if "done" in s)
         tu = turns.get(n, {}); tk = f"{tu.get('prompt', '')} / {tu.get('tokens', '')}" if tu else ""
         th = (tu.get("thought") or "").replace("<think>", "").strip(); th = f"<details><summary>thought ({len(th)} chars)</summary><pre>{html.escape(th)}</pre></details>" if th else ""
-        rows.append(f"<tr class='{'q' if quiet else ''}'><td>{n}</td><td>{((tf or 0) - said) / 1e3:.2f}</td><td>{shot(f, n)}</td><td>{th}<pre>{html.escape(e['text'])}</pre>"
+        elapsed = f"{(tf - origin) / 1e3:.2f}" if tf is not None else ""
+        screen = f"<td>{shot(f, n)}</td>" if show_screen else ""
+        rows.append(f"<tr class='{'q' if quiet else ''}'><td>{n}</td><td>{elapsed}</td>{screen}<td>{th}<pre>{html.escape(e['text'])}</pre>"
                     + "".join(f"<div class=err>{html.escape(x)}</div>" for x in errors.get(n, [])) + f"</td><td class=st>{st}</td><td>{lat}</td><td>{done}</td><td>{tk}</td></tr>")
     ok = r.get("status") == "done"
     final = '<a href=final.png>final screen</a> · ' if r["final_saved"] else ""
+    if local:
+        backend = html.escape(str(r.get("capture", "")).upper())
+        transport = f"{backend} · local shared memory · no image bytes over HTTP"
+        timing = ("Frame times are relative to the first capture request. "
+                  "Each action includes the wait for its frame.")
+    else:
+        transport = f"{r.get('bytes', 0) / 1e6:.1f} MB · round trip {r.get('rtt') or 0:.1f} ms"
+        timing = "Frame time is relative to sending the task. Action times start at frame capture and include the network."
     (out / "index.html").write_text(f"""<!doctype html><meta charset=utf-8><title>{html.escape(r.get('task', '')[:80])}</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{{font:13px system-ui;margin:20px;background:#111;color:#ddd}} label{{display:inline-flex;align-items:center;white-space:nowrap;gap:3px}} pre,.st{{overflow-wrap:anywhere}} h1{{font-size:17px}} table{{border-collapse:collapse;width:100%}} td,th{{border-bottom:1px solid #333;padding:6px;vertical-align:top;text-align:left}}
 img{{width:320px;border-radius:4px;display:block}} .s{{position:relative;display:inline-block}} .m{{position:absolute;width:12px;height:12px;transform:translate(-50%,-50%);border:2px solid #f33;border-radius:50%;box-shadow:0 0 0 1px #fff}} pre{{white-space:pre-wrap;margin:0;font:12px ui-monospace}} .q{{opacity:.45}} .err{{color:#f80}} .st{{font:11px ui-monospace;color:#9a9}}
-summary{{color:#888;cursor:pointer;font-size:11px}} .b{{display:inline-block;padding:2px 8px;border-radius:9px;background:{'#164' if ok else '#633'}}} a{{color:#8bf}} .hide-q .q{{display:none}}</style>
+summary{{color:#888;cursor:pointer;font-size:11px}} .b{{display:inline-block;padding:2px 8px;border-radius:9px;background:{'#164' if ok else '#633'}}} a{{color:#8bf}} .hide-q .q{{display:none}}
+.latency{{margin:24px 0}} .latency h2{{font-size:15px}} .latency p,.metrics small{{color:#aaa}}
+.metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:1px;background:#333;font-variant-numeric:tabular-nums}}
+.metrics div{{padding:12px 14px;background:#1c1c1c}} .metrics strong{{display:block;font-size:20px;margin:4px 0;color:white}}
+.metrics div:nth-last-child(-n+2) strong{{color:#83e7c3}}</style>
 <h1>{html.escape(r.get('task', ''))}</h1>
-<p><span class=b>{html.escape(r.get('status', '?'))}</span> {html.escape(r.get('text') or '')}</p>
-<p>{r.get('seconds')} s · {len(rows)} actions · {r.get('steps')} steps · {r.get('errors')} errors · {r.get('frames')} pictures sent ({r.get('changed')} changed, {r.get('bytes', 0) / 1e6:.1f} MB, {r.get('skipped')} skipped)
- · round trip {r.get('rtt') or 0:.1f} ms · screen {r.get('screen')} sent as {r.get('size')} · {final}<a href=events.jsonl>events.jsonl</a> · <a href=run.json>run.json</a>
+<p><span class=b>{html.escape(r.get('status', '?'))}</span> {html.escape(result)}</p>
+<p>{r.get('seconds')} s · {len(rows)} actions · {r.get('steps')} steps · {r.get('errors')} errors · {r.get('frames')} frames ({r.get('changed')} changed, {r.get('skipped')} skipped)
+ · {transport} · screen {r.get('screen')} sent as {r.get('size')} · {final}<a href=events.jsonl>events.jsonl</a> · <a href=run.json>run.json</a>
  · <label><input type=checkbox onchange="document.body.classList.toggle('hide-q',this.checked)"> hide noop!</label></p>
-<p>Frame time is relative to sending the task. Action times start at frame capture and include the network.</p>
-<table><tr><th>#</th><th>Frame (s)</th><th>Screen</th><th>Response</th><th>Steps carried out</th><th>First / final update (ms)</th><th>Completed (ms)</th><th>Prompt / generated tokens</th></tr>
+{local_timings(ev) if local else ''}
+<p>{timing}</p>
+<table><tr><th>#</th><th>Frame (s)</th>{'<th>Screen</th>' if show_screen else ''}<th>Response</th><th>Steps carried out</th><th>First / final update (ms)</th><th>Completed (ms)</th><th>Prompt / generated tokens</th></tr>
 {''.join(rows)}</table>""", encoding="utf-8")
 
 
@@ -385,9 +456,8 @@ def endpoint(a):
     if a.relay: return a.relay
     p = Path(os.getenv("LIVE_RUN", HERE / ".run")) / "endpoint"
     if p.exists(): return p.read_text().strip()
-    if WINDOWS:
-        sys.exit("No Live server configured. Use --relay HOST:PORT or set the endpoint file in LIVE_RUN.")
-    sys.exit("no server: give --relay, or start one with live/serve.sh")
+    start = "python live/windows.py local" if WINDOWS else "live/serve.sh"
+    sys.exit(f"no server: give --relay, or start one with {start}")
 
 
 def slug(s): return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40] or "task"

@@ -45,6 +45,19 @@ class DesktopHands(win.Hands):
             self._gap(20)
             super()._guard()
 
+    def _tap_target(self, x, y):
+        target = super()._tap_target(x, y)
+        if target and target == self.panel:
+            # Windows routes a pen press asynchronously. Let the bar stay
+            # transparent to hit testing through delivery, then restore it
+            # on the UI thread. Always check the actual foreground target.
+            import win32gui
+            win32gui.SendMessageTimeout(self.panel, 0x8002, 2, 0, 2, 200)
+            target = super()._tap_target(x, y)
+            if not target or self.owns(target):
+                raise RuntimeError("Live could not reach the app under the bar.")
+        return target
+
     def _button(self, button, down):
         import win32gui
         keep = False
@@ -71,8 +84,9 @@ class DesktopHands(win.Hands):
         return (point.x - self.desk.left - x) ** 2 + (point.y - self.desk.top - y) ** 2 <= 4
 
     def _next_job(self):
-        # Let the app receive the click before restoring on the input thread.
-        # Leave the pointer alone if the user moved it or new input arrived.
+        # A pen tap moves the Windows pointer asynchronously. Like the Mac
+        # client, let the app receive it, then restore on the input thread
+        # only if the user hasn't moved and no further action has arrived.
         if self.give_back is not None:
             deadline, self.give_back = self.give_back, None
             try:
@@ -233,6 +247,7 @@ class Client:
     def __init__(self, args, emit, events, loading):
         self.args, self.emit, self.events = args, emit, events
         self.loading = loading
+        self.local = None
         self.queued = []
         self.run = self.worker = self.report = None
         self.scope = self.hwnd = self.pid = None
@@ -308,8 +323,9 @@ class Client:
         # its input worker with a new one, or replay the cancelled instruction.
         if self.worker:
             return
-        relay = cli.endpoint(args)
-        cli.load_key()
+        relay = self.local or cli.endpoint(args)
+        if not self.local:
+            cli.load_key()
         args.frames, args.display = recording, display
         options = {"dump": False, "machine": args.machine}
         desk = cli.capture(args)
@@ -346,7 +362,9 @@ class Client:
             self.emit("loading", text=data)
         elif kind == "ready":
             self.loading = False
-            cli.endpoint(self.args)
+            self.local = data
+            if not self.local:
+                cli.endpoint(self.args)
             self.emit("ready")
             self.submit()
         elif kind == "failure":
@@ -403,7 +421,7 @@ class Client:
                 os.startfile(self.report)
 
 
-def main(argv):
+def main(argv, launch=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--relay", help="Live server host:port")
     parser.add_argument("--display", type=int, help="monitor number, starting at 1")
@@ -415,7 +433,8 @@ def main(argv):
     bar = Path(cli.library()).resolve().with_name("LivePanel.exe")
     if not bar.is_file():
         raise RuntimeError("Missing LivePanel.exe. Run python live/windows.py setup.")
-    events = queue.SimpleQueue()
+    events, closing = queue.SimpleQueue(), threading.Event()
+    servers = None
     directory = Path(os.getenv("LIVE_RUN", cli.HERE / ".run"))
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "panel.log").open("ab") as log, subprocess.Popen(
@@ -433,7 +452,7 @@ def main(argv):
             finally:
                 events.put(("quit", None))
 
-        client = Client(args, emit, events, True)
+        client = Client(args, emit, events, launch is not None)
         threading.Thread(target=listen, name="Live panel", daemon=True).start()
         try:
             while True:
@@ -444,7 +463,12 @@ def main(argv):
                     if kind == "open":
                         client.hwnd, client.pid = data["hwnd"], ui.pid
                         client.screens()
-                        events.put(("ready", None))
+                        if launch:
+                            emit("loading", text="Loading Qwen4…")
+                            servers = threading.Thread(target=launch, args=(events, closing, client.hwnd), name="local services")
+                            servers.start()
+                        else:
+                            events.put(("ready", None))
                     else:
                         client.event(kind, data)
                 except (OSError, RuntimeError, ValueError, SystemExit) as error:
@@ -454,6 +478,9 @@ def main(argv):
             pass
         finally:
             client.finish(interrupted=False)
+            closing.set()
             if client.worker:
                 client.worker.join()
+            if servers:
+                servers.join()
         return ui.wait()
