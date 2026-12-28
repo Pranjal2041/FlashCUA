@@ -981,12 +981,19 @@ class LauncherTests(unittest.TestCase):
                 os.environ.update(NINFER_DRAFT_TOKENS="3", NINFER_DRAFT_MIN_P="0")
 
     def test_vision_uses_available_vram_and_explicit_override(self):
-        with patch.dict(os.environ, NINFER_VISION_RESIDENCY="", CUDA_VISIBLE_DEVICES="2,3"), \
+        with patch.dict(os.environ, NINFER_VISION_RESIDENCY="", CUDA_VISIBLE_DEVICES="2,3",
+                        NINFER_FLASHCUA_COMPACT="1", NINFER_FLASHCUA_AMPERE="1"), \
                 patch.object(windows.subprocess, "check_output") as query:
-            query.return_value = b"22272\r\n"
+            query.return_value = b"22208\r\n"
             self.assertEqual(windows.vision_residency(), "resident")
             self.assertIn("--id=2", query.call_args.args[0])
-            query.return_value = b"22271\r\n"
+            for flag in ("NINFER_FLASHCUA_COMPACT", "NINFER_FLASHCUA_AMPERE"):
+                with self.subTest(flag=flag), patch.dict(os.environ, {flag: "0"}):
+                    query.return_value = b"22271\r\n"
+                    self.assertEqual(windows.vision_residency(), "overlay")
+                    query.return_value = b"22272\r\n"
+                    self.assertEqual(windows.vision_residency(), "resident")
+            query.return_value = b"22207\r\n"
             self.assertEqual(windows.vision_residency(), "overlay")
             query.side_effect = FileNotFoundError
             self.assertEqual(windows.vision_residency(), "overlay")

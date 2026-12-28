@@ -194,14 +194,17 @@ def vision_residency():
         if mode not in ("resident", "overlay"):
             raise ValueError("NINFER_VISION_RESIDENCY must be resident or overlay")
         return mode
-    # Local Qwen4 with its resident tower and capture used about 21.4 GiB
-    # on the 3090. Allow 21.75 GiB for the normal desktop with Edge open.
+    # Sharing the grouped expert workspace saved 74 MiB on a 3090 during
+    # paired inference. Keep the previous desktop headroom on other paths.
+    shared = (os.getenv("NINFER_FLASHCUA_COMPACT", "1") == "1" and
+              os.getenv("NINFER_FLASHCUA_AMPERE") != "0")
+    minimum = 22208 if shared else 22272
     try:
         gpu = (os.getenv("CUDA_VISIBLE_DEVICES") or "0").split(",")[0]
         free = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits", "--id=" + gpu],
             stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, timeout=3)
-        return "resident" if int(free) >= 22272 else "overlay"
+        return "resident" if int(free) >= minimum else "overlay"
     except (OSError, ValueError, subprocess.SubprocessError):
         return "overlay"
 
