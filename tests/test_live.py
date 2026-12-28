@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "live"))
+import cli
 import session
 from backends import Delta, vllm
 from models import deepseek
@@ -523,6 +525,117 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((g.ident, g.w, g.h, g.sent), ("frame-s", 32, 16, False))
             self.assertEqual(g.item["pixel_values"].data.tolist(), [0, 127, 255] * 32 * 16)
             self.assertEqual((f.w, f.h), (64, 32))
+
+    @staticmethod
+    def _replay_cli(link):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = cli.Run(SimpleNamespace(frames="none"), "task", Path(tmp), None, None)
+            run.link = SimpleNamespace(send=lambda *a: None)
+            completed = []
+            run.schedule = lambda step, done: done(0.0)
+            run.completed = lambda status, text, **kw: completed.append((status, text))
+            try:
+                for kind, payload in link.messages:
+                    if kind == wire.TOKENS:
+                        for n, f_id, fin, text in wire.parse_tokens(payload):
+                            run.on_act(n, f_id, fin, text, 0.0)
+            finally:
+                run.saver.shutdown(wait=True)
+                run.ev.close()
+            return completed
+
+    async def test_consecutive_prose_turns_finalize_once_with_done(self):
+        s = make_session(effort="low", ahead=False, shrink_ahead=False, small=[])
+        turns = [
+            [Delta("ok</think>The form is filled.", [1], True, num_cached_tokens=0)],
+            [
+                Delta("ok</think>The task ", [2], False, num_cached_tokens=0),
+                Delta("is complete.", [3], True, num_cached_tokens=0),
+            ],
+        ]
+
+        async def streamed(ids, at, max_tokens):
+            for part in turns.pop(0):
+                yield part
+
+        s._request = streamed
+        await s.turn(frame(1))
+        await s.turn(frame(2))
+        sent = [
+            wire.parse_tokens(payload)[-1]
+            for kind, payload in s.link.messages if kind == wire.TOKENS
+            if wire.parse_tokens(payload)[-1][0] == 2
+        ]
+        # Streams the prose prefix, then emits a single final packet with «done!».
+        self.assertEqual(sent, [
+            (2, 2, False, "The task "),
+            (2, 2, True, "The task is complete.\n«done!»"),
+        ])
+        self.assertTrue(s.resting)
+        self.assertEqual(self._replay_cli(s.link), [("done", "")])
+
+    async def test_prose_done_suffix_finalizes_once_with_done(self):
+        s = make_session(effort="low", ahead=False, shrink_ahead=False, small=[])
+        s.response = "ok</think>Task complete. done!"
+        await s.turn(frame(1))
+        sent = [
+            wire.parse_tokens(payload)[-1]
+            for kind, payload in s.link.messages if kind == wire.TOKENS
+        ]
+        self.assertEqual(sent, [(1, 1, True, "Task complete. done!\n«done!»")])
+        self.assertTrue(s.resting)
+        self.assertEqual(self._replay_cli(s.link), [("done", "")])
+
+        # Trailing whitespace streamed in a non-final delta must stay append-only
+        # so the client does not drop «done!» because len(text) shrank.
+        s2 = make_session(effort="low", ahead=False, shrink_ahead=False, small=[])
+        deltas = [
+            Delta("ok</think>All done!" + " " * 10, [1], False, num_cached_tokens=0),
+            Delta("", [2], True, num_cached_tokens=0),
+        ]
+
+        async def trailing_ws(ids, at, max_tokens):
+            for part in deltas:
+                yield part
+
+        s2._request = trailing_ws
+        await s2.turn(frame(1))
+        sent2 = [
+            wire.parse_tokens(payload)[-1]
+            for kind, payload in s2.link.messages if kind == wire.TOKENS
+        ]
+        self.assertEqual(sent2, [
+            (1, 1, False, "All done!" + " " * 10),
+            (1, 1, True, "All done!" + " " * 10 + "\n«done!»"),
+        ])
+        self.assertTrue(s2.resting)
+        self.assertEqual(self._replay_cli(s2.link), [("done", "")])
+
+    async def test_completed_program_finalizes_before_cleanup_without_duplicate(self):
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                s = make_session(effort="low", ahead=False, shrink_ahead=False, small=[])
+                seen_at_cleanup = []
+
+                async def tracked(ids, at, max_tokens):
+                    try:
+                        yield Delta("ok</think>«click!511,413»", [1], finished, num_cached_tokens=0)
+                    finally:
+                        seen_at_cleanup.append([
+                            wire.parse_tokens(payload)[-1]
+                            for kind, payload in s.link.messages if kind == wire.TOKENS
+                        ])
+                        await asyncio.sleep(0)
+
+                s._request = tracked
+                await s.turn(frame(1))
+                expected = [(1, 1, True, "«click!511,413»")]
+                self.assertEqual(seen_at_cleanup, [expected])
+                all_sent = [
+                    wire.parse_tokens(payload)[-1]
+                    for kind, payload in s.link.messages if kind == wire.TOKENS
+                ]
+                self.assertEqual(all_sent, expected)
 
 
 if __name__ == "__main__":

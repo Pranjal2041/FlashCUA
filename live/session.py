@@ -491,7 +491,10 @@ class Session:
                 text += out.text
                 toks.extend(out.token_ids)
                 act[3], ends = c.action(text, out.finished, self.one)
-                act[2] = out.finished; self._send()
+                # closing() only matches answers without «; finalize those after closing().
+                if (out.finished or ends) and "«" in act[3]:
+                    act[2] = True; self._send(); break
+                if not out.finished: self._send()
                 if self.stopped or ends: break
             await gen.aclose()
             if not again: break
@@ -499,8 +502,10 @@ class Session:
         # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
-        if kind == "done" or self.prose == 2: act[3] = act[3].rstrip() + "\n«done!»"; self.prose = 0
-        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
+        # Keep streamed prefixes append-only (do not rstrip already-sent whitespace).
+        if kind == "done" or self.prose == 2: act[3] = act[3] + "\n«done!»"; self.prose = 0
+        if not act[2]: act[2] = True; self._send()
+        t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
         if not toks or toks[-1] != c.end: toks.append(c.end)
         made = len(toks) if out.answer_tokens is None else out.answer_tokens
         thought, toks = c.style.reply(c, act[3], thought, c.answer(text), toks)
