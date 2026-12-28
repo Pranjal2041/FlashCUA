@@ -6,6 +6,7 @@ or click a sequence of blue squares with --grid N. Press Esc to stop.
 """
 import argparse
 import asyncio
+import contextlib
 import ctypes as C
 import json
 from pathlib import Path
@@ -22,6 +23,8 @@ import cli
 import wire
 from backends import Delta, ninfer
 from check_desktop import pair
+
+MACHINE = "a Windows computer"
 
 if sys.platform == "win32":
     from demo import BLUE, H, W, FormHands, instruction, target
@@ -71,11 +74,21 @@ def test_stop(desk, received, model_escape):
         hands.close()
 
 
-async def scripted(run, options, grid=None):
-    """Exercise segmentation, timing, Rust FFI, native capture and actual input."""
-    client, server = pair(cli.library())
+async def scripted(run, options, grid=None, local=False):
+    """Exercise the local or QUIC path with native capture and actual input."""
+    if local:
+        from windows_local import Link, LocalSession
+        client, server = Link.pair()
+        session_type = LocalSession
+        options = dict(options, settle_ms=0)
+    else:
+        client, server = pair(cli.library())
+        session_type = ninfer.Session
     frames = ninfer.Frames(ninfer.Engine("", ""))
-    s = ninfer.Session(frames.engine, server, frames, {**options, "prime": False, "small": []})
+    # The scripted responder only emits actions. There is no inference
+    # engine to prefill a history-only request on long animation tests.
+    s = session_type(frames.engine, server, frames,
+                     {**options, "prime": False, "small": [], "shrink_ahead": False})
     steps = iter(["click!649,343", 'type!"old"', "key!ctrl,a",
                   'type!"Flash 3090 + café Ω 漢字"', "click!610,459", 'done!"Submitted"'])
     received = []
@@ -93,7 +106,7 @@ async def scripted(run, options, grid=None):
         for i in range(0, len(reply), 3):
             fragment = reply[i:i + 3]
             yield Delta(fragment, s.ctx.enc(fragment), i + 3 >= len(reply), num_cached_tokens=0)
-            await asyncio.sleep(.005)
+            await asyncio.sleep(0 if local else .005)
 
     s._request = request
     service = asyncio.create_task(s.run())
@@ -102,8 +115,9 @@ async def scripted(run, options, grid=None):
             run.finish("server error", str(task.exception()))
     service.add_done_callback(on_exit)
     try:
+        relay = SimpleNamespace(connect=lambda: client) if local else "loopback"
         with patch.object(wire.Net, "connect", return_value=client):
-            result = await asyncio.to_thread(run.go, "loopback", {}, 15 + (len(grid.targets) if grid else 0))
+            result = await asyncio.to_thread(run.go, relay, {}, 15 + (len(grid.targets) if grid else 0))
         await asyncio.wait_for(service, 5)
         assert [a for _, a in received] == list(range(len(grid.targets) + 1 if grid else 6)), received
         return result
@@ -119,6 +133,8 @@ def check(root, args):
     if args.grid:
         from windows_grid import Grid, GridHands, TASK
         grid = Grid(root, args.grid, args.seed, args.fullscreen)
+        if args.animate:
+            grid.animate()
         task, passed = TASK, grid.passed
     else:
         value = "Flash3090" if args.relay else "Flash 3090 + café Ω 漢字"
@@ -164,14 +180,15 @@ def check(root, args):
             elif not args.relay:
                 test_stop(desk, received, model_escape)
             hands = GridHands(desk) if grid else FormHands(desk)
-            options = {"dump": False, "machine": "a Windows computer", "sizes": [[W, H]]}
+            options = {"dump": False, "machine": MACHINE, "sizes": [[W, H]]}
             try:
                 run = cli.Run(SimpleNamespace(frames="changed"), task, args.out, desk, hands)
                 if args.relay:
-                    cli.load_key()
+                    if not args.local:
+                        cli.load_key()
                     outcome = run.go(args.relay, options, max(45, 2 * args.grid))
                 else:
-                    outcome = asyncio.run(scripted(run, options, grid))
+                    outcome = asyncio.run(scripted(run, options, grid, local=args.animate))
                 if grid:
                     grid.active = False
                     events = [json.loads(line) for line in (args.out / "events.jsonl").read_text().splitlines()]
@@ -203,11 +220,18 @@ def check(root, args):
     worker.join()
     if failures:
         raise failures[0]
-    events = [json.loads(line) for line in (args.out / "events.jsonl").read_text().splitlines()]
+    events = [json.loads(line) for line in (args.out / "events.jsonl").read_text(encoding="utf8").splitlines()]
     print(" ".join(e["text"] for e in events if e["kind"] == "act"))
-    delays = [e["t"] - e["taken"] for e in events if e["kind"] == "frame" and e["changed"]]
-    print(f"{result[0]['capture']} capture to frame queued, median of {len(delays)} changed "
-          f"frames: {median(delays):.1f} ms.")
+    changed = [e for e in events if e["kind"] == "frame" and e["changed"]]
+    delays = [e["t"] - e["taken"] for e in changed]
+    waits = [e["present_wait"] for e in changed]
+    active = [d - w for d, w in zip(delays, waits)]
+    print(f"{result[0]['capture']} capture to queue, medians over {len(changed)} changed frames: "
+          f"{median(delays):.2f} ms wall, {median(active):.2f} ms active, "
+          f"{median(waits):.2f} ms waiting for the desktop.")
+    if args.local and args.grid and (args.local / "timings.jsonl").exists():
+        import windows_latency
+        windows_latency.report(args.out, args.local / "timings.jsonl")
     if result[0]["capture_fallback"]:
         print("Capture fallback:", result[0]["capture_fallback"])
     print(f"Verified task completion in {result[0]['seconds']:.2f}s, {result[0]['frames']} frames. "
@@ -219,8 +243,11 @@ def main():
         sys.exit("Enable Python assertions for these checks")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--relay", help="run a real model through a Live host:port instead of scripted output")
+    parser.add_argument("--local", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--fullscreen", action="store_true", help="scale the test to the primary screen")
     parser.add_argument("--grid", type=int, default=0, help="click this many blue squares instead of using the form")
+    parser.add_argument("--animate", action="store_true",
+                        help="test local capture against unrelated screen changes on the grid")
     parser.add_argument("--seed", type=int, default=3090, help="seed for the sequence of grid positions")
     parser.add_argument("--out", type=Path, default=ROOT / "live/.run" / f"windows-test-{time.time_ns()}")
     args = parser.parse_args()
@@ -228,14 +255,21 @@ def main():
         parser.error("requires an interactive Windows desktop")
     if not 0 <= args.grid <= 256:
         parser.error("use 1 to 256 targets, or 0 for the form")
+    if args.animate and (not args.grid or args.relay):
+        parser.error("--animate needs a local --grid test")
     import win32desk
     win32desk.physical_pixels()
     import tkinter as tk
-    root = tk.Tk()
-    try:
-        check(root, args)
-    finally:
-        root.destroy()
+    with contextlib.ExitStack() as stack:
+        if args.local:
+            import windows_local
+            options = json.loads((args.local / "options.json").read_text(encoding="utf-8"))
+            args.relay = stack.enter_context(windows_local.start(args.local, options, MACHINE))
+        root = tk.Tk()
+        try:
+            check(root, args)
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

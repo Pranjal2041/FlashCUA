@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Local click timing</title>
+<style>
+body { margin:0; height:100vh; font-family:'Segoe UI',sans-serif; background:#f5f6f8; color:#172b36 }
+header { display:flex; align-items:baseline; justify-content:space-between; padding:3vh 5vw; font-size:2.3vw }
+#zone { height:73vh; position:relative; margin:0 5vw; background:white; border:1px solid #d8dfe7; border-radius:14px }
+button { position:absolute; width:5vw; height:5vw; background:#024ce2; border-radius:50%; border:0; box-shadow:0 2px 7px #0001; cursor:pointer }
+#results { position:absolute; left:0; right:0; top:27%; text-align:center; font:500 2.55vw 'Segoe UI',sans-serif; line-height:1.55; white-space:pre-line }
+footer { font-size:1.35vw; padding:2.8vh 5vw; color:#3f5268 }
+</style>
+<header><b id="heading">Click the blue circle</b><span id="count">0 of 30</span></header>
+<div id="zone">
+  <section id="results"></section>
+  <button aria-label="Blue circle"></button>
+</div>
+<footer>Timing begins with the first click</footer>
+<script>
+// Offline browser regression test. Move the button only after a real click.
+// Measure inside the event handler so a stale frame costs an extra turn.
+const button = document.querySelector('button');
+const zone = document.querySelector('#zone');
+const footer = document.querySelector('footer');
+const requested = Number(new URLSearchParams(location.search).get('seed'));
+const seed = Number.isInteger(requested) && requested > 0 && requested < 2147483647 ? requested : 114;
+let state = seed;
+function random() {
+  state = state * 48271 % 2147483647;
+  return state / 2147483647;
+}
+function place() {
+  const x = .02 * zone.clientWidth + random() * (.96 * zone.clientWidth - button.offsetWidth);
+  const y = .02 * zone.clientHeight + random() * (.96 * zone.clientHeight - button.offsetHeight);
+  button.style.left = Math.floor(x) + 'px';
+  button.style.top = Math.floor(y) + 'px';
+}
+
+const intervals = [];
+let last, hits = 0, misses = 0, pen = 0, mouse = 0;
+document.addEventListener('pointerdown', event => {
+  if (event.isTrusted && event.target !== button && hits < 30) misses++;
+});
+button.addEventListener('click', event => {
+  if (!event.isTrusted || hits >= 30) return;
+  const now = performance.now();
+  if (hits) intervals.push(now - last);
+  last = now;
+  if (event.pointerType === 'pen') pen++;
+  if (event.pointerType === 'mouse') mouse++;
+  document.querySelector('#count').textContent = ++hits + ' of 30';
+  if (hits < 30) return place();
+
+  button.remove();
+  document.querySelector('#heading').textContent = 'Complete';
+  const sorted = intervals.slice().sort((a, b) => a - b);
+  const mean = intervals.reduce((a, b) => a + b) / intervals.length;
+  document.querySelector('#results').textContent = [
+    '30 blue circles clicked',
+    'Median ' + Math.round(sorted[14]) + ' ms   Mean ' + Math.round(mean) + ' ms',
+    'Longest ' + Math.round(sorted[28]) + ' ms'
+  ].join('\n');
+  footer.textContent = [
+    '29 intervals measured from the first click', misses + (misses === 1 ? ' miss' : ' misses'),
+    pen + ' pen clicks', mouse + ' mouse clicks', 'Seed ' + seed
+  ].join('  •  ');
+});
+place();
+</script>
+</html>

@@ -80,8 +80,11 @@ class Actions:
         self.q.put(None)
         self.worker.join()
 
+    def _next_job(self):
+        return self.q.get()
+
     def _loop(self):
-        while (job := self.q.get()) is not None:
+        while (job := self._next_job()) is not None:
             self.active, step, done = job
             if step is None:
                 try:

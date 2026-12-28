@@ -30,6 +30,7 @@ class DesktopHands(win.Hands):
     panel = None
     panel_pid = None
     pass_click = False
+    user_at = give_back = None
 
     def owns(self, hwnd):
         pid = win.W.DWORD()
@@ -43,6 +44,19 @@ class DesktopHands(win.Hands):
                 raise RuntimeError("Live regained focus during input. Released the held keys and buttons.")
             self._gap(20)
             super()._guard()
+
+    def _tap_target(self, x, y):
+        target = super()._tap_target(x, y)
+        if target and target == self.panel:
+            # Windows routes a pen press asynchronously. Let the bar stay
+            # transparent to hit testing through delivery, then restore it
+            # on the UI thread. Always check the actual foreground target.
+            import win32gui
+            win32gui.SendMessageTimeout(self.panel, 0x8002, 2, 0, 2, 200)
+            target = super()._tap_target(x, y)
+            if not target or self.owns(target):
+                raise RuntimeError("Live could not reach the app under the bar.")
+        return target
 
     def _button(self, button, down):
         import win32gui
@@ -65,23 +79,44 @@ class DesktopHands(win.Hands):
                 self.pass_click = False
                 win32gui.SendMessageTimeout(self.panel, 0x8002, 0, 0, 2, 200)
 
+    def _at_target(self, point):
+        x, y = self.at
+        return (point.x - self.desk.left - x) ** 2 + (point.y - self.desk.top - y) ** 2 <= 4
+
+    def _next_job(self):
+        # A pen tap moves the Windows pointer asynchronously. Like the Mac
+        # client, let the app receive it, then restore on the input thread
+        # only if the user hasn't moved and no further action has arrived.
+        if self.give_back is not None:
+            deadline, self.give_back = self.give_back, None
+            try:
+                return self.q.get(timeout=max(0, deadline - time.perf_counter()))
+            except queue.Empty:
+                p = win.W.POINT()
+                if (not self.active.is_set() and not self.mouse_held
+                        and not any(win.key_state(b) & 0x8000 for b in (1, 2, 4))
+                        and win.cursor_pos(C.byref(p)) and self._at_target(p) and self.q.empty()):
+                    win.user.SetCursorPos(*self.user_at)
+        return super()._next_job()
+
     def perform(self, step):
         if step[0] == "event" and step[1] in ("click", "double", "triple", "right", "middle", "scroll", "drag"):
+            win.physical_pixels()
             old = win.W.POINT()
             restore = not self.mouse_held and win.cursor_pos(C.byref(old))
+            if restore and (self.user_at is None or not self._at_target(old)):
+                self.user_at = old.x, old.y
             if step[1] != "scroll" and self.point(step[2], 0):
                 self.draw(("event", "click", step[2][:2], []), self.units)
-            try:
-                super().perform(step)
-            finally:
-                if restore and not self.mouse_held and not self.active.is_set():
-                    win.user.SetCursorPos(old.x, old.y)
+            super().perform(step)
+            if restore and not self.mouse_held and not self.active.is_set():
+                self.give_back = time.perf_counter() + .060
         else:
             super().perform(step)
 
 
 class Conversation(cli.Run):
-    """Keep history and the QUIC link across requests, with no idle capture."""
+    """Keep history and the Live session across requests, with no idle capture."""
     save_final = False  # closing the app can be much later than the last task
 
     def __init__(self, args, task, out, desk, hands, events):
@@ -92,6 +127,8 @@ class Conversation(cli.Run):
         self.serial = 0
         self.request_frame = 0
         self.last = None
+        self.working_ms = 0.
+        self.active_from = None
 
     def say(self, text, serial):
         with self.state:
@@ -100,6 +137,8 @@ class Conversation(cli.Run):
             self.serial = serial
             self.deadline = time.perf_counter() + self.a.timeout
             self.words.append(text)
+            if self.active_from is None:
+                self.active_from = self.ms()
             self.active.set()
             self.kick.set()
             return True
@@ -118,6 +157,8 @@ class Conversation(cli.Run):
 
     def next_tick(self, nxt):
         if not self.active.is_set():
+            if hasattr(self.desk, "pause"):
+                self.desk.pause()
             while not self.over.is_set() and not self.active.wait(.1):
                 pass
             self.kick.clear()
@@ -134,15 +175,25 @@ class Conversation(cli.Run):
 
     def completed(self, status, text, *, frame=None):
         with self.state:
-            if self.over.is_set() or self.words or (frame is not None and frame < self.request_frame):
+            if (self.over.is_set() or self.active_from is None or self.words
+                    or (frame is not None and frame < self.request_frame)):
                 return
             self.active.clear()
             self.hands.drop()
             self.last = status, text
-            self.log("completed", status=status, text=text)
+            elapsed = self.ms() - self.active_from
+            self.working_ms += elapsed
+            self.active_from = None
+            self.log("completed", status=status, text=text, elapsed_ms=round(elapsed, 2))
             with self.evl:
                 self.ev.flush()
             self.events.put(("result", (self, self.serial, status, text)))
+
+    def duration(self, outcome):
+        # A conversation can sit open for hours between requests.
+        end = outcome.get("at", self.ms())
+        active = self.working_ms + (end - self.active_from if self.active_from is not None else 0)
+        return dict(seconds=round(active / 1e3, 2), session_seconds=round(end / 1e3, 2))
 
     def draw(self, step, units):
         _, name, args, _ = step
@@ -157,6 +208,7 @@ class Client:
     def __init__(self, args, emit, events, loading):
         self.args, self.emit, self.events = args, emit, events
         self.loading = loading
+        self.local = None
         self.queued = []
         self.run = self.worker = self.report = None
         self.scope = self.hwnd = self.pid = None
@@ -232,8 +284,9 @@ class Client:
         # its input worker with a new one, or replay the cancelled instruction.
         if self.worker:
             return
-        relay = cli.endpoint(args)
-        cli.load_key()
+        relay = self.local or cli.endpoint(args)
+        if not self.local:
+            cli.load_key()
         args.frames, args.display = recording, display
         options = {"dump": False, "machine": args.machine}
         desk = cli.capture(args)
@@ -270,7 +323,9 @@ class Client:
             self.emit("loading", text=data)
         elif kind == "ready":
             self.loading = False
-            cli.endpoint(self.args)
+            self.local = data
+            if not self.local:
+                cli.endpoint(self.args)
             self.emit("ready")
             self.submit()
         elif kind == "failure":
@@ -287,8 +342,8 @@ class Client:
                 return
             self.disarm()
             failed = status == "fail"
-            self.emit("error" if failed else "result", text=text or ("Could not do it" if failed else "Done"),
-                      serial=serial)
+            message = text or ("Could not do it" if failed else "Done")
+            self.emit("error" if failed else "result", text=cli.display_result(message), serial=serial)
             self.emit("report")
         elif kind == "closed":
             run, result = data
@@ -333,8 +388,7 @@ def main(argv, launch=None):
     parser.add_argument("--display", type=int, help="monitor number, starting at 1")
     parser.add_argument("--timeout", type=float, default=300)
     parser.add_argument("--size", default="1280x736")
-    parser.set_defaults(cmd="ctrl", typing_ms=1.0,
-                        machine="a Windows computer (use ctrl for shortcuts and win for the Windows key)")
+    parser.set_defaults(cmd="ctrl", typing_ms=1.0, machine=cli.WINDOWS_MACHINE)
     args = parser.parse_args(argv)
     win.physical_pixels()
     bar = Path(cli.library()).resolve().with_name("LivePanel.exe")
@@ -372,7 +426,7 @@ def main(argv, launch=None):
                         client.screens()
                         if launch:
                             emit("loading", text="Loading Qwen4…")
-                            servers = threading.Thread(target=launch, args=(events, closing), name="local services")
+                            servers = threading.Thread(target=launch, args=(events, closing, client.hwnd), name="local services")
                             servers.start()
                         else:
                             events.put(("ready", None))

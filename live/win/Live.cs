@@ -37,7 +37,7 @@ namespace FlashCUA {
         readonly ShapePath resultIcon, microphone;
         readonly TextBox input, message;
         readonly DispatcherTimer fade = new DispatcherTimer();
-        readonly DispatcherTimer restoreClicks = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        readonly DispatcherTimer restoreClicks = new DispatcherTimer();
         readonly Speech speech;
         readonly Marks marks = new Marks();
         readonly MenuItem pause = new MenuItem { Header = "Pause" };
@@ -95,6 +95,7 @@ namespace FlashCUA {
             window.SourceInitialized += delegate {
                 hwnd = new WindowInteropHelper(window).Handle;
                 HwndSource.FromHwnd(hwnd).AddHook(Hook);
+                marks.Prepare();
                 Home();
                 Send(new { kind = "open", hwnd = hwnd.ToInt64() });
                 new Thread(Read) { IsBackground = true, Name = "Live events" }.Start();
@@ -162,7 +163,7 @@ namespace FlashCUA {
                 Home(); window.Activate(); input.Focus(); handled = true;
             }
             if (msg == PassClickMessage) {
-                PassClick(working && w != IntPtr.Zero);
+                PassClick(working && w != IntPtr.Zero, w.ToInt64() == 2);
                 handled = true;
                 return new IntPtr(1);
             }
@@ -170,13 +171,18 @@ namespace FlashCUA {
         }
         // WPF's transparent window is layered. Change hit testing for a model
         // click under it, without moving it or affecting what the user sees.
-        void PassClick(bool pass) {
+        void PassClick(bool pass, bool pen = false) {
             const int ExStyle = -20, Transparent = 0x20;
             restoreClicks.Stop();
             int style = GetWindowLong(hwnd, ExStyle);
             int next = pass ? style | Transparent : style & ~Transparent;
             if (next != style) SetWindowLong(hwnd, ExStyle, next);
-            if (pass) restoreClicks.Start(); // also recover from a lost button-up
+            if (pass) {
+                // A pen tap is delivered after the injecting call returns.
+                // Mouse input resets on button-up, with a safety timeout.
+                restoreClicks.Interval = TimeSpan.FromMilliseconds(pen ? 80 : 250);
+                restoreClicks.Start();
+            }
         }
         void Remember(IntPtr w) {
             if (w != IntPtr.Zero && w != hwnd && IsWindowVisible(w)) previous = w;

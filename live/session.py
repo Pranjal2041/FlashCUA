@@ -201,12 +201,15 @@ class Session:
         self.sentences = []; threading.Thread(target=self._receive, daemon=True).start()
 
     @classmethod
-    async def warm(cls, engine, frames, sizes, options, quiet):
+    async def warm(cls, engine, frames, sizes, options, quiet, *, match_options=False):
         """Run short synthetic turns to warm the vision and generation paths."""
         import numpy as np
         for w, h in sizes:
             frames.tokens(w, h)
-            s = cls(engine, quiet, frames, {"max_tokens": 24, "sizes": [[w, h]]})
+            # A single local client knows its exact system prompt in advance.
+            # Leave a matching cache boundary behind for the first real turn.
+            settings = options if match_options else {}
+            s = cls(engine, quiet, frames, {**settings, "max_tokens": 24, "sizes": [[w, h]]})
             s._say(0, 0, "Click the middle of the screen, then type a long greeting.")
             r = np.random.default_rng(0)
             tiles = r.integers(0, 255, (-(-h // 32), -(-w // 32), 3), np.uint8)

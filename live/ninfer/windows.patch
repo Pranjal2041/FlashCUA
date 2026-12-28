@@ -15,10 +15,181 @@ diff --git a/include/ninfer/request.h b/include/ninfer/request.h
  };
  
  // A context-cache store (Device or Host StateImage slots, Host KV extents, Paged KV pages, transfer
+diff --git a/src/models/qwen3_5/execution/vision.cpp b/src/models/qwen3_5/execution/vision.cpp
+--- a/src/models/qwen3_5/execution/vision.cpp
++++ b/src/models/qwen3_5/execution/vision.cpp
+@@ -28,6 +28,10 @@
+ #include <utility>
+ 
+ namespace ninfer::models::qwen3_5::execution {
++cudaError_t screenshot_bias(const void* bias, bool fp32, void* projection, void* residual,
++                            unsigned channels, unsigned rows, cudaStream_t stream);
++cudaError_t screenshot_patches(const void* rgb, void* out, unsigned patches, unsigned width,
++                               cudaStream_t stream);
+ namespace {
+ 
+ std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
+@@ -297,8 +301,23 @@
+     const auto tokens64                       = control.merged_count;
+     nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision,
+                                    static_cast<std::uint64_t>(patches64));
+-    if (item.patches.size() !=
+-        checked_mul(patches64, dimension(config_.patch_width()), "patch elements")) {
++    const auto elements = checked_mul(patches64, dimension(config_.patch_width()), "patch elements");
++    if (!item.screenshots.empty()) {
++        const auto& grid = control.grid;
++        const auto n = item.screenshots.size();
++        if (control.modality != PromptModality::Image || grid.temporal <= 0 ||
++            n != std::size_t(grid.temporal) || control.segment_count != grid.temporal ||
++            grid.width <= 0 || grid.height <= 0 || grid.width % 2 || grid.height % 2 ||
++            control.segment_length <= 0 ||
++            std::size_t(control.segment_length) != std::size_t(grid.width) * grid.height ||
++            patches64 != std::size_t(control.segment_length) * n ||
++            patches64 > kMaximumVisionItemRawPatches || config_.patch_width() != 1536 ||
++            !item.patches.empty() ||
++            std::any_of(item.screenshots.begin(), item.screenshots.end(),
++                        [&](auto rgb) { return rgb.size() != elements / 2 / n; })) {
++            throw std::invalid_argument("invalid Qwen4 screenshot layout");
++        }
++    } else if (item.patches.size() != elements) {
+         throw std::invalid_argument("Vision processor patch buffer has invalid shape");
+     }
+     if (output.dtype != DType::BF16 || output.ne[0] != parameters_.merger_fc2.weight.n ||
+@@ -322,7 +341,41 @@
+     const auto project = [&](const Tensor& x, const LinearParameters& p, Tensor& out,
+                              const LayoutRegion& region) {
+         WorkspaceArena scratch(region.bind(backing));
+-        ops::linear(x, p.weight, out, p.policy, scratch, stream);
++        if (item.screenshots.size() > 1) {
++            // Preserve the single-image GEMM shape and reduction order.
++            // Batch the transfers and attention, not the projections.
++            const auto columns = x.ne[1] / control.segment_count;
++            for (std::int32_t col = 0; col < x.ne[1]; col += columns) {
++                const auto in = x.slice(1, col, columns);
++                auto result = out.slice(1, col, columns);
++                auto scope = scratch.scope();
++                ops::linear(in, p.weight, result, p.policy, scratch, stream);
++            }
++        } else {
++            ops::linear(x, p.weight, out, p.policy, scratch, stream);
++        }
++    };
++    // Fuse a projection bias with either the residual or the tanh GELU.
++    // Use the original operations on other media or unsupported layouts.
++    const auto finish_projection = [&](const Tensor& bias, Tensor& out, Tensor* residual) {
++        const auto aligned = [](const Tensor& t) {
++            return t.data && t.is_contiguous() &&
++                   (reinterpret_cast<std::uintptr_t>(t.data) & 15) == 0;
++        };
++        if (item.screenshots.empty() || item.reference_ops ||
++            (bias.dtype != DType::BF16 && bias.dtype != DType::FP32) || out.dtype != DType::BF16 ||
++            !aligned(bias) || !aligned(out) || bias.ne[0] != out.ne[0] || bias.numel() != out.ne[0] ||
++            out.ne[0] <= 0 || out.ne[0] % 8 || out.ne[1] != patches ||
++            out.numel() != std::int64_t(out.ne[0]) * patches || out.numel() > UINT32_MAX ||
++            (residual && (residual->dtype != DType::BF16 || !aligned(*residual) ||
++                          residual->numel() != out.numel() || residual->ne[0] != out.ne[0]))) {
++            ops::add_bias(bias, out, stream);
++            if (residual) ops::residual_add(out, *residual, stream);
++            else ops::gelu(out, ops::GeluMode::Tanh, stream);
++            return;
++        }
++        CUDA_CHECK(screenshot_bias(bias.data, bias.dtype == DType::FP32, out.data,
++                                   residual ? residual->data : nullptr, out.ne[0], patches, stream));
+     };
+     Tensor position_ids = layout.position_ids.bind(backing);
+     Tensor x            = layout.x.bind(backing);
+@@ -333,7 +386,22 @@
+         nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision,
+                                       static_cast<std::uint64_t>(patches64));
+         copy_host(control.position_ids.data(), position_ids, stream);
+-        copy_host(item.patches.data(), patch_bf16, stream);
++        if (item.screenshots.empty()) {
++            copy_host(item.patches.data(), patch_bf16, stream);
++        } else {
++            // The projection writes x only after consuming patch_bf16 on this
++            // same stream. Borrow x to upload a quarter of the usual bytes.
++            if (x.bytes() < elements / 2 || patch_bf16.bytes() != elements * 2) {
++                throw std::logic_error("invalid screenshot workspace");
++            }
++            auto* dst = static_cast<std::uint8_t*>(x.data);
++            for (auto rgb : item.screenshots) {
++                CUDA_CHECK(cudaMemcpyAsync(dst, rgb.data(), rgb.size(), cudaMemcpyHostToDevice, stream));
++                dst += rgb.size();
++            }
++            CUDA_CHECK(screenshot_patches(x.data, patch_bf16.data, static_cast<unsigned>(patches),
++                                          static_cast<unsigned>(control.grid.width) * 16, stream));
++        }
+         if (weight_stream != nullptr) { weight_stream->prelude_ready(stream); }
+         project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
+         ops::add_bias(parameters_.patch_embedding_bias, x, stream);
+@@ -395,8 +463,7 @@
+             }
+             Tensor projected = layout.projected.bind(backing);
+             project(attended, block.output, projected, layout.projection_scratch);
+-            ops::add_bias(block.output_bias, projected, stream);
+-            ops::residual_add(projected, x, stream);
++            finish_projection(block.output_bias, projected, &x);
+         }
+         {
+             nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer,
+@@ -408,11 +475,9 @@
+                 ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
+                 project(h, block.fc1, up, layout.up_scratch);
+             }
+-            ops::add_bias(block.fc1_bias, up, stream);
+-            ops::gelu(up, ops::GeluMode::Tanh, stream);
++            finish_projection(block.fc1_bias, up, nullptr);
+             project(up, block.fc2, down, layout.down_scratch);
+-            ops::add_bias(block.fc2_bias, down, stream);
+-            ops::residual_add(down, x, stream);
++            finish_projection(block.fc2_bias, down, &x);
+         }
+     }
+ 
+diff --git a/src/models/qwen3_5/execution/vision.h b/src/models/qwen3_5/execution/vision.h
+--- a/src/models/qwen3_5/execution/vision.h
++++ b/src/models/qwen3_5/execution/vision.h
+@@ -31,6 +31,8 @@
+ struct VisionItemView {
+     std::span<const std::uint16_t> patches;
+     const qwen3_5::VisionItemControl* control = nullptr;
++    std::span<const std::span<const std::uint8_t>> screenshots{};
++    bool reference_ops = false;
+ };
+ 
+ class VisionContext {
+diff --git a/src/models/qwen3_5/execution_sources.cmake b/src/models/qwen3_5/execution_sources.cmake
+--- a/src/models/qwen3_5/execution_sources.cmake
++++ b/src/models/qwen3_5/execution_sources.cmake
+@@ -8,6 +8,7 @@
+   "${CMAKE_CURRENT_LIST_DIR}/execution/mtp.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/execution/text.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/execution/vision.cpp"
++  "${CMAKE_CURRENT_LIST_DIR}/execution/screenshot.cu"
+   "${CMAKE_CURRENT_LIST_DIR}/execution/vision_overlay.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/execution/vision_cpu.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/execution/draft.cpp"
 diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/frontend/frontend.cpp
 --- a/src/models/qwen3_5/frontend/frontend.cpp
 +++ b/src/models/qwen3_5/frontend/frontend.cpp
-@@ -1906,7 +1906,19 @@
+@@ -1258,6 +1258,7 @@
+                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
+                     : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
+                                                                         : processor_options(resources)),
++          packed_screenshots(options.architecture == Architecture::Qwen4Exp),
+           vision_enabled(options.vision_enabled), max_context(options.max_context),
+           automatic_long_anchors(options.automatic_long_anchors),
+           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
+@@ -1643,6 +1644,8 @@
+     bool ngram_archive_enabled = false;
+     std::vector<TokenId> ngram_think_open, ngram_think_close;
+     std::vector<TokenId> ngram_boundaries;
++    mutable fi::SerializedTextCache serialized_text;
++    bool packed_screenshots;
+     bool vision_enabled                          = true;
+     std::uint32_t max_context                    = 0;
+     // Startup-fixed, published once through Frontend::publish_long_anchor_limit while the Engine
+@@ -1906,7 +1909,19 @@
              .after_tool_count = static_cast<std::uint32_t>(options.tool_jsons.size()),
          });
      }
@@ -39,7 +210,7 @@ diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/front
      std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
      const bool has_media =
          std::any_of(messages.begin(), messages.end(),
-@@ -1948,15 +1960,19 @@
+@@ -1948,18 +1963,24 @@
      fi::SampledRuns* const sampled =
          cache_hints.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
      std::optional<fi::OpenRun> open_run;
@@ -54,7 +225,8 @@ diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/front
 -                render_options(options, impl_->tool_call_syntax(), rendered_markers), control,
 -                prompt_context, sampled);
 +            if (input.serialized) {
-+                processed = processor.process_serialized(*input.serialized, control, prompt_context);
++                processed = processor.process_serialized(*input.serialized, control, prompt_context,
++                                                         impl_->packed_screenshots, impl_->serialized_text);
 +            } else {
 +                processed = processor.process(
 +                    std::move(messages),
@@ -64,6 +236,108 @@ diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/front
          } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
          result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
          result.starts_in_reasoning   = processed.starts_in_reasoning;
++        result.preencode_screenshot  = input.serialized && input.serialized->preencode;
+         result.model_opens_reasoning = processed.model_opens_reasoning;
+         impl_->assign_loop_cd(result);
+         result.token_types         = std::move(processed.token_types);
+diff --git a/src/models/qwen3_5/frontend/media_cache.cpp b/src/models/qwen3_5/frontend/media_cache.cpp
+--- a/src/models/qwen3_5/frontend/media_cache.cpp
++++ b/src/models/qwen3_5/frontend/media_cache.cpp
+@@ -201,7 +201,7 @@
+     }
+ 
+     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+-    allocate_payload(std::size_t elements, const PreparationControl& control) {
++    allocate_payload(std::size_t elements, const PreparationControl& control, bool packed_rgb) {
+         if (elements == 0) {
+             throw std::invalid_argument("prepared media patch allocation must be nonzero");
+         }
+@@ -227,7 +227,7 @@
+             state->account->changed.wait_for(lock, std::chrono::milliseconds(10));
+         }
+ 
+-        return make_reserved_payload(elements, bytes);
++        return make_reserved_payload(elements, bytes, packed_rgb);
+     }
+ 
+     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+@@ -246,11 +246,11 @@
+     }
+ 
+     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+-    make_reserved_payload(std::size_t elements, std::size_t bytes) {
++    make_reserved_payload(std::size_t elements, std::size_t bytes, bool packed_rgb = false) {
+         qwen3_5::PreparedMediaPayload* payload = nullptr;
+         try {
+             payload                 = new qwen3_5::PreparedMediaPayload();
+-            payload->patches        = std::make_unique<std::uint16_t[]>(elements);
++            if (!packed_rgb) { payload->patches = std::make_unique<std::uint16_t[]>(elements); }
+             payload->patch_elements = elements;
+         } catch (...) {
+             delete payload;
+@@ -279,8 +279,8 @@
+ MediaPreprocessCache::~MediaPreprocessCache() = default;
+ 
+ std::shared_ptr<qwen3_5::PreparedMediaPayload>
+-MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationControl& control) {
+-    return impl_->allocate_payload(elements, control);
++MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationControl& control, bool packed_rgb) {
++    return impl_->allocate_payload(elements, control, packed_rgb);
+ }
+ 
+ std::shared_ptr<qwen3_5::PreparedMediaPayload>
+diff --git a/src/models/qwen3_5/frontend/media_cache.h b/src/models/qwen3_5/frontend/media_cache.h
+--- a/src/models/qwen3_5/frontend/media_cache.h
++++ b/src/models/qwen3_5/frontend/media_cache.h
+@@ -107,7 +107,7 @@
+     MediaPreprocessCache& operator=(const MediaPreprocessCache&) = delete;
+ 
+     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+-    allocate_payload(std::size_t elements, const PreparationControl& control);
++    allocate_payload(std::size_t elements, const PreparationControl& control, bool packed_rgb = false);
+ 
+     // Optional execution-time scratch, charged to the same live account.
+     // Never waits for a request or evicts retained patches to make room.
+diff --git a/src/models/qwen3_5/frontend/prepared_prompt.h b/src/models/qwen3_5/frontend/prepared_prompt.h
+--- a/src/models/qwen3_5/frontend/prepared_prompt.h
++++ b/src/models/qwen3_5/frontend/prepared_prompt.h
+@@ -31,6 +31,14 @@
+     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
+ 
+ struct PreparedMediaPayload {
++    // A Qwen4Exp screenshot is retained as RGB. patch_elements and the
++    // media cache's admission charge still describe the full BF16 expansion.
++    std::shared_ptr<const std::uint8_t> screenshot;
++
++    [[nodiscard]] std::span<const std::uint8_t> screenshot_span() const noexcept {
++        if (!screenshot) { return {}; }
++        return {screenshot.get(), patch_elements / 2};
++    }
+     // Exact row-major BF16 input consumed by the Vision patch projection.
+     std::unique_ptr<std::uint16_t[]> patches;
+     std::size_t patch_elements = 0;
+@@ -39,11 +47,13 @@
+     std::size_t backing_offset = 0;
+ 
+     [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
++        if (!patches) { return {}; }
+         return {patches.get(), patch_elements};
+     }
+ 
+     [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
+         if (backing) { return backing->span().subspan(backing_offset, patch_elements); }
++        if (!patches) { return {}; }
+         return {patches.get(), patch_elements};
+     }
+ };
+@@ -154,6 +164,7 @@
+ };
+ 
+ struct PreparedPromptData {
++    bool preencode_screenshot = false;
+     // Proposal-only sources, never part of target tokens, positions or cache identity.
+     std::vector<std::vector<TokenId>> ngram_sources;
+     std::vector<TokenId> ngram_boundaries;
 diff --git a/src/models/qwen3_5/frontend/processor.cpp b/src/models/qwen3_5/frontend/processor.cpp
 --- a/src/models/qwen3_5/frontend/processor.cpp
 +++ b/src/models/qwen3_5/frontend/processor.cpp
@@ -143,13 +417,38 @@ diff --git a/src/models/qwen3_5/frontend/processor.h b/src/models/qwen3_5/fronte
  #include "models/qwen3_5/frontend/tokenizer.h"
  
  #include "models/qwen3_5/frontend/prepared_prompt.h"
-@@ -321,6 +322,10 @@
+@@ -10,6 +11,8 @@
+ #include <cstdint>
+ #include <limits>
+ #include <memory>
++#include <mutex>
++#include <unordered_map>
+ #include <span>
+ #include <optional>
+ #include <stdexcept>
+@@ -20,6 +23,14 @@
+ namespace ninfer::models::qwen3_5::frontend {
+ 
+ class MediaPreprocessCache;
++
++// One frontend owns one tokenizer. Keep exact serialized text pieces within
++// that same lifetime, including when a different worker prepares the request.
++struct SerializedTextCache {
++    std::mutex mutex;
++    std::unordered_map<std::string, std::vector<int>> entries;
++    std::size_t bytes = 0;
++};
+ 
+ enum class ProcessorErrorKind {
+     BudgetExceeded,
+@@ -321,6 +332,11 @@
                                                 std::numeric_limits<std::size_t>::max(),
                                             SampledRuns* sampled = nullptr) const;
  
 +    ProcessedInput process_serialized(const SerializedPrompt& prompt,
 +                                      const PreparationControl& control,
-+                                      std::size_t maximum_prompt_tokens) const;
++                                      std::size_t maximum_prompt_tokens, bool packed_screenshots,
++                                      SerializedTextCache& text_cache) const;
 +
      ProcessedInput
      process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},
@@ -157,21 +456,495 @@ diff --git a/src/models/qwen3_5/frontend/processor.h b/src/models/qwen3_5/fronte
 diff --git a/src/models/qwen4_exp/executor.cpp b/src/models/qwen4_exp/executor.cpp
 --- a/src/models/qwen4_exp/executor.cpp
 +++ b/src/models/qwen4_exp/executor.cpp
-@@ -10367,7 +10367,14 @@
-     // The chunks a span takes (span_chunks), before anything is sized by it, and the memory the
+@@ -1728,6 +1728,8 @@
+     // the widest chunk takes there, within which a call over fewer blocks selects in wider spans.
+     std::size_t select_span_bytes = 0;
+     std::uint32_t max_logit_rows = 0;
++    std::uint32_t score_rows = kScoreRows;
++    bool live_compact = false;
+ 
+     // A verification takes at most kMaximumSpeculativeRows sequences, or kMaximumMtpRows with
+     // device experts and the MTP block; more decode in plain steps.
+@@ -2006,7 +2008,14 @@
+         if (options.ngram) {
+             table = std::make_unique<NgramTableReader>(options.ngram->layout, options.ngram_read);
+         }
+-        max_logit_rows = std::min(options.prefill_chunk, kScoreRows);
++        const char* compact = std::getenv("NINFER_FLASHCUA_COMPACT");
++        live_compact = compact && std::string_view(compact) == "1" &&
++                       options.sequences == 1 && device_groups() && device.size() == 1;
++        // Live needs one output row plus speculation, not a 512-row
++        // vocabulary matrix. Scoring can still visit all rows in tiles.
++        // The normal verification and lookup limits below take precedence.
++        if (live_compact) { score_rows = 32; }
++        max_logit_rows = std::min(options.prefill_chunk, score_rows);
+         if (!std::isfinite(options.draft_min_p) || options.draft_min_p < 0 ||
+             options.draft_min_p > 1 || (options.draft_min_p != 0 && options.draft_tokens == 0)) {
+             throw std::invalid_argument(
+@@ -2171,7 +2180,7 @@
+                                                                          : 128U;
+                     options.prefill_chunk =
+                         std::min(options.prefill_chunk, std::max(chunk, minimum));
+-                    max_logit_rows = std::min(options.prefill_chunk, kScoreRows);
++                    max_logit_rows = std::min(options.prefill_chunk, score_rows);
+                 }
+             } else {
+                 fit_residency = true;
+@@ -3943,7 +3952,13 @@
+         if (!has_vision()) { return; }
+         RankBinding bind(device, 0);
+         if (!model.vision_overlay()) {
+-            vision_backing = DeviceBuffer(vision_plan.capacity_bytes);
++            // A single device-resident session runs vision and text
++            // sequentially on the same CUDA stream. Reuse its text scratch
++            // when it fits, without borrowing streamed KV or expert slots.
++            if (!live_compact || stream_slots ||
++                ranks[0].workspace->capacity() < vision_plan.capacity_bytes) {
++                vision_backing = DeviceBuffer(vision_plan.capacity_bytes);
++            }
+             vision_context = std::make_unique<qwen3_5::execution::VisionContext>(
+                 device, *model.vision_config(), *vision_parameters, ranks[0].stream);
+             memory.ranks[0].workspace_bytes += vision_backing.bytes;
+@@ -3969,7 +3984,8 @@
+     // workspace, two layer slots taking turns ahead of the encode. A window that reaches the
+     // workspace the expert cache borrows takes it back first, as a wide pass does. Returns the
+     // bytes of the tower it uploaded.
+-    std::uint64_t encode_streamed(const MediaItem& item, void* into) {
++    std::uint64_t encode_streamed(const MediaItem& item, void* into,
++        std::span<const std::span<const std::uint8_t>> pictures = {}, bool reference_ops = false) {
+         const auto& control = *item.control;
+         const auto& vision  = *model.vision_config();
+         const auto& layout  = *model.vision_overlay();
+@@ -4026,8 +4042,8 @@
+         const DeviceSpan backing{base + staging, plan.capacity_bytes};
+         Tensor output =
+             qwen3_5::execution::VisionContext::bind_output(backing, plan, control.merged_count);
+-        context.encode(qwen3_5::execution::VisionItemView{item.patches, &control}, output, backing,
+-                       plan, &*weights);
++        if (pictures.empty()) { pictures = item.pictures(); }
++        context.encode({item.patches, &control, pictures, reference_ops}, output, backing, plan, &*weights);
+         CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(), cudaMemcpyDeviceToDevice,
+                                    ranks[0].stream));
+         CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+@@ -4192,6 +4208,8 @@
+         return uploaded;
+     }
+ 
++#include "models/qwen4_exp/screenshot_batch.inc"
++
+     MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
+                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
+                          runtime::VisionEmbeddingCache* cache) {
+@@ -4208,11 +4226,20 @@
+         }
+         std::vector<std::int32_t> columns(tokens, -1);
+         RankBinding bind(device, 0);
+-        const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
++        DeviceSpan backing{vision_backing.p, vision_backing.bytes};
++        std::optional<DeviceArena::Scope> vision_scope;
++        if (vision_context && !vision_backing.p) {
++            auto& arena = *ranks[0].workspace;
++            vision_scope.emplace(arena.scope());
++            backing = arena.alloc_bytes(vision_plan.capacity_bytes);
++        }
+         const std::size_t h = config.hidden_size;
+         std::size_t column  = 0;
+         MediaRound round{.ready = static_cast<std::uint32_t>(tokens)};
+-        for (const MediaItem& item : items) {
++        std::size_t batch_end = 0;
++        runtime::VisionEmbeddingLease next_hit;
++        for (std::size_t i = 0; i < items.size(); ++i) {
++            const auto& item = items[i];
+             const auto& control = *item.control;
+             // An item wholly inside the prefix the sequence holds is in its state already.
+             const auto& scatter = control.scatter_indices;
+@@ -4232,9 +4259,10 @@
+                 throw std::invalid_argument("Vision wave cannot use the serial embedding cache");
+             }
+             const runtime::VisionEmbeddingKey& key = item.key;
+-            const auto hit        = cache && key.elements() == control.merged_count * h
+-                                        ? cache->lookup(key)
+-                                        : runtime::VisionEmbeddingLease{};
++            const auto hit = i < batch_end ? runtime::VisionEmbeddingLease{}
++                : next_hit ? std::move(next_hit)
++                : cache && key.elements() == control.merged_count * h
++                    ? cache->lookup(key) : runtime::VisionEmbeddingLease{};
+             const bool usable_hit = hit && hit.elements == key.elements();
+             if (!item.encoded.empty()) {
+                 if (item.encoded.size() != control.merged_count * h) {
+@@ -4248,18 +4276,32 @@
+                                            cudaMemcpyHostToDevice, ranks[0].stream));
+                 // Keep the charged lease alive until the transfer has completed.
+                 CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+-            } else if (vision_context) {
+-                Tensor output = qwen3_5::execution::VisionContext::bind_output(
+-                    backing, vision_plan, control.merged_count);
+-                vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
+-                                       output, backing, vision_plan);
+-                CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(),
+-                                           cudaMemcpyDeviceToDevice, ranks[0].stream));
+-            } else {
++            } else if (i >= batch_end) {
+                 const auto start = std::chrono::steady_clock::now();
+-                round.streamed_bytes += encode_streamed(item, into);
+-                round.streamed_seconds +=
+-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++                batch_end = i + 1;
++                // Never batch over a hit, a shape change or the current
++                // round's token budget. Keep the first hit for its turn.
++                while (!item.screenshot.empty() && batch_end < items.size()) {
++                    const auto& next = items[batch_end];
++                    const auto& c = *next.control;
++                    if (next.screenshot.empty() || !next.encoded.empty() ||
++                        c.grid.width != control.grid.width || c.grid.height != control.grid.height ||
++                        c.merged_count != control.merged_count || c.patch_count != control.patch_count ||
++                        c.scatter_indices.empty() || std::uint32_t(c.scatter_indices.back()) < sequence.position ||
++                        column + (batch_end - i + 1) * c.merged_count > options.vision_max_merged_tokens) {
++                        break;
++                    }
++                    if (cache && next.key.elements() == c.merged_count * h) {
++                        next_hit = cache->lookup(next.key);
++                        if (next_hit) { break; }
++                    }
++                    ++batch_end;
++                }
++                round.streamed_bytes += encode_screenshots(items.subspan(i, batch_end - i), into, backing);
++                if (!vision_context) {
++                    round.streamed_seconds +=
++                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++                }
+             }
+             if (!usable_hit && cache && key.elements() == control.merged_count * h) {
+                 (void)cache->capture(key, [&](std::span<std::uint16_t> output) {
+@@ -10368,6 +10410,11 @@
      // device has free then.
      void plan_span_chunks() {
          span_chunks = kSpanChunks;
-+        // Live normally appends 920 image tokens + about 40 control tokens.
-+        // Two 512-token chunks cover that update while leaving space for the desktop.
-+        const char* compact = std::getenv("NINFER_FLASHCUA_COMPACT");
-+        if (compact && std::string_view(compact) == "1" && options.sequences == 1 &&
-+            device_groups() && options.prefill_chunk == 512) {
++        // Fit an ordinary update or a batch of history thumbnails in
++        // two chunks. Larger prompts still run across multiple spans.
++        if (live_compact && (options.prefill_chunk == 512 || options.prefill_chunk == 1024)) {
 +            span_chunks = 2;
 +        }
          {
              RankBinding bind(device, 0);
              std::size_t total = 0;
+@@ -10877,7 +10924,7 @@
+     void forward_span(std::uint32_t s, std::span<const std::int32_t> tokens,
+                       std::uint32_t logit_rows, std::span<const std::int32_t> next,
+                       PromptCut cut, std::uint32_t state_at = 0, const ScoreRows& score = {}) {
+-        const std::size_t c = score.chunk(options.prefill_chunk, kScoreRows);
++        const std::size_t c = score.chunk(options.prefill_chunk, score_rows);
+         if (span_tokens == 0 || tokens.size() > span_tokens) {
+             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
+         }
+@@ -10919,7 +10966,7 @@
+                const LogitRows& take) {
+         const ScoreRows rows{.take = &take, .first = first_row};
+         if (span_tokens == 0 || !options.hybrid_experts.record_profile.empty()) {
+-            score_chunks(tokens, std::min(options.prefill_chunk, kScoreRows), rows,
++            score_chunks(tokens, std::min(options.prefill_chunk, score_rows), rows,
+                          [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                              forward(s, part, logit_rows, {});
+                              return row_logits(part.size());
+@@ -14969,6 +15016,11 @@
+     return impl_->load_image(sequence, image, pages, page_bytes);
+ }
+ 
++void Executor::cache_screenshot(const MediaItem& image, runtime::VisionEmbeddingCache* cache) {
++    impl_->settle_mtp();
++    impl_->cache_screenshot(image, cache);
++}
++
+ MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                                std::vector<std::int32_t> rope_positions,
+                                std::int32_t rope_delta, runtime::VisionEmbeddingCache* cache) {
+diff --git a/src/models/qwen4_exp/executor.h b/src/models/qwen4_exp/executor.h
+--- a/src/models/qwen4_exp/executor.h
++++ b/src/models/qwen4_exp/executor.h
+@@ -182,6 +182,12 @@
+     runtime::VisionEmbeddingKey key{};
+     // Optional request-owned BF16 result of a completed Vision wave.
+     std::span<const std::uint16_t> encoded{};
++    std::span<const std::uint8_t> screenshot{};
++
++    [[nodiscard]] std::span<const std::span<const std::uint8_t>> pictures() const noexcept {
++        if (screenshot.empty()) { return {}; }
++        return {&screenshot, 1};
++    }
+ };
+ 
+ // One media round covers both encoded and cached items. Only an encoder miss
+@@ -531,6 +537,8 @@
+     // at its index plus `rope_delta`. The embeddings are kept until another round or sequence's
+     // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
+     // tower has run.
++    // Warm the embedding cache on the engine thread without changing a sequence.
++    void cache_screenshot(const MediaItem& image, runtime::VisionEmbeddingCache* cache);
+     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
+                          runtime::VisionEmbeddingCache* cache = nullptr);
+diff --git a/src/runtime/engine/qwen4_exp_core.cpp b/src/runtime/engine/qwen4_exp_core.cpp
+--- a/src/runtime/engine/qwen4_exp_core.cpp
++++ b/src/runtime/engine/qwen4_exp_core.cpp
+@@ -62,6 +62,8 @@
+ #include <bit>
+ #include <condition_variable>
+ #include <cstdio>
++#include <cstdlib>
++#include <string_view>
+ #include <cstring>
+ #include <deque>
+ #include <filesystem>
+@@ -1231,6 +1233,7 @@
+     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
+     // so the store keeps no image of its end.
+     bool disposable = false;
++    bool live_history = false;
+     // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
+     // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
+     bool loop_cd_off = false;
+@@ -1340,6 +1343,10 @@
+         std::uint32_t hold_tokens = 0;
+         std::uint64_t last_used = 0;
+         bool disposable         = false; // its last request's
++        bool live_history       = false;
++        // Before a local history rewrite this can borrow hold for the
++        // system prefix. A real stop-string hold always takes priority.
++        std::vector<TokenId> live_system;
+         // When rest_idle first saw it without a request.
+         std::optional<Clock::time_point> idle_since;
+     };
+@@ -1965,6 +1972,8 @@
+     // The slot's sequence holds nothing the context cache can resume from.
+     static void forget(Slot& slot) {
+         slot.hold_tokens = 0;
++        slot.live_history = false;
++        slot.live_system.clear();
+         slot.fed.clear();
+         slot.anchor.clear();
+         slot.media.clear();
+@@ -2481,6 +2490,30 @@
+                                "prepared prompt exceeds Engine max_context");
+         }
+         r.admitted = Clock::now();
++        // A thumbnail goes through ordinary prompt preparation and admission,
++        // but only the vision encoder runs. In particular, do not retire the
++        // slot, change its position or read any language-model tokens.
++        if (r.live_history && models::qwen3_5::PreparedPromptAccess::view(r.prompt).preencode_screenshot) {
++            const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
++            const auto start = Clock::now();
++            const auto plan = models::qwen3_5::plan_vision_control(data, *instance.model->vision_config());
++            const auto control = models::qwen3_5::build_vision_control(data, plan, 0, 1);
++            const auto& pixels = *data.media_payloads.front();
++            const auto& item = control.items.at(0);
++            executor.cache_screenshot(
++                {.patches = {}, .control = &item,
++                 .key = encoded_media.key(data.vision_items.at(0), pixels, 0, item.merged_count,
++                                          instance.model->config().hidden_size),
++                 .screenshot = pixels.screenshot_span()}, encoded_media.cache);
++            GenerationResult result;
++            result.prompt = r.prompt_summary;
++            result.finish_reason = FinishReason::StopToken;
++            result.timings.prepare_seconds = r.prepare_seconds;
++            result.timings.vision_seconds = seconds(start, Clock::now());
++            result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, Clock::now());
++            complete(request, std::move(result));
++            return;
++        }
+         if (executor.shared_context()) { hold_context(s, context_grant(r)); }
+         // Resume from the sequence's live state when the prompt continues it, else from the
+         // snapshot at the end of its last prompt when the prompt continues that, else from the
+@@ -2499,17 +2532,31 @@
+                 stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
+                     ? 0
+                     : prefix_reuse(slot.fed, slot.media, r, whole);
+-            const std::uint32_t anchored =
++            std::uint32_t anchored =
+                 (drafting && !slot.snapshot.drafter_follows) || !same_cd
+                     ? 0
+                     : prefix_reuse(slot.anchor, slot.anchor_media, r, whole);
++            if (!r.live_history) { slot.live_system.clear(); }
++            if (live == 0 && anchored == 0 && same_cd && !slot.live_system.empty() &&
++                (!drafting || slot.hold.drafter_follows) &&
++                prefix_reuse(slot.live_system, {}, r, whole) != 0) {
++                std::swap(slot.hold, slot.snapshot);
++                slot.anchor = std::exchange(slot.live_system, {});
++                slot.anchor_media.clear();
++                slot.anchor_path = PrefixReusePath::SharedStablePrefix;
++                anchored = static_cast<std::uint32_t>(slot.anchor.size());
++            }
++            // FlashCUA rewrites a single timeline at explicit history boundaries. Its
++            // discarded full-resolution suffix is never replayed after compaction.
++            // Keep the declared prefix images, skip copying both obsolete endpoints.
++            const bool compacting = r.live_history && slot.live_history;
+             const auto [image, from_store] = find_stored(r, drafting, whole);
+             if (from_store > std::max(live, anchored)) {
+                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
+                 const std::vector<MediaMark> media = store.images()[image].media;
+                 const PrefixReusePath path         = store.images()[image].path;
+                 const auto guard = store.protect(image);
+-                retire(s);
++                if (!compacting) { retire(s); }
+                 bool restored = false;
+                 try {
+                     restored = restore_stored(s, tokens, media, r.lora_key);
+@@ -2524,7 +2571,7 @@
+                     r.reuse_path = path;
+                 }
+             } else if (anchored > live) {
+-                if (slot.fed != slot.anchor && !slot.disposable &&
++                if (!compacting && slot.fed != slot.anchor && !slot.disposable &&
+                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
+                     store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
+                 }
+@@ -2563,6 +2610,7 @@
+         slot.hold_tokens = 0;
+         slot.last_used   = ++use_clock;
+         slot.disposable  = stable_chunk || r.disposable;
++        slot.live_history = r.live_history;
+         r.reused = r.prefilled = reused;
+         r.seen_publication = store.publication();
+         place_departure(r, reused);
+@@ -3230,7 +3278,8 @@
+                                                           *data.media_payloads.at(index), 0,
+                                                           control.items[i].merged_count,
+                                                           instance.model->config().hidden_size),
+-                                 .encoded = encoded});
++                                 .encoded = encoded,
++                                 .screenshot = data.media_payloads.at(index)->screenshot_span()});
+             }
+             const auto handoff_start = Clock::now();
+             const auto round =
+@@ -3263,6 +3312,14 @@
+             return std::nullopt;
+         }
+         return step;
++    }
++
++    // A prompt cut normally borrows the slot's anchor. A local session
++    // needs the anchor across appends. During prefill the buffer reserved
++    // for stop strings is idle and can hold this temporary checkpoint.
++    bool use_hold_for_cut(const Request& r, const Slot& slot) const {
++        return r.live_history && holds_ready && !r.branches && !r.decoding &&
++               slot.hold_tokens == 0 && slot.live_system.empty() && !slot.anchor.empty();
+     }
+ 
+     // Books a prompt step of `n` tokens that ran for the request, its last token's logits column
+@@ -3293,7 +3350,8 @@
+                 media.push_back(mark);
+             }
+             if (whole) {
+-                store_image(r.slot, prefix, media, &slot.snapshot,
++                const auto& checkpoint = use_hold_for_cut(r, slot) ? slot.hold : slot.snapshot;
++                store_image(r.slot, prefix, media, &checkpoint,
+                             cut == r.checkpoint_at || cut == r.departure_at
+                                 ? PrefixReusePath::PrivateLongAnchor
+                                 : PrefixReusePath::SharedStablePrefix);
+@@ -3307,16 +3365,32 @@
+                             : PrefixReusePath::SharedStablePrefix);
+         }
+         // The last full chunk before the logits token also serves a repeat in the same slot.
+-        const bool anchor = stable_chunk
+-                                ? r.prefilled < prompt_n && prompt_n - r.prefilled <= stable_chunk
+-                                : r.prefilled == r.anchor_at;
++        bool anchor = stable_chunk
++                          ? r.prefilled < prompt_n && prompt_n - r.prefilled <= stable_chunk
++                          : r.prefilled == r.anchor_at;
++        // Keep the state before the first full screenshot on the device. Live's
++        // one-token read-ahead ends exactly there. Normal appends use slot.fed
++        // and leave this snapshot in place until the next rewrite.
++        const bool live_append = r.live_history && !r.branches && r.anchor_at == prompt_n &&
++                                 r.options.execution.requested_output_tokens != 1 &&
++                                 !r.shared_at.empty() && !r.media.empty();
++        if (live_append) {
++            anchor = r.prefilled <= r.media.back().begin &&
++                     std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled);
++        }
+         if (reuse_prefixes && r.reusable && anchor) {
+-            // The prefix the snapshot held is overwritten.
++            // The next rebuild can collapse earlier thumbnails and start
++            // from the system prompt again. Retain it without a third buffer.
++            if (r.live_history && holds_ready && slot.hold_tokens == 0 && slot.live_system.empty() &&
++                !slot.anchor.empty() && slot.anchor_media.empty() && slot.anchor.size() < r.prefilled) {
++                std::swap(slot.hold, slot.snapshot);
++                slot.live_system = std::move(slot.anchor);
++            }
+             slot.anchor.clear();
+             slot.anchor_media.clear();
+             try {
+                 executor.snapshot(r.slot, slot.snapshot);
+-                slot.anchor_path =
++                slot.anchor_path = live_append ? PrefixReusePath::SharedStablePrefix :
+                     stable_chunk ? PrefixReusePath::PrivateLongAnchor : anchor_path(r);
+                 slot.anchor       = slot.fed;
+                 slot.anchor_media = slot.media;
+@@ -3385,10 +3459,12 @@
+         }
+         models::qwen4_exp::PromptCut cut;
+         if (step.cut != 0) {
+-            // The slot's snapshot takes the state at the frontier: the anchor it held goes.
+-            slot.anchor.clear();
+-            slot.anchor_media.clear();
+-            cut = {.tokens = step.cut - r.prefilled, .state = &slot.snapshot};
++            const bool temporary = use_hold_for_cut(r, slot);
++            if (!temporary) {
++                slot.anchor.clear();
++                slot.anchor_media.clear();
++            }
++            cut = {.tokens = step.cut - r.prefilled, .state = temporary ? &slot.hold : &slot.snapshot};
+         }
+         // Each full chunk may become a checkpoint after this pass has started. Keep its
+         // drafter window complete even if no peer has requested that boundary yet.
+@@ -3904,6 +3980,7 @@
+         Slot& slot = slots[r.slot];
+         if (!r.decoding || !r.words_fed || slot.fed.size() != *r.words_fed) { return; }
+         r.words_wanted = false;
++        slot.live_system.clear();
+         instance.executor->snapshot(r.slot, slot.hold);
+         slot.hold_tokens = static_cast<std::uint32_t>(slot.fed.size());
+     }
+@@ -3960,6 +4037,7 @@
+         r.hold_wanted = false;
+         Slot& slot    = slots[r.slot];
+         if (!holds_ready || !r.decoding || r.feed.empty()) { return; }
++        slot.live_system.clear();
+         instance.executor->snapshot(r.slot, slot.hold);
+         slot.hold_tokens = static_cast<std::uint32_t>(slot.fed.size());
+     }
+@@ -5247,6 +5325,33 @@
+             }
+         }
+         request->disposable = data.tap_hints.disposable;
++        const char* compact = std::getenv("NINFER_FLASHCUA_COMPACT");
++        request->live_history = compact && std::string_view(compact) == "1" &&
++                                impl_->slots.size() == 1 && !data.media_payloads.empty() &&
++                                data.media_payloads.front() && data.media_payloads.front()->screenshot;
++        if (data.preencode_screenshot && (!request->live_history || !impl_->encoded_media.cache ||
++            data.vision_items.size() != 1 || data.media_payloads.size() != 1 ||
++            options.execution.requested_output_tokens != 1 || options.execution.branches ||
++            consumer_mode != OutputConsumerMode::Aggregate)) {
++            throw std::invalid_argument("preencode requires a single local image and a one-token budget");
++        }
++        // A history trim can keep full screenshots for one last turn.
++        // Live explicitly marks where those will become small. Keep that
++        // frontier on device instead of backing up the soon-obsolete suffix.
++        // A read-ahead of only thumbnails has no interior image marker.
++        if (request->live_history && request->reusable && !options.execution.branches &&
++            options.execution.requested_output_tokens == 1 && !data.preencode_screenshot) {
++            for (const auto& mark : data.context_cache.opportunities) {
++                if (mark.kind == PromptCacheMarkerKind::SharedStablePrefix && mark.frontier > 0 &&
++                    mark.frontier < request->anchor_at &&
++                    has_shared_candidate_evidence(mark.evidence, SharedCandidateEvidence::ExplicitBoundary) &&
++                    std::ranges::any_of(request->media, [&](const MediaMark& image) {
++                        return image.begin == mark.frontier;
++                    })) {
++                    request->anchor_at = mark.frontier;
++                }
++            }
++        }
+         // Shared prefixes worth an image of their own: a structural or declared boundary, not one
+         // the engine merely observed (the prompt's end, a grid point). A branched read's prompt
+         // ends at its declared boundary, the state its branches and the next reads of that state
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
@@ -246,13 +1019,31 @@ diff --git a/src/serve/openai_chat.h b/src/serve/openai_chat.h
 diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
 --- a/src/serve/openai_chat_http.cpp
 +++ b/src/serve/openai_chat_http.cpp
-@@ -22,13 +22,15 @@
+@@ -5,6 +5,8 @@
+ #include "serve/openai_common.h"
+ 
+ #include <atomic>
++#include <chrono>
++#include <cstdlib>
+ #include <cstddef>
+ #include <cstdint>
+ #include <exception>
+@@ -22,13 +24,24 @@
  
  } // namespace
  
 -void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
 +void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res,
 +                                         bool serialized) {
++    // MSVC steady_clock and Python perf_counter share the Win32 QPC
++    // epoch. Report ingress and admission only for local profiling.
++    const auto clock_ms = [] {
++        return std::chrono::duration<double, std::milli>(
++            std::chrono::steady_clock::now().time_since_epoch()).count();
++    };
++    const char* profile = serialized ? std::getenv("LIVE_PROFILE") : nullptr;
++    const bool measure = profile && profile[0] == '1' && !profile[1];
++    const auto received = measure ? clock_ms() : 0.;
      OpenAIChatRequest request;
      ModelRegistry::Lease lease;
      try {
@@ -264,13 +1055,30 @@ diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
          request.generation.ngram_session = resolve_ngram_session(req, body, options_);
          lease                            = lease_model(request.model, req, &request.generation);
          request.model                    = lease.model();
-@@ -72,7 +74,8 @@
+@@ -54,6 +67,11 @@
+                                     request.stream ? GenerationConsumerMode::Streaming
+                                                    : GenerationConsumerMode::Aggregate,
+                                     observation, [&req] { return client_disconnected(req); });
++        if (measure) {
++            const auto prepared_ms = clock_ms();
++            res.set_header("X-FlashCUA-Received", std::to_string(received));
++            res.set_header("X-FlashCUA-Prepared", std::to_string(prepared_ms));
++        }
+         prepared.model_hold = std::make_shared<ModelRegistry::Lease>(std::move(lease));
+         enroll_answer_now(prepared, request.generation, res);
+     } catch (const ApiException& exception) {
+@@ -72,7 +90,13 @@
          return;
      }
  
 -    const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
 +    auto identity = make_openai_chat_response_identity(request.model);
 +    identity.serialized = serialized;
++    if (serialized) {
++        res.set_header("X-FlashCUA-Request", std::to_string(req_id));
++        const char* ahead = std::getenv("NINFER_FLASHCUA_PREENCODE");
++        if (ahead && ahead[0] == '1' && !ahead[1]) res.set_header("X-FlashCUA-Preencode", "1");
++    }
      auto lifecycle                            = begin_request(make_request_log_context(
          req_id, "openai_chat_completions", request.generation, metadata, prepared));
  
@@ -354,3 +1162,35 @@ diff --git a/src/serve/translate.cpp b/src/serve/translate.cpp
      input.messages.reserve(request.messages.size());
      for (std::size_t turn_index = 0; turn_index < request.messages.size(); ++turn_index) {
          const ChatTurn& turn = request.messages[turn_index];
+diff --git a/src/text/structured_output.cpp b/src/text/structured_output.cpp
+--- a/src/text/structured_output.cpp
++++ b/src/text/structured_output.cpp
+@@ -11,6 +11,8 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
++#include <string_view>
+ #include <mutex>
+ #include <optional>
+ #include <sstream>
+@@ -281,7 +283,18 @@
+             if (options.kind == StructuredOutputKind::Regex) {
+                 (void)xgrammar::Grammar::FromRegex(options.grammar);
+             } else {
+-                (void)xgrammar::Grammar::FromEBNF(options.grammar, "root");
++                // The HTTP validator, engine, frontend and compiler parse the
++                // same action grammar on every Live turn. Cache one successful
++                // syntax check per thread. Every new byte string is parsed,
++                // and each generation still gets its own matcher.
++                static thread_local std::string validated;
++                if (options.grammar != validated) {
++                    (void)xgrammar::Grammar::FromEBNF(options.grammar, "root");
++                    const char* compact = std::getenv("NINFER_FLASHCUA_COMPACT");
++                    if (compact && std::string_view(compact) == "1" && options.grammar.size() <= 16384) {
++                        validated = options.grammar;
++                    }
++                }
+             }
+         } catch (const std::exception& e) {
+             throw std::invalid_argument(std::string("invalid ") + kind_name(options.kind) + ": " +

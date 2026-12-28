@@ -67,6 +67,10 @@ std::shared_ptr<const SerializedPrompt> read_serialized(const Json& body, const 
                     bad_request("invalid screenshot mapping name", "prompt");
                 }
                 image.offset = count(source, "offset", (max_pixels - area) * 3);
+                image.immutable = get_bool(source, "immutable", false);
+                if (image.immutable && image.offset != 0) {
+                    bad_request("an immutable screenshot needs its own section", "prompt");
+                }
             }
             prompt->parts.emplace_back(std::move(image));
         } else {
@@ -75,6 +79,12 @@ std::shared_ptr<const SerializedPrompt> read_serialized(const Json& body, const 
     }
     // Each RGB patch holds two temporal copies in BF16.
     prompt->patch_bytes = pixels * 3 * 2 * sizeof(std::uint16_t);
+    prompt->preencode = get_bool(body, "preencode", false);
+    if (prompt->preencode &&
+        (prompt->images != 1 || prompt->parts.size() != 1 || get_bool(body, "stream", false) ||
+         body.contains("structured_outputs") || prompt->reasoning)) {
+        bad_request("preencode takes a single image without generation options", "prompt");
+    }
     return prompt;
 }
 

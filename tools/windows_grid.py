@@ -1,14 +1,21 @@
 """A guarded, native Click Grid test. Visual reference: the frame in the FlashCUA blog.
 
-Measure receipt of WM_LBUTTONDOWN in a real window against capture of the
-specific frame the model acted on. Only the scripted check sees the positions.
+Measure native pointer and mouse delivery against capture of the specific
+frame the model acted on. Only the scripted check sees the positions.
 """
+import ctypes as C
+from ctypes import wintypes as W32
 import json
 import math
+from pathlib import Path
 import random
 from statistics import median
+import sys
 import threading
 import time
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "live"))
 
 from demo import GuardedHands, H, W, test_canvas
 
@@ -22,6 +29,30 @@ TASK = ("Click the blue square once. Each time it moves, click it again. "
 class GridHands(GuardedHands):
     def allowed(self, step):
         return step[:2] == ("event", "click") and len(step[2]) == 2 and not step[3]
+
+
+def observe_input(canvas, pressed):
+    """Timestamp messages in our own Tk window. Let Windows and Tk handle every event."""
+    api = C.WinDLL("comctl32", use_last_error=True)
+    args = W32.HWND, W32.UINT, W32.WPARAM, W32.LPARAM
+    proc = C.WINFUNCTYPE(C.c_ssize_t, *args, C.c_size_t, C.c_size_t)
+    forward = api.DefSubclassProc
+    forward.argtypes, forward.restype = args, C.c_ssize_t
+    attach = api.SetWindowSubclass
+    attach.argtypes, attach.restype = (W32.HWND, proc, C.c_size_t, C.c_size_t), W32.BOOL
+
+    @proc
+    def receive(hwnd, msg, w, l, subclass, ref):
+        if msg == 0x0246:  # WM_POINTERDOWN, screen coordinates
+            pressed["pointer"] = time.perf_counter(), C.c_short(l).value, C.c_short(l >> 16).value
+        elif msg == 0x0201:  # WM_LBUTTONDOWN, client coordinates
+            pressed["mouse"] = time.perf_counter(), C.c_short(l).value, C.c_short(l >> 16).value
+        return forward(hwnd, msg, w, l)
+
+    if not attach(canvas.winfo_id(), receive, 1, 0):
+        raise RuntimeError("Cannot time pointer events on the grid")
+    # The callback must live through WM_NCDESTROY, including a cancelled run.
+    canvas.input_observer = receive
 
 
 class Grid:
@@ -47,18 +78,39 @@ class Grid:
         root.update()
         root.focus_force()
         root.update_idletasks()
+        self.presses = {}
+        observe_input(self.c, self.presses)
 
     def corner(self, cell):
         return self.left + self.p * (cell % SIDE), self.top + self.p * (cell // SIDE)
 
+    def animate(self):
+        """Change a margin even when the next target hasn't been drawn yet."""
+        side = min(self.p, self.left - 4)
+        marker = self.c.create_rectangle(2, 2, side, side)
+
+        def paint(i):
+            self.c.itemconfigure(marker, fill=f"#{i % 256:02x}7042")
+            self.c.after(8, paint, i + 1)
+
+        paint(0)
+
     def down(self, event):
         t = time.perf_counter()
+        pointer, mouse = self.presses.pop("pointer", None), self.presses.pop("mouse", None)
         if not self.active:
             return
         target = None if self.passed.is_set() else self.targets[self.index]
         col, row = (event.x - self.left) // self.p, (event.y - self.top) // self.p
         hit = 0 <= col < SIDE and 0 <= row < SIDE and row * SIDE + col == target
-        self.clicks.append(dict(pressed=t, target=target, x=event.x, y=event.y, hit=hit))
+        click = dict(pressed=t, target=target, x=event.x, y=event.y, hit=hit)
+        # Mouse and pointer delivery can be milliseconds apart. Match the
+        # native coordinates before attributing an event to this button.
+        if mouse and mouse[1:] == (event.x, event.y):
+            click["mouse"] = mouse[0]
+            if pointer and pointer[1:] == (event.x_root, event.y_root) and 0 <= mouse[0] - pointer[0] < .25:
+                click["pointer"] = pointer[0]
+        self.clicks.append(click)
         if not hit:
             return
         self.c.itemconfigure(self.cells[target], fill=DARK)
@@ -91,6 +143,9 @@ class Grid:
         for step, click in zip(clicks, self.clicks):
             frame = frames[step["act"]]
             elapsed = (click.pop("pressed") - start) * 1000
+            for kind in ("pointer", "mouse"):
+                if kind in click:
+                    click[kind + "_ms"] = round((click.pop(kind) - start) * 1000, 2)
             click.update(act=step["act"], frame=frame, at_ms=round(elapsed, 2),
                          latency_ms=round(elapsed - taken[frame], 2))
         data = dict(seed=self.seed, targets=self.targets, screen=[self.w, self.h],
@@ -101,3 +156,50 @@ class Grid:
             assert ms[0] > 0, ms
             print(f"Grid: {self.index} hits in {len(ms)} clicks. Capture to button down, "
                   f"median {median(ms):.1f} ms, p90 {ms[math.ceil(len(ms) * .9) - 1]:.1f} ms.")
+
+
+def receiver():
+    """Exercise the packaged bar separately. This process only receives input."""
+    import argparse
+    import tkinter as tk
+    import win32desk as win
+
+    parser = argparse.ArgumentParser(description=receiver.__doc__)
+    parser.add_argument("output", type=Path, help="new JSON file for the receiver's timestamps")
+    parser.add_argument("--seed", type=int, default=4032)
+    parser.add_argument("--grid", type=int, default=60)
+    args = parser.parse_args()
+    if args.output.exists() or not 1 <= args.grid <= SIDE * SIDE:
+        parser.error("select a new output file and 1 to 256 targets")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    win.physical_pixels()
+    root = tk.Tk()
+    grid = Grid(root, args.grid, args.seed, True)
+    # The guarded harness pins its window above all other apps. In this
+    # mode the real bar needs to be visible and able to take focus.
+    root.withdraw()
+    root.overrideredirect(False)
+    root.attributes("-topmost", False)
+    root.attributes("-fullscreen", True)
+    root.title("FlashCUA receipt test")
+    root.deiconify()
+    root.bind("<Escape>", lambda _: root.destroy())
+    print(TASK, "Stay in this grid.", flush=True)
+    grid.active = True
+
+    def save():
+        if not grid.passed.is_set():
+            root.after(200, save)
+            return
+        with args.output.open("x", encoding="utf8") as stream:
+            json.dump(dict(seed=grid.seed, hits=grid.index, clicks=grid.clicks), stream)
+        print(f"{grid.index} hits in {len(grid.clicks)} clicks. Pause Live, then press Esc.", flush=True)
+
+    root.after(200, save)
+    root.mainloop()
+    if not args.output.exists():
+        sys.exit("Receiver closed before it logged all targets")
+
+
+if __name__ == "__main__":
+    receiver()

@@ -230,13 +230,25 @@ def shared_pixels(frames):
         yield {}
         return
     if sys.platform == "win32":
+        # Local capture writes RGB straight into an immutable named section.
+        # The memoryview keeps it alive for retries and for history rebuilds.
+        places, remaining = {}, []
+        for frame in frames:
+            pixels = getattr(frame.raw, "obj", None)
+            name = getattr(getattr(pixels, "base", None), "shared_name", None)
+            if name and not pixels.flags.writeable and frame.raw.readonly:
+                places[frame.ident] = {"shared_memory": name, "offset": 0, "immutable": True}
+            else:
+                remaining.append(frame)
+        if not remaining:
+            yield places
+            return
         # Windows keeps the section alive until the last handle closes, even on
         # cancellation or process exit. Keep our handle until the HTTP reply.
         name = "ninfer-flashcua-" + secrets.token_hex(16)
-        size = sum(len(frame.raw) for frame in frames)
+        size = sum(len(frame.raw) for frame in remaining)
         with mmap.mmap(-1, size, tagname="Local\\" + name) as mapping:
-            places = {}
-            for frame in frames:
+            for frame in remaining:
                 places[frame.ident] = {"shared_memory": name, "offset": mapping.tell()}
                 mapping.write(frame.raw)
             yield places
@@ -271,6 +283,7 @@ class Engine:
         self.model = model
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.context = math.inf     # tokens that the server takes. check() asks for it
+        self.can_preencode = False
 
     async def __aenter__(self):
         if sys.platform != "win32":
@@ -328,15 +341,32 @@ class Engine:
         if grammar:
             options["structured_outputs"] = {"grammar": grammar}
 
+        trace = self.last_request = {"begin": now()}
         response = await self._ask(options, prompt)
+        trace["headers"] = now()
+        self.can_preencode = response.headers.get("X-FlashCUA-Preencode") == "1"
+        if request_id := response.headers.get("X-FlashCUA-Request"):
+            trace["request"] = int(request_id)
+            if "X-FlashCUA-Prepared" in response.headers:
+                trace["received"] = float(response.headers["X-FlashCUA-Received"])
+                trace["prepared"] = float(response.headers["X-FlashCUA-Prepared"])
         events = self._events(response)
         answer = Answer(thinking)
         history = [answer]
         try:
             async for event in events:
+                trace.setdefault("stream", now())
                 text = answer.add(event)
                 if not text and not answer.finished:
                     continue
+                trace.setdefault("first", now())
+                trace["last"] = now()
+                # NInfer can sample control tokens before there is text to
+                # publish. The native cumulative observation ends at the
+                # current delta, unlike the full decode timer after drain.
+                if (timings := event.get("timings")) and "predicted_ms" in timings:
+                    trace["decode_ms"] = timings["predicted_ms"]
+                    trace.setdefault("before_first_delta_ms", timings["predicted_ms"])
                 yield Delta(
                     text=text, token_ids=history,
                     finished=answer.finished,
@@ -359,6 +389,23 @@ class Engine:
                             answer.add(event)
             # ninfer cancels a request whose connection is closed. After the end of the stream this does nothing.
             response.close()
+            trace["closed"] = now()
+
+    async def preencode(self, image):
+        """Warm the image embedding cache without touching the active text sequence."""
+        if not self.can_preencode:
+            raise NinferError("NInfer did not advertise image pre-encoding")
+        start = now()
+        options = {"model": self.model, "preencode": True, "max_tokens": 1, "stream": False}
+        async with await self._ask(options, [image]) as response:
+            body = await response.json()
+            if body.get("usage", {}).get("completion_tokens") != 0:
+                raise NinferError("Image pre-encoding returned language tokens")
+            # This is an aggregate response. HTTP headers reach us after
+            # the work finishes, so use native admission for the start.
+            return dict(request=int(response.headers["X-FlashCUA-Request"]), begin=start,
+                        headers=float(response.headers.get("X-FlashCUA-Prepared", start)),
+                        closed=now(), thumbnail=True)
 
     async def _ask(self, options, prompt):
         """The response to a prompt."""
@@ -460,8 +507,8 @@ class Session(session.Session):
         super()._settings()
         self.link.send(wire.LOG, wire.ctrl(units=self.units, after_input_ms=self.settle))
         # 2500: the newest screenshot and new words. They and the answer come on top of the history.
-        room = self.engine.context - int(self.o.get("max_tokens", 1500)) - 2500
-        self.full = min(self.full, room)
+        self.history_room = self.engine.context - int(self.o.get("max_tokens", 1500)) - 2500
+        self.full = min(self.full, self.history_room)
         # The grammar allows one event and no words before it.
         self.grammar = GRAMMAR if self.one and not self.words else None
         self.ctx.mark_newest = self.grammar is None

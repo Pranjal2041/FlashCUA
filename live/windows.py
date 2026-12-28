@@ -10,7 +10,7 @@
   python live/windows.py panel           open the panel for an existing Live server
   python live/windows.py run "task"      use the CLI (also look, act, batch)
   python live/windows.py test            guarded desktop test, scripted model
-  python live/windows.py test --gpu      start both servers, test the real model on a form, shut down
+  python live/windows.py test --gpu      run the local app stack on a guarded form, shut down
   python live/windows.py test --gpu --grid 16 --fullscreen   time actual clicks on a guarded grid
   python live/windows.py test --relay 127.0.0.1:9000    guarded test through a running Live server
   python live/windows.py benchmark        launch NInfer for the GPU checks, then shut it down
@@ -55,8 +55,9 @@ def build_capture(directory):
                     "/Fh", "capture_shader.h", "/Vn", "capture_shader", HERE / "capture.hlsl"],
                    cwd=directory, check=True)
     subprocess.run(["cl", "/nologo", "/std:c++17", "/utf-8", "/W4", "/MT", "/EHsc", "/LD", "/O2",
-                    "/I.", HERE / "capture.cpp", HERE / "escape.cpp", "/Fe:livecapture.dll",
-                    "dxgi.lib", "d3d11.lib", "user32.lib", "gdi32.lib", "magnification.lib"],
+                    "/I.", HERE / "capture.cpp", HERE / "escape.cpp", HERE / "pointer.cpp",
+                    "/Fe:livecapture.dll",
+                    "dxgi.lib", "d3d11.lib", "user32.lib", "gdi32.lib", "magnification.lib", "windowsapp.lib"],
                    cwd=directory, check=True)
 
 
@@ -171,7 +172,8 @@ def check_ports(command):
     """Report a conflicting local server before loading another model into VRAM."""
     ports = set()
     for name, default in (("NINFER_PORT", 8000), ("LIVE_PORT", 9000)):
-        if (command == "serve" and name == "NINFER_PORT") or (command == "benchmark" and name == "LIVE_PORT"):
+        if (command == "serve" and name == "NINFER_PORT") or (
+                command in ("app", "test", "benchmark") and name == "LIVE_PORT"):
             continue
         port = int(os.getenv(name, default))
         if not 0 < port <= 65535:
@@ -186,6 +188,24 @@ def check_ports(command):
                 raise RuntimeError(f"Local port {port} is unavailable. Close the other instance or change {name}.") from error
 
 
+def vision_residency():
+    """Leave room for Windows and D3D when the desktop is already busy."""
+    if mode := os.getenv("NINFER_VISION_RESIDENCY"):
+        if mode not in ("resident", "overlay"):
+            raise ValueError("NINFER_VISION_RESIDENCY must be resident or overlay")
+        return mode
+    # Local Qwen4 with its resident tower and capture used about 21.4 GiB
+    # on the 3090. Allow 21.75 GiB for the normal desktop with Edge open.
+    try:
+        gpu = (os.getenv("CUDA_VISIBLE_DEVICES") or "0").split(",")[0]
+        free = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits", "--id=" + gpu],
+            stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, timeout=3)
+        return "resident" if int(free) >= 22272 else "overlay"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "overlay"
+
+
 @contextlib.contextmanager
 def inference(run, closing=None):
     weights, table = compiler.WORK / compiler.MODEL, compiler.WORK / compiler.TABLE
@@ -198,14 +218,19 @@ def inference(run, closing=None):
     secret = secrets.token_hex(24)
     os.environ.update(NINFER_URL=url, NINFER_MODEL=model, NINFER_API_KEY=secret)
     os.environ.setdefault("NINFER_FLASHCUA_COMPACT", "1")
+    vision = vision_residency()
+    ahead = vision == "resident" and os.environ["NINFER_FLASHCUA_COMPACT"] == "1"
+    os.environ["NINFER_FLASHCUA_PREENCODE"] = "1" if ahead else "0"
     args = [compiler.EXE, weights, "--ngram-table", table, "--ngram-residency", "ram",
             "--model-id", model, "--host", "127.0.0.1", "--port", str(port), "--api-key", secret,
             "--max-context", "32768", "--kv-dtype", os.getenv("NINFER_KV_DTYPE", "bf16"),
-            "--prefill-chunk", "512",
+            "--prefill-chunk", "1024",
             "--embedding-residency", "host", "--host-cache-mib", "2048",
-            "--vision", "--vision-residency", "overlay",
+            "--vision", "--vision-residency", vision,
             "--vision-max-merged", "2048", "--spec", "mtp", "--draft-tokens", "3",
             "--structured-output", "--log-colours", "off", "--log-stats-panel", "off"]
+    if os.getenv("LIVE_PROFILE") == "1":
+        args += ["--request-log-jsonl", run / "timings.jsonl"]
 
     def ready():
         req = urllib.request.Request(url + "/v1/models", headers={"Authorization": "Bearer " + secret})
@@ -237,15 +262,28 @@ def live_key():
     return key
 
 
+def settings(run, *, local=False):
+    from backends import ninfer
+    options = {"dump": False, "sizes": [[1280, 736]], **json.loads(os.getenv("LIVE_OPTIONS", "{}"))}
+    if local:
+        # A user-specified history limit takes effect immediately.
+        options.setdefault("batch_trim", "full" not in options)
+        # Capture waits for the presentation caused by the input itself.
+        options.setdefault("settle_ms", 0)
+        # The local panel does not capture idle frames. The frame and the
+        # command arrive together, so an idle prefill would race the command.
+        options.setdefault("prime", False)
+    options = {**ninfer.windows_history(*options["sizes"][0]), **options}
+    (run / "options.json").write_text(json.dumps(options), encoding="utf-8")
+    return options
+
+
 @contextlib.contextmanager
 def serve(run, closing=None):
     import cli
-    from backends import ninfer
     host = "127.0.0.1"
     port = int(os.getenv("LIVE_PORT", "9000"))
-    options = {"dump": False, "sizes": [[1280, 736]], **json.loads(os.getenv("LIVE_OPTIONS", "{}"))}
-    options = {**ninfer.windows_history(*options["sizes"][0]), **options}
-    (run / "options.json").write_text(json.dumps(options), encoding="utf-8")
+    settings(run)
     (run / "go").touch()
     os.environ.update(LIVE_ENGINE="ninfer", LIVENET=cli.library(), LIVE_PORT=str(port), LIVE_BIND=host)
     if not os.getenv("LIVE_KEY"):
@@ -269,18 +307,19 @@ def serve(run, closing=None):
 
 
 def local_panel(run, args):
+    import cli
     import panel
+    import windows_local
 
-    def launch(pending, closing):
+    def launch(pending, closing, hwnd):
         try:
             check_ports("app")
             with inference(run, closing) as gpu:
                 pending.put(("loading", "Warming up Live…"))
-                with serve(run, closing) as live:
-                    pending.put(("ready", None))
+                with windows_local.start(run, settings(run, local=True), cli.WINDOWS_MACHINE, hwnd) as live:
+                    pending.put(("ready", live))
                     while not closing.wait(.3):
                         gpu()
-                        live()
         except (Exception, SystemExit) as error:
             if not closing.is_set():
                 pending.put(("failure", str(error)))
@@ -302,10 +341,10 @@ def session(command, args):
         if command == "benchmark":
             subprocess.run([PYTHON, "-B", "-u", TOOLS / "check_ninfer_windows.py"], check=True)
             return subprocess.call([PYTHON, "-B", "-u", TOOLS / "check_ninfer.py", *args])
-        checks.append(stack.enter_context(serve(run)))
         if command == "test":
-            relay = (directory / "endpoint").read_text(encoding="utf-8")
-            return subprocess.call([PYTHON, "-B", "-u", TOOLS / "check_windows.py", "--relay", relay, *args])
+            settings(run, local=True)
+            return subprocess.call([PYTHON, "-B", "-u", TOOLS / "check_windows.py", "--local", run, *args])
+        checks.append(stack.enter_context(serve(run)))
         while True:
             for check in checks:
                 check()
@@ -364,7 +403,7 @@ def main():
     if command in ("test", "benchmark") and any(arg in ("-h", "--help") for arg in args):
         script = "check_windows.py" if command == "test" else "check_ninfer.py"
         if command == "test":
-            print("Use --gpu to start a local NInfer and Live server for this test.")
+            print("Use --gpu to run the local Live client with NInfer for this test.")
         return subprocess.call([PYTHON, "-B", TOOLS / script, "--help"])
     if command == "test":
         if "--gpu" in args:

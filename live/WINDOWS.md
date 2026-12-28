@@ -39,10 +39,10 @@ The model command fetches the [Qwen4-35B-A3B UD-IQ4_XS model](https://huggingfac
 - The [native Windows bar](win/Live.cs) expands as you type. **Shift+Enter** adds a line. A result appears below the bar. Type a follow-up in the same place to continue the conversation. Live keeps the connection and history while idle and stops sending screenshots between requests.
 - The mic starts off. Click it to listen and click again to mute. [Windows speech recognition](win/Speech.cs) turns each recognized sentence into a request locally. It uses the installed desktop dictation language and default recording device. Only text goes to Live.
 - Press **Esc** or click the square stop button to cancel current and queued actions. Hover and click **×** to pause, disconnect and turn off the microphone. Send another request to resume. Click **×** while paused to quit. Right-click the bar for **Quit Live** at any time.
-- Press **Enter** to send. The bar stays in place with the request and stop button visible. Agent clicks can reach the app underneath it. Right-click the bar to switch screens, center it or clear marks.
-- Live sends the selected screen at 1280×736 by default. Its [capture filter](window_filter.h) removes the bar and annotations only from Live's own frames. Your prompts and results are visible in ordinary screenshots and desktop shares. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
+- Press **Enter** to send. The bar stays in place with the request and stop button visible. Agent clicks can reach the app underneath it. After a click, the input worker returns the pointer to its previous position after 60 ms if you have not moved it or held a button and no new action has arrived. Right-click the bar to switch screens, center it or clear marks.
+- Live sends the selected screen at 1280×736 by default. Its [Windows capture session](graphics_capture.h) excludes the bar and annotations from Live's own frames. Older systems use a [fallback filter](window_filter.h). Your prompts and results remain visible in ordinary screenshots and desktop shares. Keyboard input follows Windows focus and shortcuts can affect the entire desktop. Use a dedicated desktop without private content. Elevated windows, the secure desktop and a locked session are unsuitable targets.
 - Right-click for **View report** or **Save screenshots**. Recording is off by default. The client and server log task text, model responses and actions. These can contain private data.
-- Quitting the local app releases the GPU by shutting down its own Live and NInfer child processes. The launcher assigns each child to a kill-on-close Windows job before it starts.
+- Quitting the local app stops its Live session and releases the GPU. The launcher keeps the NInfer child in a kill-on-close Windows job.
 
 ### Package an executable
 
@@ -83,19 +83,32 @@ To connect to an existing Live server, set `LIVE_KEY` to its key over a trusted 
 
 | Setting | Behavior |
 | --- | --- |
-| `NINFER_PORT`, `LIVE_PORT` | Local HTTP and Live rendezvous ports, default 8000 and 9000 on 127.0.0.1. Use different ports if occupied. |
-| `LIVE_CAPTURE` | `auto` uses DXGI Desktop Duplication and GPU area scaling. It can fall back to GDI on unsupported displays at startup. Set `dxgi` or `gdi` to test one path. Access loss during a task stops control. |
+| `NINFER_PORT`, `LIVE_PORT` | NInfer listens on 127.0.0.1:8000. The separate Live server uses 127.0.0.1:9000. The local app and local GPU tests only need the first port. |
+| `LIVE_CAPTURE` | `auto` starts with Windows.Graphics.Capture (WGC) for local tasks. It can fall back to DXGI Desktop Duplication and then GDI at startup. Remote clients start with DXGI. Set `wgc`, `dxgi` or `gdi` to test a specific backend. Losing capture during a task stops control. |
+| `LIVE_CLICK` | By default, eligible single left clicks on the foreground window use [pen taps](pointer.cpp). A site can see `pointerType="pen"`. Set `mouse` for apps that handle a pen differently. Right clicks, modified clicks, drags and background targets use mouse input. For a target under the bar, Live temporarily enables click-through and checks the exposed window. |
+| `LIVE_PROFILE` | Set to `1` before startup to log native request timings and show a stage breakdown after local GPU grid tests. |
+| `NINFER_VISION_RESIDENCY` | The launcher chooses `resident` at 22,272 MiB or more of reported free GPU memory. With less memory or no reading from nvidia-smi it uses `overlay` to stream the vision weights. Set either value to override the choice. |
 | `LIVE_OPTIONS` | JSON overrides for Live. Defaults include `{"sizes":[[1280,736]],"dump":false,"keep":[8,32],"full":14000}`. The launcher increases the history budget for larger configured frames. Match the CLI capture size to the first configured size. |
 | `NINFER_KV_DTYPE` | `bf16` by default. `rk8v4` leaves more memory for the desktop at the cost of reduced precision. |
 | `NINFER_URL`, `NINFER_MODEL`, `NINFER_API_KEY` | For `python live/windows.py serve` against an existing patched NInfer on this Windows machine, in the same login session. The managed launcher generates a fresh local NInfer key on each startup. |
 
-The 3090 profile uses one sequence, a 32,768-token engine context, a 512-token prefill chunk, three MTP draft tokens, embeddings and the n-gram table in system memory, and vision weights streamed through a GPU workspace. A normal update fits in two prefill chunks. Live shrinks full screenshots in batches of eight, collapses older images and can trim history earlier than the engine limit. This trades older visual context for shorter rebuilds.
+The 3090 profile uses one sequence, a 32,768-token engine context, 1,024-token prefill chunks and three MTP draft tokens. Embeddings and the n-gram table live in system memory. The 920 image tokens and the usual text for a new turn fit in one chunk. Warm-up caches the same system prompt used by the Windows client.
+
+The [local client](windows_local.py) runs the Live session in process. It prepares the Direct3D shader and readback buffers on a synthetic black texture at startup. It calls `StartCapture` only during an active request and releases the active pool on pause or completion. The standalone server and remote clients still use the network transport.
+
+After input, Windows can present a cursor movement, a pressed button or an unrelated animation before it paints the response. [Capture](graphics_capture.h) checks the time and dirty regions of each presentation. The [Windows adapter](win32desk.py) also checks a 9×9 patch near the tap. A substantial change across most of the patch can wake the client immediately. For a subtle change or a dialog that appears elsewhere, it keeps the latest frame for up to 80 ms after expected input delivery. The first pen contact allows an extra 32 ms for Windows to translate it into mouse input. These are ceilings. There is no fixed post-click sleep. The [click rings](win/Marks.cs) use small preallocated windows and wait 16 ms to draw so they interfere less with input.
+
+Direct3D scales the desktop to RGB. For local WGC, the client writes each result to its own Windows mapping, sends a read-only view to Live and passes the mapping name to NInfer over authenticated loopback HTTP. [CUDA kernels](ninfer/screenshot.cu) convert the RGB bytes to BF16 image patches and fuse vision projection biases with the next activation or residual addition, keeping the original BF16 rounding. HTTP carries prompt text, token IDs and the streamed answer. No image bytes traverse the socket.
+
+Live makes a 448×256 thumbnail while each request runs. With the resident vision tower it can encode that thumbnail during the redraw without changing the current text sequence. When the next turn requires a history rebuild, it starts prefilling the known prefix while Windows draws the result. [Batched vision](ninfer/screenshot_batch.inc) keeps each thumbnail's positions and attention independent. Live still shrinks full screenshots in batches of eight, collapses older images and can trim history before the engine limit. Rebuilding can outlast the wait for the next frame. For comparisons, set `vision_ahead` to `false` in `LIVE_OPTIONS` to disable thumbnail pre-encoding or `shrink_ahead` to `false` to disable both kinds of advance work.
+
+With the automatic local history budget, a trim that falls partway through an eight-image batch can wait for the resize. Live then applies the trim to the original turns and includes the new turns in the same rebuild. This avoids prefilling full-size images immediately before replacing them. It checks both the estimated size and the previous request's token usage against the available context, reserving 2,500 tokens for the next image and instruction plus the configured answer allowance. A custom `full` or `"batch_trim": false` restores immediate trimming.
 
 FlashCUA uses more than the standard chat route. The [request parser](ninfer/serialized_request.inc) and [vision adapter](ninfer/serialized_vision.inc) handle text, prior token IDs, cache boundaries and RGB images in `/v1/chat/serialized`. New pixels arrive through a named Windows mapping. Later requests use an image ID. A cache miss returns HTTP 409 and the [Python backend](backends/ninfer.py) republishes the pixels. The action grammar constrains streaming output and the final event carries the sampled token IDs for the next prompt.
 
 ## Check the capture filter
 
-With FlashCUA open and idle over a light background, run the following in PowerShell. The test compares ordinary and filtered captures of the bar's rectangle with both DirectX and GDI. It keeps the pixels in memory and sends no input.
+With FlashCUA open and idle over a light background, run the following in PowerShell. The test compares ordinary and filtered captures of the bar's rectangle with WGC, DXGI and GDI. It keeps the pixels in memory and sends no input.
 
 ```powershell
 $previous = $env:LIVE_TEST_PANEL
@@ -107,32 +120,134 @@ try {
 }
 ```
 
+With the app closed, the second check launches just the bar and draws and clears marks. It compares the first mark and a later click ring in two simultaneous WGC sessions. Use a plain background.
+
+```powershell
+$previous = $env:LIVE_TEST_MARKS
+try {
+    $env:LIVE_TEST_MARKS = '1'
+    .\.venv\Scripts\python.exe -B -m unittest discover -s tests -p test_windows.py -k VisibleMarkTests
+} finally {
+    $env:LIVE_TEST_MARKS = $previous
+}
+```
+
 ## Measure the local GPU
 
-Close the local app before launching these commands. Each starts its own server and releases it afterwards. The two desktop checks need the test window in the foreground.
+Quit the app before running the following checks. Leave the test window in the foreground and keep your hands off the keyboard and mouse. Press Esc to stop. Each GPU command starts its own local server and releases it afterwards.
 
 ```powershell
 python live/windows.py test --gpu --fullscreen --out .build/verified-form
-python live/windows.py test --gpu --fullscreen --grid 24 --seed 4032 --out .build/verified-grid
+python live/windows.py test --animate --fullscreen --grid 256 --seed 300 --out .build/verified-script
+$profileBefore = $env:LIVE_PROFILE
+try {
+    $env:LIVE_PROFILE = '1'
+    python live/windows.py test --gpu --fullscreen --grid 60 --seed 4032 --out .build/verified-grid
+    python live/windows.py test --gpu --fullscreen --animate --grid 60 --seed 300 --out .build/verified-motion
+} finally {
+    $env:LIVE_PROFILE = $profileBefore
+}
 python live/windows.py benchmark --turns 60 --seed 3090
-python live/windows.py benchmark --turns 230 --seed 3090
 ```
 
-- The [form test](../tools/check_windows.py) verifies the field value, submission and the model's completion message. The [grid test](../tools/windows_grid.py) draws a native 16×16 grid inspired by the [FlashCUA blog](https://cmu-l3.github.io/blog/2026/flashcua/). Only the scripted variant gets target positions. The real model receives screenshots and instructions. Each hit moves the blue square, and the test requires all targets. The grid accepts only unmodified clicks in its own foreground window.
-- Open `index.html` in the output directory to see actions and timings. `run.json` reports capture mode, fallback reason, frame counts and recording status. `grid.json` pairs the capture timestamp of each acted-on frame with the button-down event received by the window. This includes encoding, Live, inference and input delivery. It excludes server startup and time spent waiting for the next capture.
-- The benchmark first [checks the server contract](../tools/check_ninfer_windows.py), including authentication, the normal chat route, invalid metadata, missing images, a real Windows mapping, image reuse, streamed token IDs, grammar and cancellation. Then [the moving-button test](../tools/check_ninfer.py) uses synthetic frames and measures from frame arrival to the complete action. There is no desktop input in this test. It reports waits and stops separately from hits and misses. The seed fixes the sequence of targets. It does not fix model sampling.
+- The [form](../tools/check_windows.py) checks the submitted field and the model's completion message. The [grid](../tools/windows_grid.py) uses a foreground window with 16×16 cells. A target moves only after a hit. The scripted check inspects the expected target pixel in every frame and can expose a stale screenshot even if a subsequent click would have hit. With `--gpu` only the test harness knows the target order. The model receives screenshots and instructions. `--animate` adds unrelated updates at the edge of the desktop.
+- The [server checks](../tools/check_ninfer_windows.py) cover authentication, the regular chat route, malformed requests, image lifetime and retry, streamed token IDs, grammar changes, prompt reuse and cancellation. The [moving-button benchmark](../tools/check_ninfer.py) then feeds synthetic frames to NInfer without desktop input. It counts waits, stops and misses separately. Seeds control the target positions. Sampling and Windows scheduling can still vary.
+- For a separate numerical check, set `NINFER_FLASHCUA_VERIFY_BATCH=1` before the benchmark. Inspect `ninfer.log` for the comparisons of one full screenshot and batches of 2, 4 and 8 thumbnails against individual unfused encodes. A single differing BF16 value fails the request. Disable the check before timing.
 
-### Results on one RTX 3090
+### Reading the timings
 
-These are individual local runs, using 1280×736 model inputs. The desktop runs used DirectX capture of a 3840×2160 screen. The numbers are specific to this machine and the quantized model.
+The packaged app records client timings without enabling profiling. Pause to finish the session and flush its log. Open `index.html` in its `.build/runs/client-*` directory for median and p95 timings. Frame times in local reports start at the first capture request. For a text breakdown of the latest local conversation, run the following from the checkout.
 
-| Check | Observed result |
+```powershell
+$lastRun = Get-ChildItem .build/runs -Directory -Filter 'client-*' | Sort-Object Name -Descending | Select-Object -First 1
+python tools/windows_latency.py $lastRun.FullName
+```
+
+The ordinary report counts completed turns with one successful click. It can time submission to Windows. Only the instrumented grid can confirm target receipt and hits. Add a matching NInfer timing log for native vision and prefill times.
+
+For an independent measurement of the packaged app, open **FlashCUA.exe** and run the following in a normal, non-elevated PowerShell at the same privilege level as Live. The receiver only observes messages delivered to its own window. It creates a new file for each test.
+
+```powershell
+$receipt = ".build/receipt-$([DateTime]::UtcNow.Ticks).json"
+.\.venv\Scripts\python.exe -B tools/windows_grid.py $receipt --grid 60 --seed 4032
+```
+
+Start a fresh conversation over the full-screen grid and give Live this instruction.
+
+> Click the blue square once. Each time it moves, click it again. Keep going until you see 'Grid complete', then finish. Stay in this grid.
+
+After completion, pause Live with **×**, then press **Esc** in the grid. Use the same PowerShell window to compare both clocks.
+
+```powershell
+$lastRun = Get-ChildItem .build/runs -Directory -Filter 'client-*' | Sort-Object Name -Descending | Select-Object -First 1
+python tools/windows_latency.py $lastRun.FullName --receiver $receipt
+```
+
+The comparison rejects mismatched counts or timestamps. The receiver records the native pen down (`WM_POINTERDOWN`), its translation to mouse down (`WM_LBUTTONDOWN`) and the grid's own Python handler. The model's final text can miscount clicks. The receiver counts the actual hits.
+
+On a GPU grid test, `LIVE_PROFILE=1` prints a [breakdown](../tools/windows_latency.py) for all clicks, the first click, incremental updates and long prefills. To repeat the analysis use `python tools/windows_latency.py .build/verified-grid PATH_TO_TIMINGS_JSONL`. The launcher prints the path to `ninfer.log` and writes `timings.jsonl` beside it. Keep each run's logs together. Client timestamps and Windows server timestamps share a monotonic clock. The reporter checks request IDs, token counts, action IDs and frame numbers.
+
+| Metric | What it measures |
 | --- | --- |
-| Guarded form | Entered `Flash3090`, submitted and finished in 3.27 s. 28 frames, zero skipped. |
-| Grid, 24 targets, seed 4032 | 24 hits in 24 clicks. Median 373.5 ms, p90 384.9 ms, slowest 1.51 s. |
-| Grid, 16 targets, seed 3090 | 16 hits in 17 clicks. Median 373.3 ms, p90 1.38 s. |
-| Moving button, 60 turns, seed 3090 | 60 hits. Median 442 ms to complete an ordinary action. |
-| Moving button, 230 turns, seed 3090 | 196 hits, 19 misses, 13 waits, 2 stops. Typed 221 tokens/s with grammar and 253 without. |
-| Moving button, 230 turns, seed 8612 | 198 hits, 22 misses, 9 waits, 1 stop. |
+| `wait_for_frame` | Time blocked in WGC waiting for the desktop to present a suitable frame. |
+| `capture_to_ninfer` | Active time from the capture request through scale, readback, local handoff, dispatch and HTTP request arrival at NInfer. Excludes presentation wait and blocking on an earlier prefix. |
+| `wall_to_ninfer` | Elapsed time to the same endpoint, including those waits. |
+| `capture_to_admission` | Active time through native prompt preparation. |
+| `capture_to_headers` | Active time through receipt of the HTTP response headers. |
+| `capture_to_submit` | Wall time until Windows input submission, including model execution. |
+| `active_to_submit` | Also includes the response headers, streamed action delivery and Windows input submission. |
+| `active_to_pointer` | Active time through the target window's native pointer-down message. Available only for matched pointer events. |
+| `active_to_mouse` | Active time through the target's mouse-down message, including translation for older mouse controls. |
+| `pointer_to_mouse` | Elapsed time between the two messages in the same receiver. |
+| `active_to_receipt` | Uses the grid's actual button-down callback as the endpoint, including Windows input delivery. |
+| `residual_to_receipt` | Total elapsed time less frame wait, vision, prefill and decode through the action. Includes engine costs outside those stages. |
+| `outside_model_wall` | Time left after model computation, with presentation wait included. |
+| `capture_to_receipt` | Full wall time from requesting that frame to button-down, including the waits and model. |
+| `between_clicks` | Interval between successive button-down events, including intervening model waits. |
 
-Ordinary turns in the two long runs took about 0.4 s from frame arrival to complete action and read a median of 960 uncached tokens. Rebuilding history can take 1–2 s. A long generated response took 6.4 s in one run. Long sessions can repeat a missed click. The GPU reached 84–85 °C and reported software thermal throttling during sustained load. Keep headroom for other applications and monitor temperature on your own hardware.
+The tool charges the part of history or thumbnail work that overlaps other stages only once. These overlaps are estimates from native durations and stream timestamps. Stage medians need not sum to the median of a whole turn. Open `index.html` in the output directory for the timeline. `grid.json` contains actual click positions and times. Run logs and saved screenshots can contain private data.
+
+### Test the packaged app in Edge
+
+Open [the offline click test](../tools/windows_click_test.html) from disk in a maximized Edge window. Use the default order or append `?seed=3090` to the file URL. Open **FlashCUA.exe**, click the bar and enter the following request.
+
+> Click the blue circle once each time it moves. Keep clicking until the page says Complete at 30 of 30, then finish. Stay on this page.
+
+The page counts trusted clicks, misses in the page and pointer types. It measures the 29 intervals from the first successful click to the last, including app rendering, retries and history rebuilds. Reload for another run. The page makes no network requests.
+
+
+### Measured latency on one RTX 3090
+
+Windows 11, a 3840×2160 display at 59 Hz, WGC, resident vision weights and Qwen4-35B-A3B UD-IQ4_XS. The model saw a 1280×736 image (920 tokens) on each turn. Times in milliseconds include every button-down, including the first one, misses and history rebuilds.
+
+| Stage | Grid median | Grid p95 | Animated median | Animated p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Capture, filtering, scaling and readback | 1.10 | 1.53 | 1.07 | 1.44 |
+| Local handoff | 0.18 | 0.23 | 0.19 | 0.23 |
+| Active through NInfer arrival | 2.28 | 3.20 | 2.28 | 2.99 |
+| Active through native prompt preparation | 3.50 | 4.31 | 3.48 | 4.19 |
+| Active through Windows input submission | 4.69 | 5.85 | 4.77 | 5.62 |
+| Active through target button-down | 6.92 | 8.74 | 7.26 | 8.78 |
+| Residual through target button-down | 7.12 | 8.99 | 7.48 | 9.47 |
+| Wait for a fresh frame | 37.59 | 45.58 | 38.43 | 48.55 |
+| Wall time to NInfer arrival | 40.87 | 340.00 | 42.99 | 343.75 |
+| Wall time outside model stages | 33.16 | 40.88 | 32.54 | 45.77 |
+| Total capture request to button-down | 365.45 | 721.03 | 377.69 | 669.15 |
+
+The grid took 24.91 s at seed 4032, with 60 hits in 60 clicks. The animated grid took 26.18 s at seed 300, with 60 hits in 61 clicks and one wait. The missed click was one cell to the right of the visible target. The first pen press took longer for Windows to deliver. Active overhead through receipt was 27.53 and 35.38 ms for the first clicks. All 119 subsequent clicks were below 10 ms on both active and residual measurements. Waiting for the target application and Windows to display new pixels can take multiple refreshes.
+
+[Figure 2 in the FlashCUA post](https://pranjal2041.github.io/realtime-vlm-blog/) illustrates a 1080p turn on a MacBook and remote B300. Its ~25 ms capture and upload stage is about 11 times the local active median through NInfer arrival. The post's ~20 ms return and execution stage compares with 3.11 ms on the grid. The endpoints, hardware and workloads differ. The separate 219 ms Human Benchmark result includes browser rendering.
+
+For the grid's 52 incremental turns, median vision was 91.26 ms, screenshot prefill 190.41 ms and decode through the click 39.82 ms. The post shows 16, 20 and ~19 ms respectively. Thumbnail encoding fit into the redraw. On seven history rebuilds, median prefix prefill was 325.68 ms and the median time still blocking after frame arrival was 304.06 ms. The single-sequence server can overlap only part of a rebuild.
+
+Before aligning the trim with the resize, the same 60 targets took 30.45 s. Nine rebuilds blocked for 5.38 s in total, with a maximum of 1.53 s. With alignment the corresponding times were 2.59 s and 0.69 s. Decode through the clicks also varied from 5.30 s to 2.58 s in total, so only part of the speedup came from the new schedule.
+
+The packaged bar completed two offline Edge runs with resident vision weights, 30 pen clicks and zero misses each. The page measured median intervals of 380 ms at seed 3090 and 384 ms at seed 114, with means of 415 and 419 ms. The client measured active overhead through Windows submission of 5.79 and 5.41 ms median, 8.29 and 7.33 ms p95. The first submissions took 11.29 and 10.43 ms. All subsequent submissions took under 10 ms. These traces stop at input submission. The browser page measures intervals separately.
+
+An independent receiver on the regular desktop measured the packaged bar at seed 4032. The grid completed in 29.55 s with 60 hits in 61 clicks. One click landed three pixels to the left of its target. Capture and local transfer together took 1.64 ms median and 3.29 ms p95. Active time through submission was 5.31/7.25 ms (median/p95), through native pointer down 6.13/8.48 ms, through mouse down 13.63/17.83 ms and through the Tk handler 13.91/18.20 ms. Desktop presentation wait was 25.18/40.87 ms. The first native press took 25.83 ms of active time. Only the submission measurement was under 10 ms on every click.
+
+Before delaying the ring, the receiver saw 60 hits in 60 clicks in 25.99 s. Active time to native pointer down was 8.27/11.24 ms and to mouse down 19.98/24.40 ms. The shorter overall run reflects different model responses. For an input-only comparison, delaying the ring dropped median native pointer delivery from 1.81 to 0.99 ms and mouse delivery from 11.73 to 7.64 ms over 28 marked clicks each.
+
+A third run at seed 4032 with overlay vision weights also hit 30 of 30 with zero misses. The browser measured a 488 ms median and 702 ms mean. Active overhead through submission was 5.53 ms median and 7.47 ms p95. Decoding the longest action alone took 1.76 s. The runs differ in generated response lengths as well as vision residency.
+
+The foreground form was submitted correctly in 1.65 s. The server-only benchmark at seed 3090 scored 60 hits in 60 turns with a 354 ms median to complete an incremental action. An earlier build at the same seed had 55 hits, three misses and two waits. The target sequence alone does not determine the model's answers. During sustained testing this GPU reached 85 °C and reported thermal throttling.

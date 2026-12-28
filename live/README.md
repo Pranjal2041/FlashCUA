@@ -84,7 +84,7 @@ The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for
 
 ## Run locally with ninfer
 
-For Windows, follow the [Windows build and run instructions](WINDOWS.md). The Windows launcher builds the SM 8.6 server with FlashCUA's serialized route and starts both services. It uses Windows named memory mappings for screenshots.
+For Windows, follow the [Windows build and run instructions](WINDOWS.md). The desktop app runs the Live loop in the client process. It shares screenshots with the native SM 8.6 NInfer server through named Windows memory mappings. The separate Live server remains available for the CLI and remote clients.
 
 ### Linux server
 

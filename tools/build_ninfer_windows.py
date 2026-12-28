@@ -116,7 +116,9 @@ def apply_overlay(src):
     shutil.copyfile(patch, previous)
     stamp = hashlib.sha256(patch.read_bytes())
     for name, folder in (("serialized.h", "include/ninfer"), ("serialized_request.inc", "src/serve"),
-                         ("serialized_vision.inc", "src/models/qwen3_5/frontend")):
+                         ("serialized_vision.inc", "src/models/qwen3_5/frontend"),
+                         ("screenshot_batch.inc", "src/models/qwen4_exp"),
+                         ("screenshot.cu", "src/models/qwen3_5/execution")):
         data = (OVERLAY / name).read_bytes()
         target = src / folder / name
         if not target.exists() or target.read_bytes() != data:

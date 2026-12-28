@@ -25,17 +25,20 @@ uint pixel(uint2 pos) {
     return c.r | (c.g << 8) | (c.b << 16);
 }
 
-// Each thread owns four adjacent pixels (three words). Dimensions are
-// multiples of 32, so every group has exactly 8 x 8 active threads.
-[numthreads(8, 8, 1)]
-void main(uint3 idx : SV_DispatchThreadID) {
-    uint2 p = uint2(4 * idx.x, idx.y);
-    uint a = pixel(p);
-    uint b = pixel(p + uint2(1, 0));
-    uint c = pixel(p + uint2(2, 0));
-    uint d = pixel(p + uint2(3, 0));
-    uint offset = 3 * (idx.y * (dest.x / 4) + idx.x);
-    rgb[offset] = a | (b << 24);
-    rgb[offset + 1] = (b >> 8) | (c << 16);
-    rgb[offset + 2] = (c >> 16) | (d << 8);
+// One lane per pixel. Pack four adjacent RGB triples as three words.
+groupshared uint colors[256];
+[numthreads(32, 8, 1)]
+void main(uint3 idx : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    colors[lane] = pixel(idx.xy);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane % 4 == 0) {
+        uint a = colors[lane];
+        uint b = colors[lane + 1];
+        uint c = colors[lane + 2];
+        uint d = colors[lane + 3];
+        uint offset = 3 * (idx.y * (dest.x / 4) + idx.x / 4);
+        rgb[offset] = a | (b << 24);
+        rgb[offset + 1] = (b >> 8) | (c << 16);
+        rgb[offset + 2] = (c >> 16) | (d << 8);
+    }
 }

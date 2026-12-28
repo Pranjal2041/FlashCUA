@@ -2,8 +2,8 @@
 // patch layout, normalization, position calculation and Vision embedding cache.
 namespace {
 
-media::decode::Image read_screenshot(const SerializedImage& image) {
-    if (image.mapping.empty()) { throw MissingScreenshot("pixels needed for image " + image.id); }
+void read_screenshot(const SerializedImage& image, PreparedMediaPayload& payload, bool packed,
+                     const PreparationControl& control) {
     const auto bytes = static_cast<std::size_t>(image.width) * image.height * 3;
     const auto name = "Local\\" + image.mapping;
     HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str());
@@ -12,16 +12,35 @@ media::decode::Image read_screenshot(const SerializedImage& image) {
     const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, image.offset + bytes);
     CloseHandle(mapping);
     if (!view) { throw std::invalid_argument("cannot map screenshot pixels"); }
-    const std::unique_ptr<const void, decltype(&UnmapViewOfFile)> hold(view, UnmapViewOfFile);
+    const std::shared_ptr<const void> hold(view, UnmapViewOfFile);
     const auto* begin = static_cast<const std::uint8_t*>(view) + image.offset;
-    return {image.width, image.height, std::vector<std::uint8_t>(begin, begin + bytes)};
+    if (payload.patch_elements != bytes * kTemporal) {
+        throw std::logic_error("invalid screenshot allocation");
+    }
+    if (packed) {
+        // A new section for each immutable picture, retained under the
+        // existing cache budget. Legacy callers can reuse their buffers
+        // after the headers arrive and still need an owned snapshot.
+        if (image.immutable) {
+            payload.screenshot = std::shared_ptr<const std::uint8_t>(hold, begin);
+        } else {
+            auto copy = std::make_shared_for_overwrite<std::uint8_t[]>(bytes);
+            std::copy_n(begin, bytes, copy.get());
+            payload.screenshot = std::shared_ptr<const std::uint8_t>(copy, copy.get());
+        }
+    } else {
+        write_image_patches({image.width, image.height, std::vector<std::uint8_t>(begin, begin + bytes)},
+                            payload, control);
+    }
 }
 
 } // namespace
 
 ProcessedInput Processor::process_serialized(const SerializedPrompt& prompt,
                                             const PreparationControl& control,
-                                            std::size_t maximum_prompt_tokens) const {
+                                            std::size_t maximum_prompt_tokens,
+                                            bool packed_screenshots,
+                                            SerializedTextCache& text_cache) const {
     ProcessedInput out;
     auto& stats = out.stats;
     std::vector<EncodedChat::MediaTokenRun> runs;
@@ -39,10 +58,32 @@ ProcessedInput Processor::process_serialized(const SerializedPrompt& prompt,
     for (const auto& part : prompt.parts) {
         check_preparation_control(control);
         if (const auto* text = std::get_if<std::string>(&part)) {
+            // Each string in this protocol is an independent tokenizer call.
+            // Reuse complete matches only. A hit still consumes context, and
+            // the model's normal token and media prefix checks still run.
+            const bool remember = packed_screenshots && text->size() <= 16384;
+            if (remember) {
+                std::lock_guard lock(text_cache.mutex);
+                if (auto found = text_cache.entries.find(*text); found != text_cache.entries.end()) {
+                    const auto& tokens = found->second;
+                    room_for(tokens.size());
+                    out.input_ids.insert(out.input_ids.end(), tokens.begin(), tokens.end());
+                    continue;
+                }
+            }
             const auto tokens = tokenizer_.encode(*text, {
                 .max_tokens = maximum_prompt_tokens - out.input_ids.size() + 1});
             room_for(tokens.size());
             out.input_ids.insert(out.input_ids.end(), tokens.begin(), tokens.end());
+            const auto bytes = text->size() + tokens.size() * sizeof(int);
+            if (remember && bytes <= 32768) {
+                std::lock_guard lock(text_cache.mutex);
+                if (text_cache.entries.size() >= 512 || text_cache.bytes + bytes > 128 * 1024) {
+                    text_cache.entries.clear();
+                    text_cache.bytes = 0;
+                }
+                if (text_cache.entries.try_emplace(*text, tokens).second) text_cache.bytes += bytes;
+            }
         } else if (const auto* tokens = std::get_if<std::vector<int>>(&part)) {
             room_for(tokens->size());
             for (int token : *tokens) {
@@ -97,9 +138,12 @@ ProcessedInput Processor::process_serialized(const SerializedPrompt& prompt,
         // Normally only the newest image needs work. An id-only cache miss throws
         // MissingScreenshot, which the HTTP service returns as a retryable 409.
         auto pending = media_cache_->begin_prepare(key, control, [&, i] {
-            auto pixels = read_screenshot(*images[i]);
-            auto payload = media_cache_->allocate_payload(item.patch_count * kPatchFeatures, control);
-            write_image_patches(pixels, *payload, control);
+            if (images[i]->mapping.empty()) {
+                throw MissingScreenshot("pixels needed for image " + images[i]->id);
+            }
+            auto payload = media_cache_->allocate_payload(item.patch_count * kPatchFeatures, control,
+                                                          packed_screenshots);
+            read_screenshot(*images[i], *payload, packed_screenshots, control);
             return PreparedMedia{item, std::move(payload)};
         });
         PreparedMedia result;
