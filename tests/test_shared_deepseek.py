@@ -118,6 +118,52 @@ class StreamTest(unittest.TestCase):
 
 
 class SharedTest(unittest.IsolatedAsyncioTestCase):
+    def check_failure(self, s, heard):
+        actions, receipt = s.link.messages[-2:]
+        self.assertEqual((actions[0], receipt[0]), (wire.TOKENS, wire.LOG))
+        n, _, final, text = wire.parse_tokens(actions[1])[-1]
+        self.assertTrue(final and text.startswith("«fail!"))
+        turn = json.loads(receipt[1])["turn"]
+        self.assertEqual((turn["n"], turn["heard"]), (n, heard))
+
+    async def test_failure_acknowledges_follow_up(self):
+        s = make(max_model_len=1)
+        s._say(1, 2, "First")
+        s._say(3, 4, "Second")
+        await s.turn(None)
+        self.check_failure(s, [[1, 2], [3, 4]])
+
+    async def test_screen_timeout_consumes_waiting_follow_up(self):
+        s = make()
+        s._say(1, 2, "First")
+        await s.turn(None)
+        s._say(3, 4, "Second")
+        self.assertEqual(s._select_turn(None, s.awaiting_since + 8001, False), (False, None))
+        self.check_failure(s, [[3, 4]])
+        self.assertFalse(s.said or s.sentences)
+
+    async def test_truncated_stream_does_not_block_failure_or_next_request(self):
+        s = make()
+        s._say(0, 0, "Start")
+        await s.turn(None)
+        s._say(1, 2, "First")
+
+        async def interrupted(*args):
+            text = "ok</think>" + TYPE[:TYPE.index("Francisco")]
+            yield Delta(text, s.ctx.enc(text), False, num_cached_tokens=0)
+            s._say(3, 4, "Second")
+
+        with patch.object(s, "_request", interrupted):
+            await s.turn(screen(1))
+        self.check_failure(s, [[1, 2]])
+        actions = wire.parse_tokens(s.link.messages[-2][1])
+        self.assertEqual([(n, final) for n, _, final, _ in actions[-2:]], [(2, True), (3, True)])
+        self.assertFalse(s.resting)
+        self.assertEqual(s._select_turn(None, 0, False), (True, None))
+        await s.turn(None)
+        self.assertEqual(s.ctx.turns[-1].say, "Second")
+        self.assertEqual(s.log[-1]["heard"], [(3, 4)])
+
     async def test_point_draws_without_resetting_input_clock(self):
         s = make()
         s.pieces = [CLICK.replace("left_click", "point")]
