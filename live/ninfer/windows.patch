@@ -1272,51 +1272,30 @@ diff --git a/src/ops/hyper_connection/prompt_read.cu b/src/ops/hyper_connection/
  #include "ops/common/math.cuh"
  #include "ops/common/memory.cuh"
  #include "ops/common/mma.cuh"
-@@ -381,7 +382,7 @@
-     static constexpr int kBytes     = kLow + 2 * kStage;
- };
- 
--template <int Hidden, int Slice, Format F>
-+template <int Hidden, int Slice, Format F, int Span = kMixSpan>
- __global__ void __launch_bounds__(kMixThreads)
-     hc_prompt_mix_kernel(const float* __restrict__ stack, const float* __restrict__ scales,
-                          DirectWeight norm, float offset, const void* __restrict__ up,
-@@ -394,8 +395,8 @@
-     extern __shared__ __align__(16) unsigned char mix_shared[];
-     auto* const up_rows  = mix_shared + M::kUp;
-     auto* const low_rows = mix_shared + M::kLow;
--    const int d0 = blockIdx.x * kMixHidden, t0 = blockIdx.y * kMixSpan;
--    const int t1   = min(t0 + kMixSpan, tokens);
-+    const int d0 = blockIdx.x * kMixHidden, t0 = blockIdx.y * Span;
-+    const int t1   = min(t0 + Span, tokens);
-     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-     const int g = lane >> 2, tq = lane & 3;
-     const int steps = (t1 - t0 + kMixTile - 1) / kMixTile * kSlices;
-@@ -595,13 +596,13 @@
-     CUDA_CHECK(cudaGetLastError());
+@@ -527,6 +528,8 @@
+         }
+     }
  }
++
++#include "ops/hyper_connection/ampere_mix.inc"
  
--template <int Hidden, int Slice, Format F>
-+template <int Hidden, int Slice, Format F, int Span = kMixSpan>
- void launch_mix(const PromptRead& read, const void* up, const __nv_bfloat16* low,
-                 __nv_bfloat16* mixed, cudaStream_t stream) {
-     constexpr int kBytes  = MixShared<Hidden, Slice>::kBytes;
--    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, F>;
-+    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, F, Span>;
-     allow_shared<kernel>(kBytes);
--    kernel<<<dim3(Hidden / kMixHidden, (read.tokens + kMixSpan - 1) / kMixSpan), kMixThreads,
-+    kernel<<<dim3(Hidden / kMixHidden, (read.tokens + Span - 1) / Span), kMixThreads,
-              kBytes, stream>>>(read.stack, read.scales, read.norm, read.unit_offset ? 1.0f : 0.0f,
-                                up, low, mixed, read.tokens);
-     CUDA_CHECK(cudaGetLastError());
-@@ -666,6 +667,11 @@
+ template <int Hidden>
+ void launch_norm(const PromptRead& read, const PromptWrite& write,
+@@ -666,6 +669,18 @@
      };
      switch (read.hidden) {
      case 2048:
-+        // 32-wide slices reduce shared memory from 52,224 to 44,032 bytes.
-+        // Two CTAs now fit on SM 8.6. Three tiles cover 192 tokens per CTA.
-+        if (up.format == Format::Q8_0 && flashcua_ampere()) {
-+            return launch_mix<2048, 32, Format::Q8_0, 192>(read, up.data, low, mixed, stream);
++        if (up.format == Format::Q8_0 && read.tokens <= 32768 && flashcua_ampere() &&
++            (reinterpret_cast<std::uintptr_t>(read.stack) & 7) == 0 &&
++            (reinterpret_cast<std::uintptr_t>(read.scales) & 15) == 0 &&
++            (reinterpret_cast<std::uintptr_t>(low) & 3) == 0 &&
++            (reinterpret_cast<std::uintptr_t>(mixed) & 3) == 0) {
++            const int spans = (read.tokens + kAmpereMixSpan - 1) / kAmpereMixSpan;
++            ampere_prompt_mix<<<dim3(2048 / kMixHidden, spans), kMixThreads, 0, stream>>>(
++                read.stack, read.scales, read.norm, read.unit_offset ? 1.0f : 0.0f, up.data, low,
++                mixed, read.tokens);
++            CUDA_CHECK(cudaGetLastError());
++            return;
 +        }
          return launch.operator()<2048, 64>();
      case 2560:

@@ -223,7 +223,7 @@ The page counts trusted clicks, misses in the page and pointer types. It measure
 With the local app closed, run the following from the checkout root after rebuilding NInfer.
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -B tools/compare_ninfer_gpu.py --turns 24 --pairs 2
+.\.venv\Scripts\python.exe -X utf8 -B tools/compare_ninfer_gpu.py --turns 60 --pairs 2
 ```
 
 The [comparison](../tools/compare_ninfer_gpu.py) starts fresh servers from the same binary, alternates which path goes first and keeps vision residency fixed. It uses generated screens with a moving button. No desktop is captured or clicked. A scripted client clock keeps the time since the previous action identical in both prompts, including after waits. Timings come from the server's real clock. It checks every final token sequence, sampling seed, prompt timestamp, prompt length, number of newly computed tokens and volume of streamed vision weights. Low-accuracy runs are flagged and retained for comparison. Raw server logs are under `.build/gpu/compare-*`.
@@ -233,22 +233,24 @@ By default the command compares the complete profiles. Add `--compare kernels` t
 * [Vision attention](ninfer/ampere_vision.inc) stages the vision encoder's 72-element heads directly. Each warp keeps its queries in registers and pads the last tensor core operation with zeros.
 * [QKV preparation](ninfer/screenshot.cu) combines the vision bias and rotary embedding in one pass. The bias still rounds to BF16 before rotation.
 * [Sparse attention](ninfer/ampere_sparse.inc) shares the lookup for four consecutive positions between K and V. The transposed value calculation fills the eight-head dimension and preserves the three BF16 terms of each FP32 probability.
-* [Expert products](ninfer/ampere_moe.inc) unpack IQ4_XS and Q4_K weights into registers on the 512×2048 and 2048×512 projections. Each warp processes 16 rows. It skips the unused groups of eight columns at the end of an expert's work.
-* The [hyper-connection mix](ninfer/windows.patch) uses 32-wide slices for the 2048-wide Q8 projection. Reducing shared memory from 52,224 to 44,032 bytes lets two blocks run concurrently per SM.
+* [Expert products](ninfer/ampere_moe.inc) unpack IQ4_XS and Q4_K weights into registers on the 512×2048 and 2048×512 projections. Each warp processes 16 rows. They skip unused groups of eight columns at the end of each expert's work. The kernels cover 256 to 2,048 tokens, including pairs of 1,024-token chunks during prompt rebuilds.
+* The [hyper-connection mix](ninfer/ampere_mix.inc) loads the 256 input values for the Q8 projection into registers. Each thread computes two neighboring hidden values per token. Sharing only the weights reduces shared memory per block from 52,224 to 33,792 bytes.
 * For local sessions the target model still samples the final token when an MTP proposal predicts a stop. Columns after that proposal cannot contribute to the current round. Leaving them out saves GPU work whether the target accepts or rejects the proposed stop.
 
-A paired run on an RTX 3090 with CUDA 12.8, resident vision, screen seed 3090 and first sampling seed 59000 produced identical output token IDs and 24 hits on both paths. The table shows medians over the 21 incremental turns. Each had 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Server time includes image encoding and generation, and excludes screen capture and input delivery.
+Two 60-turn pairs on an RTX 3090 with CUDA 12.8, resident vision, screen seed 3090 and first sampling seed 59000 produced identical token IDs and 120 hits per configuration. The table shows medians over 100 incremental turns per configuration. Each had 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Server time includes image encoding and generation, and excludes screen capture and input delivery.
 
 | Measure | Original, 3 drafts | Optimized, up to 5 drafts |
 | --- | ---: | ---: |
-| Vision | 88.99 ms | 83.69 ms |
-| Prefill | 175.99 ms | 151.53 ms |
-| Prefill tokens/s | 5,455 | 6,335 |
-| Decode | 80.64 ms | 68.41 ms |
-| Decode tokens/s | 324 | 391 |
-| Time to first token | 267.99 ms | 238.10 ms |
-| Server time per turn | 348.75 ms | 305.47 ms |
-| Total server time across all 24 turns, including first prompt and rebuilds | 10.271 s | 9.212 s |
+| Vision | 90.38 ms | 84.65 ms |
+| Prefill | 178.34 ms | 151.82 ms |
+| Prefill tokens/s | 5,383 | 6,323 |
+| Decode | 80.84 ms | 67.00 ms |
+| Decode tokens/s | 323 | 393 |
+| Time to first token | 271.60 ms | 239.45 ms |
+| Server time per turn | 351.37 ms | 306.43 ms |
+| Total server time across all 120 turns, including first prompts and rebuilds | 55.716 s | 48.703 s |
+
+The GPU reached 86 °C and reported thermal throttling during both configurations. These are paired measurements on one machine. Accuracy varies with the inputs and sampling seed. A separate 32-turn test on an earlier build produced the same 21 hits, seven misses and four waits on both paths.
 
 ### Measured latency on one RTX 3090
 

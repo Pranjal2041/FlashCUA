@@ -122,7 +122,8 @@ def apply_overlay(src):
                          ("ampere.h", "src/ops/common"),
                          ("ampere_vision.inc", "src/ops/softmax_attention/dense/packed"),
                          ("ampere_sparse.inc", "src/ops/sparse_attention"),
-                         ("ampere_moe.inc", "src/ops/linear/gguf")):
+                         ("ampere_moe.inc", "src/ops/linear/gguf"),
+                         ("ampere_mix.inc", "src/ops/hyper_connection")):
         data = (OVERLAY / name).read_bytes()
         target = src / folder / name
         if not target.exists() or target.read_bytes() != data:
