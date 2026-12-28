@@ -1194,3 +1194,164 @@ diff --git a/src/text/structured_output.cpp b/src/text/structured_output.cpp
              }
          } catch (const std::exception& e) {
              throw std::invalid_argument(std::string("invalid ") + kind_name(options.kind) + ": " +
+diff --git a/src/ops/hyper_connection/prompt_read.cu b/src/ops/hyper_connection/prompt_read.cu
+--- a/src/ops/hyper_connection/prompt_read.cu
++++ b/src/ops/hyper_connection/prompt_read.cu
+@@ -17,6 +17,7 @@
+ #include "ops/hyper_connection/prompt_read.h"
+ 
+ #include "core/device_launch.h"
++#include "ops/common/ampere.h"
+ #include "ops/common/math.cuh"
+ #include "ops/common/memory.cuh"
+ #include "ops/common/mma.cuh"
+@@ -381,7 +382,7 @@
+     static constexpr int kBytes     = kLow + 2 * kStage;
+ };
+ 
+-template <int Hidden, int Slice, Format F>
++template <int Hidden, int Slice, Format F, int Span = kMixSpan>
+ __global__ void __launch_bounds__(kMixThreads)
+     hc_prompt_mix_kernel(const float* __restrict__ stack, const float* __restrict__ scales,
+                          DirectWeight norm, float offset, const void* __restrict__ up,
+@@ -394,8 +395,8 @@
+     extern __shared__ __align__(16) unsigned char mix_shared[];
+     auto* const up_rows  = mix_shared + M::kUp;
+     auto* const low_rows = mix_shared + M::kLow;
+-    const int d0 = blockIdx.x * kMixHidden, t0 = blockIdx.y * kMixSpan;
+-    const int t1   = min(t0 + kMixSpan, tokens);
++    const int d0 = blockIdx.x * kMixHidden, t0 = blockIdx.y * Span;
++    const int t1   = min(t0 + Span, tokens);
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int g = lane >> 2, tq = lane & 3;
+     const int steps = (t1 - t0 + kMixTile - 1) / kMixTile * kSlices;
+@@ -595,13 +596,13 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+-template <int Hidden, int Slice, Format F>
++template <int Hidden, int Slice, Format F, int Span = kMixSpan>
+ void launch_mix(const PromptRead& read, const void* up, const __nv_bfloat16* low,
+                 __nv_bfloat16* mixed, cudaStream_t stream) {
+     constexpr int kBytes  = MixShared<Hidden, Slice>::kBytes;
+-    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, F>;
++    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, F, Span>;
+     allow_shared<kernel>(kBytes);
+-    kernel<<<dim3(Hidden / kMixHidden, (read.tokens + kMixSpan - 1) / kMixSpan), kMixThreads,
++    kernel<<<dim3(Hidden / kMixHidden, (read.tokens + Span - 1) / Span), kMixThreads,
+              kBytes, stream>>>(read.stack, read.scales, read.norm, read.unit_offset ? 1.0f : 0.0f,
+                                up, low, mixed, read.tokens);
+     CUDA_CHECK(cudaGetLastError());
+@@ -666,6 +667,11 @@
+     };
+     switch (read.hidden) {
+     case 2048:
++        // 32-wide slices reduce shared memory from 52,224 to 44,032 bytes.
++        // Two CTAs now fit on SM 8.6. Three tiles cover 192 tokens per CTA.
++        if (up.format == Format::Q8_0 && flashcua_ampere()) {
++            return launch_mix<2048, 32, Format::Q8_0, 192>(read, up.data, low, mixed, stream);
++        }
+         return launch.operator()<2048, 64>();
+     case 2560:
+         return launch.operator()<2560, 64>();
+diff --git a/src/ops/softmax_attention/dense/packed/launch.cu b/src/ops/softmax_attention/dense/packed/launch.cu
+--- a/src/ops/softmax_attention/dense/packed/launch.cu
++++ b/src/ops/softmax_attention/dense/packed/launch.cu
+@@ -2,6 +2,8 @@
+ 
+ #include "ops/softmax_attention/dense/packed/kernel.cuh"
+ #include "core/device_launch.h"
++#include "ops/common/ampere.h"
++#include "ops/softmax_attention/dense/packed/ampere_vision.inc"
+ 
+ #include <cstdint>
+ #include <stdexcept>
+@@ -17,6 +19,25 @@
+ void launch_flash_d(const Tensor& q, const Tensor& k, const Tensor& v,
+                     const PackedAttentionTile* tiles, std::int32_t uniform_segment_length,
+                     std::int32_t query_tiles, Tensor& out, cudaStream_t stream) {
++    if constexpr (D == 72 && Br == 64 && Bc == 64) {
++        const auto interleaved = [](const Tensor& x) {
++            return x.ne[1] == 16 && stride_elements(x, 2) == kVisionStride &&
++                   (reinterpret_cast<std::uintptr_t>(x.data) & 15) == 0;
++        };
++        // The uniform entry already validated head stride and divisibility.
++        if (!tiles && uniform_segment_length > 0 && uniform_segment_length <= 65536 &&
++            q.ne[2] / uniform_segment_length <= 65535 && interleaved(q) && interleaved(k) &&
++            interleaved(v) && flashcua_ampere()) {
++            const dim3 blocks((uniform_segment_length + Br - 1) / Br, 16,
++                              q.ne[2] / uniform_segment_length);
++            flashcua_vision72<<<blocks, 128, kVisionBytes, stream>>>(
++                static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
++                static_cast<const __nv_bfloat16*>(v.data), static_cast<__nv_bfloat16*>(out.data),
++                uniform_segment_length);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
++    }
+     constexpr int kThreads = Br * 2;
+     constexpr int kSmemBytes =
+         (Br + 2 * Bc) * kPackedAttentionPaddedD * static_cast<int>(sizeof(__nv_bfloat16));
+diff --git a/src/ops/sparse_attention/sparse_attention.cu b/src/ops/sparse_attention/sparse_attention.cu
+--- a/src/ops/sparse_attention/sparse_attention.cu
++++ b/src/ops/sparse_attention/sparse_attention.cu
+@@ -18,6 +18,7 @@
+ #include "ninfer/ops/kv_stream.h"
+ 
+ #include "core/device_launch.h"
++#include "ops/common/ampere.h"
+ #include "core/layout.h"
+ #include "core/paged_kv_storage.h"
+ #include "core/pdl_arch.cuh"
+@@ -1072,11 +1073,21 @@
+     }
+ }
+ 
++#include "ops/sparse_attention/ampere_sparse.inc"
++
+ template <int Group, KvCacheStorage Storage, int Shift>
+ bool launch_tensor_cores(const __nv_bfloat16* q, const int* first, const int* selected,
+                          const int* counts, const KvPlanes& planes, const std::int32_t* table,
+                          float scale, std::int32_t tokens, __nv_bfloat16* out, cudaStream_t stream) {
+     if (!tensor_cores_faster<Group, Storage>(current_device_tier())) { return false; }
++    if constexpr (Group == 8 && Storage == KvCacheStorage::BFloat16 && Shift == 6) {
++        if (flashcua_ampere()) {
++            flashcua_sparse_bf16<<<dim3(tokens, planes.heads), kTcThreads, kFlashSparseBytes, stream>>>(
++                q, first, selected, counts, planes, table, scale, out);
++            CUDA_CHECK(cudaGetLastError());
++            return true;
++        }
++    }
+     constexpr int kBytes = TcLayout<!std::is_same_v<TileElement<Storage>, __nv_bfloat16>>::kBytes;
+     constexpr int kDevices = 64;
+     static std::array<std::once_flag, kDevices> opted;
+diff --git a/src/ops/linear/gguf/ggml_bridge.cu b/src/ops/linear/gguf/ggml_bridge.cu
+--- a/src/ops/linear/gguf/ggml_bridge.cu
++++ b/src/ops/linear/gguf/ggml_bridge.cu
+@@ -7,6 +7,8 @@
+ #include "matrix_activation.cuh"
+ #include "q8_1_value.cuh"
+ 
++#include "../../../core/device_shared_memory.h"
++#include "../../common/ampere.h"
+ #include "../../common/device_tier.h"
+ #include "../../common/fixed_point.cuh"
+ #include "../../common/bf16_lt.h"
+@@ -2112,12 +2114,17 @@
+ }
+ 
+ 
++#include "ampere_moe.inc"
++
+ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& routing,
+                         int max_active, int pairs, bool tail, const void* activation, float* out,
+                         cudaStream_t stream) {
+     if (table.experts == nullptr || routing.bounds == nullptr || routing.tiles == nullptr ||
+         activation == nullptr || out == nullptr) {
+         throw std::invalid_argument("gguf moe matrix product: invalid tables or routing");
++    }
++    if (flashcua_expert_product(type, table, routing, max_active, pairs, activation, out, stream)) {
++        return;
+     }
+     if (moe_matrix_sm70()) {
+ #define NINFER_GGUF_MOE_SM70_CASE(NAME)                                                            \
