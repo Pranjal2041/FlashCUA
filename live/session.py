@@ -32,6 +32,7 @@ DRAW = ("point", "note", "mark", "arrow", "clear")             # on top of the s
 
 
 LOOK = ("noop", "pause", "wait")
+_QUOTED_PLAIN = re.compile(r'[^"\\«»>]+')
 
 
 def closing(answer):
@@ -70,6 +71,7 @@ def program(answer, over, one=False):
                 if e: inside = "«" if ch in OPEN else "<" if mark else "-"; begins = first = True; out.append("«"); k += len(mark); continue
             line = ch == "\n" or (line and ch.isspace())
         elif quoted:
+            if m := _QUOTED_PLAIN.match(answer, k): out.append(m[0]); k = m.end(); continue
             if ch == "\\":
                 if k + 1 == len(answer) and not over: break
                 if slashed and answer[k + 1:k + 2] == '"': out.append('"'); quoted = slashed = False; k += 2; continue
