@@ -427,6 +427,47 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIn("<｜point｜>", encoded)
 
+    def test_program_quoted_runs_preserve_streaming_semantics(self):
+        # Exact intermediate (text, ends) checks at ambiguous quoted boundaries.
+        exact = [
+            ('«type!"hello\\', False, True, ('«type!"hello', False)),
+            ('«type!"hello»', False, True, ('«type!"hello', False)),
+            ('«type!"hello»', True, True, ('«type!"hello"»', True)),
+            ('«type!"hi>key', False, True, ('«type!"hi', False)),
+            ('«type!"hi>key!return»', True, True, ('«type!"hi"»', True)),
+            ('«type!"hi>key!return»', True, False, ('«type!"hi">key!return»', True)),
+            (r'«type!\"abc\"»', True, True, ('«type!"abc"»', True)),
+            ('«type!"line 1\nline 2"»', True, True, ('«type!"line 1\nline 2"»', True)),
+            ('<type!"a > b">key!return>', True, False, ('«type!"a > b">key!return»', False)),
+            ('<type!"a > b">key!return> ok.', False, False, ('«type!"a > b">key!return»', True)),
+        ]
+        for raw, over, one, expected in exact:
+            with self.subTest(raw=raw, over=over, one=one):
+                self.assertEqual(session.program(raw, over, one=one), expected)
+
+        # Prefix monotonicity + final equivalence across both `one` settings.
+        cases = [
+            ('«type!"Il a dit « bonjour » et > 3">key!return»', False,
+             ('«type!"Il a dit \\u00ab bonjour \\u00bb et > 3">key!return»', True)),
+            ('«type!"Il a dit « bonjour » et > 3">key!return»', True,
+             ('«type!"Il a dit \\u00ab bonjour \\u00bb et > 3"»', True)),
+            (r'«type!"escaped \" quote \\ slash \u00ab">done!»', False,
+             (r'«type!"escaped \" quote \\ slash \u00ab">done!»', True)),
+            ('«type!"unclosed at eof', True, ('«type!"unclosed at eof"»', False)),
+        ]
+        for raw, one, expected in cases:
+            with self.subTest(raw=raw, one=one):
+                prev = ""
+                for i in range(1, len(raw) + 1):
+                    out, ends = session.program(raw[:i], False, one=one)
+                    self.assertTrue(out.startswith(prev), (raw[:i], prev, out))
+                    prev = out
+                    if ends:
+                        break
+                final = session.program(raw, True, one=one)
+                self.assertTrue(final[0].startswith(prev))
+                self.assertEqual(final, expected)
+
     async def test_deepseek_calls_and_results(self):
         s = make_session("deepseek", calls=True, effort="low")
         call = "<｜DSML｜ calls>\n" + deepseek._ds_call("double_click", (200, 401)) + "\n</｜DSML｜ calls>"
