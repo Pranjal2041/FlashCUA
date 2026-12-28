@@ -69,6 +69,8 @@ async def check_typing(engine):
 class Game:
     """A page of text with a green button."""
 
+    task = GAME
+
     def __init__(self, w, h, seed=None):
         self.w, self.h = w, h
         self.random = np.random.default_rng(seed)
@@ -94,6 +96,9 @@ class Game:
         # The model's coordinates go up to 1279 and 735 whatever the size of the screen is.
         x = int(click[1]) * (self.w - 1) / 1279
         y = int(click[2]) * (self.h - 1) / 735
+        return self.contains(x, y)
+
+    def contains(self, x, y):
         return abs(x - self.x) <= BUTTON[0] and abs(y - self.y) <= BUTTON[1]
 
 
@@ -119,16 +124,18 @@ class Client:
             self.turns.put_nowait(turn)
 
 
-async def play(engine, turns, w, h, seed=None, *, replay_clock=False):
+async def play(engine, turns, w, h, seed=None, *, replay_clock=False, game=None):
     """-> the turns as the session logs them, and how often the model did what"""
-    game, client, did, log = Game(w, h, seed), Client(), Counter(), []
+    if game is None:
+        game = Game(w, h, seed)
+    client, did, log = Client(), Counter(), []
     machine = "a Windows computer" if sys.platform == "win32" else "an Ubuntu Linux computer"
     options = {"dump": False, "machine": machine, "settle_ms": 0}
     if sys.platform == "win32":
         options.update(ninfer.windows_history(w, h))
     session = ninfer.Session(engine, client, ninfer.Frames(engine), options)
     client.ctx = session.ctx
-    session._say(now(), 0, GAME)
+    session._say(now(), 0, game.task)
     # An error in the session also ends the loop below.
     async with asyncio.TaskGroup() as group:
         group.create_task(session.run())

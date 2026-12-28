@@ -89,7 +89,7 @@ To connect to an existing Live server, set `LIVE_KEY` to its key over a trusted 
 | `LIVE_PROFILE` | Set to `1` before startup to log native request timings and show a stage breakdown after local GPU grid tests. |
 | `NINFER_FLASHCUA_AMPERE` | Set to `0` before startup to use the original NInfer kernels and verification widths for [GPU comparisons](#comparing-the-gpu-kernels). |
 | `NINFER_DRAFT_TOKENS`, `NINFER_DRAFT_MIN_P` | The Windows launcher uses at most five MTP proposals. It stops proposing after a draft with probability at or below 0.75. Set these to `3` and `0` for the previous fixed width. |
-| `NINFER_VISION_RESIDENCY` | The launcher chooses `resident` at 22,272 MiB or more of reported free GPU memory. With less memory or no reading from nvidia-smi it uses `overlay` to stream the vision weights. Set either value to override the choice. |
+| `NINFER_VISION_RESIDENCY` | The launcher chooses `resident` at 22,208 MiB or more of reported free GPU memory (22,272 MiB when compact mode or the Ampere optimizations are off). With less memory or no reading from nvidia-smi it uses `overlay` to stream the vision weights. Set either value to override the choice. |
 | `LIVE_OPTIONS` | JSON overrides for Live. Defaults include `{"sizes":[[1280,736]],"dump":false,"keep":[8,32],"full":14000}`. The launcher increases the history budget for larger configured frames. Match the CLI capture size to the first configured size. |
 | `NINFER_KV_DTYPE` | `bf16` by default. `rk8v4` leaves more memory for the desktop at the cost of reduced precision. |
 | `NINFER_URL`, `NINFER_MODEL`, `NINFER_API_KEY` | For `python live/windows.py serve` against an existing patched NInfer on this Windows machine, in the same login session. The managed launcher generates a fresh local NInfer key on each startup. |
@@ -226,33 +226,42 @@ With the local app closed, run the following from the checkout root after rebuil
 .\.venv\Scripts\python.exe -X utf8 -B tools/compare_ninfer_gpu.py --turns 60 --pairs 2
 ```
 
-The [comparison](../tools/compare_ninfer_gpu.py) starts fresh servers from the same binary, alternates which path goes first and keeps vision residency fixed. It uses generated screens with a moving button. No desktop is captured or clicked. A scripted client clock keeps the time since the previous action identical in both prompts, including after waits. Timings come from the server's real clock. It checks every final token sequence, sampling seed, prompt timestamp, prompt length, number of newly computed tokens and volume of streamed vision weights. Low-accuracy runs are flagged and retained for comparison. Raw server logs are under `.build/gpu/compare-*`.
+To repeat the comparison on the earlier Windows grid, add `--grid-run .build/verified-grid` to the command. It reads the original task from `run.json`, the target order and geometry from `grid.json` and the JPEG saved for each successful click. It maps the model's answers back to native pixels for scoring. Only a hit advances the target. Choose a turn count no larger than the number of recorded hits. This replay measures inference on saved images. It does not exercise capture, the floating bar or Windows input delivery.
+
+The [comparison](../tools/compare_ninfer_gpu.py) starts fresh servers from the same binary, alternates which path goes first and keeps vision residency fixed. By default it uses generated screens with a moving button. No desktop is captured or clicked. A scripted client clock keeps the time since the previous action identical in both prompts, including after waits. Timings come from the server's real clock. It checks every final token sequence, sampling seed, prompt timestamp, prompt length, number of newly computed tokens and volume of streamed vision weights. Low-accuracy runs are flagged and retained for comparison. Raw server logs are under `.build/gpu/compare-*`.
 
 By default the command compares the complete profiles. Add `--compare kernels` to hold drafting at three or `--compare drafting` to hold the optimized engine fixed. The Windows kernels preserve the model formats, 32,768-token context, BF16 KV cache, 920 visual tokens, action grammar and sampling settings. The original implementations remain available for other layouts and for comparisons.
 
 * [Vision attention](ninfer/ampere_vision.inc) stages the vision encoder's 72-element heads directly. Each warp keeps its queries in registers and pads the last tensor core operation with zeros.
 * [QKV preparation](ninfer/screenshot.cu) combines the vision bias and rotary embedding in one pass. The bias still rounds to BF16 before rotation.
 * [Sparse attention](ninfer/ampere_sparse.inc) shares the lookup for four consecutive positions between K and V. The transposed value calculation fills the eight-head dimension and preserves the three BF16 terms of each FP32 probability.
-* [Expert products](ninfer/ampere_moe.inc) unpack IQ4_XS and Q4_K weights into registers on the 512×2048 and 2048×512 projections. Each warp processes 16 rows. They skip unused groups of eight columns at the end of each expert's work. The kernels cover 256 to 2,048 tokens, including pairs of 1,024-token chunks during prompt rebuilds.
+* [Expert products](ninfer/ampere_moe.inc) unpack IQ4_XS and Q4_K weights into registers on the 512×2048 and 2048×512 projections. Each warp processes 16 rows. The kernels skip unused groups of eight columns at the end of each expert's work. They cover 256 to 2,048 tokens, including pairs of 1,024-token chunks during prompt rebuilds.
 * The [hyper-connection mix](ninfer/ampere_mix.inc) loads the 256 input values for the Q8 projection into registers. Each thread computes two neighboring hidden values per token. Sharing only the weights reduces shared memory per block from 52,224 to 33,792 bytes.
-* For local sessions the target model still samples the final token when an MTP proposal predicts a stop. Columns after that proposal cannot contribute to the current round. Leaving them out saves GPU work whether the target accepts or rejects the proposed stop.
+* During MTP speculation the GPU already checks confidence before proposing more tokens. It can now end a draft chain on a stop token from the model's defaults. The target model still samples the final token and the request's stop policy decides when generation ends. The verification pass omits any columns after a proposed stop.
+* Vision, attention and grouped experts use the same temporary storage at different times in the single-sequence Windows profile. On the tested card this reduced workspace from 596 to 501 MiB at five drafts. The original three-draft profile left 301 MiB free during the grid replay and the optimized profile left 375 MiB.
 
-Two 60-turn pairs on an RTX 3090 with CUDA 12.8, resident vision, screen seed 3090 and first sampling seed 59000 produced identical token IDs and 120 hits per configuration. The table shows medians over 100 incremental turns per configuration. Each had 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Server time includes image encoding and generation, and excludes screen capture and input delivery.
+#### Measured server times on an RTX 3090
 
-| Measure | Original, 3 drafts | Optimized, up to 5 drafts |
-| --- | ---: | ---: |
-| Vision | 90.38 ms | 84.65 ms |
-| Prefill | 178.34 ms | 151.82 ms |
-| Prefill tokens/s | 5,383 | 6,323 |
-| Decode | 80.84 ms | 67.00 ms |
-| Decode tokens/s | 323 | 393 |
-| Time to first token | 271.60 ms | 239.45 ms |
-| Server time per turn | 351.37 ms | 306.43 ms |
-| Total server time across all 120 turns, including first prompts and rebuilds | 55.716 s | 48.703 s |
+Both comparisons used CUDA 12.8, resident vision weights and first sampling seed 59000. The grid used a 60-target Windows recording at seed 4032 and two pairs in opposite orders. The moving button used generated screens at seed 3090 and one 60-turn pair. Both paths hit every target and produced identical output token IDs in both comparisons.
 
-The GPU reached 86 °C and reported thermal throttling during both configurations. These are paired measurements on one machine. Accuracy varies with the inputs and sampling seed. A separate 32-turn test on an earlier build produced the same 21 hits, seven misses and four waits on both paths.
+The medians cover 102 incremental grid turns and 50 incremental button turns per configuration. Each incremental turn read 960 new prompt tokens. Decode excludes the first output token, which comes from prefill. Rates are medians of per-turn rates. Server time includes image encoding and generation and excludes screen capture and input delivery.
 
-### Measured latency on one RTX 3090
+| Measure | Grid, original | Grid, optimized | Button, original | Button, optimized |
+| --- | ---: | ---: | ---: | ---: |
+| Vision | 92.09 ms | 85.94 ms | 89.29 ms | 84.31 ms |
+| Prefill | 185.41 ms | 155.05 ms | 176.70 ms | 151.33 ms |
+| Prefill tokens/s | 5,178 | 6,192 | 5,433 | 6,344 |
+| Decode | 49.67 ms | 40.32 ms | 80.38 ms | 66.64 ms |
+| Decode tokens/s | 342.5 | 368.6 | 324.1 | 397.1 |
+| Time to first token | 280.80 ms | 244.38 ms | 269.50 ms | 238.59 ms |
+| Server time per turn | 324.43 ms | 285.31 ms | 348.95 ms | 304.40 ms |
+| Total server time including first prompts and rebuilds | 53.769 s | 47.385 s | 27.703 s | 24.243 s |
+
+On the 54 incremental grid turns with at most 15 output tokens, median decode went from 40.35 to 32.85 ms (297 to 364 tokens/s). Across all incremental grid turns, p95 server time went from 406 to 361 ms. The GPU reached 87 °C and reported thermal throttling on both paths. These are paired measurements on one machine. A separate 32-turn run with streamed vision weights and screen seed 7413 had 28 hits, three misses and one wait on both paths. Every output token matched. Its median incremental server time fell from 323.70 to 288.85 ms.
+
+In a separate 60-turn benchmark with normal sampling, screen seed 3090 and automatic vision placement, the launcher chose resident weights. The optimized server scored 50 hits, six misses and four waits. Replaying that sequence of sampling seeds with the scripted client clock gave both paths 54 hits, four misses and two waits. The clock changes the prompt after a wait. Every output token matched between the two replays, and median incremental server time fell from 352.50 to 308.83 ms.
+
+### Desktop latency before the GPU changes
 
 Windows 11, a 3840×2160 display at 59 Hz, WGC, resident vision weights and Qwen4-35B-A3B UD-IQ4_XS. The model saw a 1280×736 image (920 tokens) on each turn. Times in milliseconds include every button-down, including the first one, misses and history rebuilds.
 

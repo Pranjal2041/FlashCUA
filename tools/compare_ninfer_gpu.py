@@ -1,4 +1,4 @@
-"""Compare GPU kernels and MTP settings in a single Windows NInfer build on synthetic screens.
+"""Compare GPU kernels and MTP settings in a single Windows NInfer build on generated or recorded screens.
 
 Run with the project Python. The service starts afresh for each case. This never
 captures the desktop or sends mouse input. Only the benchmark fixes sampling seeds.
@@ -12,11 +12,52 @@ import time
 from pathlib import Path
 from statistics import median
 
+import numpy as np
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "live"), str(ROOT / "ril")]
 import windows
 import check_ninfer
 from backends import ninfer
+
+
+class RecordedGrid(check_ninfer.Game):
+    """Replay the saved frame of each successful grid click. Never submit input."""
+
+    def __init__(self, folder, turns):
+        run = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        grid = json.loads((folder / "grid.json").read_text(encoding="utf-8"))
+        self.task = run["task"]
+        self.w, self.h = grid["screen"]
+        self.pitch = grid["cell_pixels"]
+        self.left, self.top = grid["left"], grid["top"]
+        hits = [c for c in grid["clicks"] if c["hit"]]
+        if len(hits) < turns or [c["target"] for c in hits] != grid["targets"][:len(hits)]:
+            raise ValueError("Expected a Windows grid recording with a hit for every requested target")
+        if run["size"] != [1280, 736] or run["screen"] != grid["screen"] or run["units"] != [1279, 735]:
+            raise ValueError("Expected a 1280x736 grid run with matching screen geometry")
+        self.frames = iter((folder / "frames" / f"{c['frame']:06d}.jpg", c["target"]) for c in hits[:turns])
+        self.move()
+
+    def move(self):
+        frame = next(self.frames, None)
+        if frame is None:
+            return
+        path, self.target = frame
+        with Image.open(path) as image:
+            if image.size != (1280, 736):
+                raise ValueError(f"Unexpected grid image size in {path}")
+            self.page = np.asarray(image.convert("RGB"))
+        # The native test has 16 columns and scales coordinates to the full screen.
+        row, col = divmod(self.target, 16)
+        self.x = self.left + (col + .5) * self.pitch
+        self.y = self.top + (row + .5) * self.pitch
+
+    def contains(self, x, y):
+        col = (round(x) - self.left) // self.pitch
+        row = (round(y) - self.top) // self.pitch
+        return 0 <= col < 16 and 0 <= row < 16 and 16 * row + col == self.target
 
 
 class Replay(ninfer.Engine):
@@ -43,7 +84,9 @@ class Replay(ninfer.Engine):
 async def play(args):
     async with Replay(args.sample_seed) as engine:
         await engine.check()
-        log, actions = await check_ninfer.play(engine, args.turns, 1280, 736, args.seed, replay_clock=True)
+        game = RecordedGrid(args.grid_run, args.turns) if args.grid_run else None
+        log, actions = await check_ninfer.play(engine, args.turns, 1280, 736, args.seed,
+                                               replay_clock=True, game=game)
         # Keep even low-accuracy seeds. Dropping them biases the performance
         # results, and we still require every token (including misses) to match.
         check_ninfer.report(log, actions, 1280, 736, check_accuracy=False)
@@ -101,6 +144,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turns", type=int, default=24)
     parser.add_argument("--seed", type=int, default=3090, help="screen generator seed")
+    parser.add_argument("--grid-run", type=Path, help="replay a saved Windows grid run instead of generated buttons")
     parser.add_argument("--sample-seed", type=int, default=59000, help="first sampling seed")
     parser.add_argument("--pairs", type=int, default=1, help="alternate the run order across pairs")
     parser.add_argument("--compare", choices=("all", "kernels", "drafting"), default="all",
