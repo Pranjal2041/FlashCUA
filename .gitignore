@@ -136,6 +136,25 @@ __pycache__/
 !/modal_run/
 /modal_run/*
 !/modal_run/*.py
+# Huawei Ascend 910C NPU serving support
+!/ascend910c/
+/ascend910c/*
+!/ascend910c/README.md
+!/ascend910c/assets/
+/ascend910c/assets/*
+!/ascend910c/assets/*.gif
+!/ascend910c/patches/
+/ascend910c/patches/*
+!/ascend910c/patches/*.py
+!/ascend910c/patches/qwen4_shim/
+/ascend910c/patches/qwen4_shim/*
+!/ascend910c/patches/qwen4_shim/*.py
+!/ascend910c/scripts/
+/ascend910c/scripts/*
+!/ascend910c/scripts/*.sh
+!/ascend910c/tests/
+/ascend910c/tests/*
+!/ascend910c/tests/*.py
 
 # Generated runs and local credentials, including in otherwise tracked folders.
 **/.run/
