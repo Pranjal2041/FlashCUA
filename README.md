@@ -35,6 +35,16 @@ Watch FlashCUA and Skydive side by side.
   </tr>
 </table>
 
+## Where can I run FlashCUA?
+
+You can use FlashCUA on [macOS](live/README.md#macos), [Windows](live/WINDOWS.md), or [Linux](live/README.md#linux) with a local or cloud GPU.
+
+| Server | Setup |
+| :--- | :--- |
+| [**Modal**](#run-qwen4-on-a-live-desktop) | You can run Qwen4 on one B300 or choose [DeepSeek, Inkling, or Glimmer](live/README.md#profiles). |
+| [**Reactor Serve**](https://www.reactor.inc/product/serve) | You can use [BlueDiver](https://github.com/reactor-team/reactor-cookbook/tree/main/examples/bluediver#set-up-reactor-serve)’s Mac app or Python client to run Qwen4 on one B200. |
+| [**Local GPU**](#run-qwen4-on-your-own-gpu) | You can run Qwen4 on [Windows (RTX&nbsp;3090)](live/WINDOWS.md#build-from-source), [Linux (RTX&nbsp;5090)](live/README.md#linux-server), and soon&nbsp;on&nbsp;Mac. |
+
 ## Quickstart
 
 On **Windows 11**, start with the [native Windows client](live/WINDOWS.md). It includes a desktop panel, a CLI and a source build of NInfer for the RTX 3090. The Linux quickstart below uses a private X11 desktop.
