@@ -1,0 +1,3 @@
+{"id": "cart-1", "task": "Add exactly one blue mug to the cart. Do not check out.", "setup": "$PYTHON cart.py setup slow", "check": "$PYTHON cart.py check", "timeout": 15}
+{"id": "cart-2", "task": "Add exactly one blue mug to the cart. Do not check out.", "setup": "$PYTHON cart.py setup lost", "check": "$PYTHON cart.py check", "timeout": 15}
+{"id": "cart-3", "task": "Add exactly two blue mugs to the cart. Do not check out.", "setup": "$PYTHON cart.py setup two", "check": "$PYTHON cart.py check", "timeout": 15}
