@@ -9,10 +9,12 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::congestion::{Controller, ControllerFactory};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use std::{any::Any, net::SocketAddr, net::UdpSocket};
+use std::any::Any;
 
 pub mod path;
 
@@ -54,7 +56,27 @@ impl Default for Opts { fn default() -> Self { Opts { spare: 0.06, copy_after: D
 #[derive(Default)]
 pub struct Stats { pub rebuilt: AtomicU64, pub asked: AtomicU64, pub resent: AtomicU64, pub sent: AtomicU64, pub rate: AtomicU64, pub waiting: AtomicU64 }
 struct Shared { inbox: Mutex<Inbox>, bell: Condvar, stats: Stats, kept: Mutex<VecDeque<((u8, u32), Vec<Bytes>)>> }
-pub struct Link { rt: Option<tokio::runtime::Runtime>, conn: quinn::Connection, ep: quinn::Endpoint, sh: Arc<Shared>, urgent: tokio::sync::mpsc::UnboundedSender<Bytes>, bulk: tokio::sync::mpsc::UnboundedSender<(bool, Vec<Bytes>)>, ids: Mutex<HashMap<u8, u32>>, o: Opts }
+const MAX_TCP_MSG: usize = 16 * 1024 * 1024; // 16 MiB cap per LIVE_TCP=1 contract
+
+pub struct QuicLink { rt: Option<tokio::runtime::Runtime>, conn: quinn::Connection, ep: quinn::Endpoint, sh: Arc<Shared>, urgent: tokio::sync::mpsc::UnboundedSender<Bytes>, bulk: tokio::sync::mpsc::UnboundedSender<(bool, Vec<Bytes>)>, ids: Mutex<HashMap<u8, u32>>, o: Opts }
+
+struct TcpOutbox { urgent: VecDeque<(u8, u32, Vec<u8>)>, bulk: VecDeque<(u8, u32, Vec<u8>)>, closed: bool }
+struct TcpInbox { ready: VecDeque<Message>, closed: bool }
+struct TcpShared {
+    outbox: Mutex<TcpOutbox>,
+    out_bell: Condvar,
+    inbox: Mutex<TcpInbox>,
+    in_bell: Condvar,
+    ids: Mutex<HashMap<u8, u32>>,
+    stats: Stats,
+    rtt_us: AtomicU64,
+    closed: AtomicBool,
+    sock: TcpStream,
+}
+pub struct TcpLink { sh: Arc<TcpShared> }
+
+pub struct Link(Transport);
+enum Transport { Quic(QuicLink), Tcp(TcpLink) }
 
 fn packets(kind: u8, id: u32, data: &[u8], spare: f64) -> Vec<Bytes> {
     let k = data.len().div_ceil(SHARD).max(1); let pad = k * SHARD - data.len();
@@ -82,9 +104,166 @@ fn rebuild(p: &Part) -> Option<Vec<u8>> {
     out.truncate(p.k * SHARD - p.pad); Some(out)
 }
 
+impl TcpLink {
+    pub fn open(sock: TcpStream, rtt_us: u64) -> Result<Link, String> {
+        sock.set_nodelay(true).map_err(|e| e.to_string())?;
+        sock.set_nonblocking(false).map_err(|e| e.to_string())?;
+        sock.set_read_timeout(None).ok();
+        sock.set_write_timeout(None).ok();
+        let _ = socket2::SockRef::from(&sock).set_keepalive(true);
+        let mut reader = sock.try_clone().map_err(|e| e.to_string())?;
+        let mut writer = sock.try_clone().map_err(|e| e.to_string())?;
+        let stats = Stats::default();
+        stats.rate.store(125_000_000, Relaxed);
+        let sh = Arc::new(TcpShared {
+            outbox: Mutex::new(TcpOutbox { urgent: VecDeque::new(), bulk: VecDeque::new(), closed: false }),
+            out_bell: Condvar::new(),
+            inbox: Mutex::new(TcpInbox { ready: VecDeque::new(), closed: false }),
+            in_bell: Condvar::new(),
+            ids: Default::default(),
+            stats,
+            rtt_us: AtomicU64::new(rtt_us.max(1)),
+            closed: AtomicBool::new(false),
+            sock,
+        });
+        // Writer thread: urgent overtakes bulk; atomic [kind: u8][len: u32 LE][payload].
+        let ws = sh.clone();
+        std::thread::spawn(move || {
+            let mut hdr = [0u8; 5];
+            loop {
+                let item = {
+                    let mut g = ws.outbox.lock().unwrap();
+                    loop {
+                        if let Some(m) = g.urgent.pop_front() { break Some(m); }
+                        if let Some(m) = g.bulk.pop_front() {
+                            let n = m.2.len() as u64;
+                            ws.stats.waiting.fetch_sub(n.min(ws.stats.waiting.load(Relaxed)), Relaxed);
+                            break Some(m);
+                        }
+                        if g.closed { break None; }
+                        g = ws.out_bell.wait(g).unwrap();
+                    }
+                };
+                let Some((kind, _id, data)) = item else { return };
+                hdr[0] = kind;
+                hdr[1..5].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                if writer.write_all(&hdr).is_err() || (!data.is_empty() && writer.write_all(&data).is_err()) || writer.flush().is_err() {
+                    ws.closed.store(true, Relaxed);
+                    ws.inbox.lock().unwrap().closed = true;
+                    ws.in_bell.notify_all();
+                    return;
+                }
+                ws.stats.sent.fetch_add(1, Relaxed);
+            }
+        });
+        // Reader thread: enforces 16 MiB cap and STATE >= 192 latest-wins.
+        let rs = sh.clone();
+        std::thread::spawn(move || {
+            let mut hdr = [0u8; 5];
+            let mut rx_ids: HashMap<u8, u32> = HashMap::new();
+            loop {
+                if reader.read_exact(&mut hdr).is_err() { break; }
+                let kind = hdr[0];
+                let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                if len > MAX_TCP_MSG {
+                    eprintln!("livenet: TCP message too large ({len} bytes > 16 MiB)");
+                    break;
+                }
+                let t0 = Instant::now();
+                let mut data = vec![0u8; len];
+                if len > 0 && reader.read_exact(&mut data).is_err() { break; }
+                let now = Instant::now();
+                let id = { let e = rx_ids.entry(kind).or_insert(0); let v = *e; *e = e.wrapping_add(1); v };
+                let msg = Message { kind, id, data, first: t0, last: now };
+                let mut g = rs.inbox.lock().unwrap();
+                if kind >= STATE {
+                    g.ready.retain(|m| m.kind != kind);
+                }
+                g.ready.push_back(msg);
+                drop(g);
+                rs.in_bell.notify_all();
+            }
+            rs.closed.store(true, Relaxed);
+            rs.outbox.lock().unwrap().closed = true;
+            rs.out_bell.notify_all();
+            rs.inbox.lock().unwrap().closed = true;
+            rs.in_bell.notify_all();
+        });
+        Ok(Link(Transport::Tcp(TcpLink { sh })))
+    }
+    fn send(&self, kind: u8, data: &[u8]) -> u32 {
+        let id = { let mut g = self.sh.ids.lock().unwrap(); let n = g.entry(kind).or_insert(0); let v = *n; *n = n.wrapping_add(1); v };
+        if data.len() > MAX_TCP_MSG {
+            eprintln!("livenet: dropping oversized TCP message ({} bytes > 16 MiB)", data.len());
+            return id;
+        }
+        let mut g = self.sh.outbox.lock().unwrap();
+        if g.closed { return id; }
+        if kind >= URGENT {
+            if kind >= STATE { g.urgent.retain(|m| m.0 != kind); }
+            g.urgent.push_back((kind, id, data.to_vec()));
+        } else {
+            self.sh.stats.waiting.fetch_add(data.len() as u64, Relaxed);
+            g.bulk.push_back((kind, id, data.to_vec()));
+        }
+        drop(g);
+        self.sh.out_bell.notify_all();
+        id
+    }
+    fn recv(&self, wait: Duration) -> Result<Option<Message>, ()> {
+        let end = Instant::now() + wait;
+        let mut g = self.sh.inbox.lock().unwrap();
+        loop {
+            if let Some(m) = g.ready.pop_front() { return Ok(Some(m)); }
+            if g.closed { return Err(()); }
+            let now = Instant::now();
+            if now >= end { return Ok(None); }
+            g = self.sh.in_bell.wait_timeout(g, end - now).unwrap().0;
+        }
+    }
+}
+impl Drop for TcpLink {
+    fn drop(&mut self) {
+        self.sh.closed.store(true, Relaxed);
+        let _ = self.sh.sock.shutdown(Shutdown::Both);
+        self.sh.outbox.lock().unwrap().closed = true;
+        self.sh.out_bell.notify_all();
+        self.sh.inbox.lock().unwrap().closed = true;
+        self.sh.in_bell.notify_all();
+    }
+}
+
 impl Link {
     /// Over a UDP socket whose path to `peer` is open. The server side waits for the other one.
     pub fn open(sock: UdpSocket, peer: SocketAddr, server: bool, o: Opts) -> Result<Link, String> {
+        QuicLink::open(sock, peer, server, o).map(|q| Link(Transport::Quic(q)))
+    }
+    pub fn open_tcp(sock: TcpStream, rtt_us: u64) -> Result<Link, String> {
+        TcpLink::open(sock, rtt_us)
+    }
+    pub fn send(&self, kind: u8, data: &[u8]) -> u32 {
+        match &self.0 { Transport::Quic(q) => q.send(kind, data), Transport::Tcp(t) => t.send(kind, data) }
+    }
+    pub fn recv(&self, wait: Duration) -> Result<Option<Message>, ()> {
+        match &self.0 { Transport::Quic(q) => q.recv(wait), Transport::Tcp(t) => t.recv(wait) }
+    }
+    pub fn stats(&self) -> &Stats {
+        match &self.0 { Transport::Quic(q) => q.stats(), Transport::Tcp(t) => &t.sh.stats }
+    }
+    pub fn waiting(&self) -> u64 {
+        match &self.0 { Transport::Quic(q) => q.waiting(), Transport::Tcp(t) => t.sh.stats.waiting.load(Relaxed) }
+    }
+    pub fn rtt(&self) -> Duration {
+        match &self.0 { Transport::Quic(q) => q.rtt(), Transport::Tcp(t) => Duration::from_micros(t.sh.rtt_us.load(Relaxed)) }
+    }
+    pub fn lost(&self) -> u64 {
+        match &self.0 { Transport::Quic(q) => q.lost(), Transport::Tcp(_) => 0 }
+    }
+}
+
+impl QuicLink {
+    /// Over a UDP socket whose path to `peer` is open. The server side waits for the other one.
+    pub fn open(sock: UdpSocket, peer: SocketAddr, server: bool, o: Opts) -> Result<QuicLink, String> {
         let socket = socket2::SockRef::from(&sock);
         for set in [socket2::Socket::set_recv_buffer_size, socket2::Socket::set_send_buffer_size] {
             for bytes in [8 << 20, 4 << 20, 2 << 20, 1 << 20] {
@@ -141,7 +320,7 @@ impl Link {
                 }
             }
         });
-        Ok(Link { rt: Some(rt), conn, ep, sh, urgent: utx, bulk: btx, ids: Default::default(), o })
+        Ok(QuicLink { rt: Some(rt), conn, ep, sh, urgent: utx, bulk: btx, ids: Default::default(), o })
     }
     /// Queues a message and returns its number (counted per kind).
     pub fn send(&self, kind: u8, data: &[u8]) -> u32 {
@@ -169,7 +348,7 @@ impl Link {
     pub fn rtt(&self) -> Duration { self.conn.rtt() }
     pub fn lost(&self) -> u64 { self.conn.stats().path.lost_packets }
 }
-impl Drop for Link { fn drop(&mut self) { self.conn.close(0u32.into(), b"bye"); if let Some(rt) = self.rt.take() { rt.block_on(async { let _ = tokio::time::timeout(Duration::from_millis(300), self.ep.wait_idle()).await; }); rt.shutdown_background(); } } }
+impl Drop for QuicLink { fn drop(&mut self) { self.conn.close(0u32.into(), b"bye"); if let Some(rt) = self.rt.take() { rt.block_on(async { let _ = tokio::time::timeout(Duration::from_millis(300), self.ep.wait_idle()).await; }); rt.shutdown_background(); } } }
 
 impl Shared {
     fn packet(&self, d: Bytes, urgent: &tokio::sync::mpsc::UnboundedSender<Bytes>, bulk: &tokio::sync::mpsc::UnboundedSender<(bool, Vec<Bytes>)>) {

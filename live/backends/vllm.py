@@ -37,10 +37,25 @@ class Frames:
         from vllm.multimodal.media import image as media
 
         self.engine = engine
-        self.buffer = media._frame_buffer
-        self.store = media._store_raw_frame
-        self.delta = media._apply_frame_delta
-        self.image = media._RawRGBImage.lazy
+        self._has_fb = hasattr(media, "_frame_buffer") and hasattr(media, "_RawRGBImage")
+        self.buffer = media._frame_buffer if self._has_fb else (lambda n: bytearray(n))
+        _store = getattr(media, "_store_raw_frame", None) or getattr(media, "_fcua_store_raw_frame", None)
+        _delta = getattr(media, "_apply_frame_delta", None) or getattr(media, "_fcua_apply_frame_delta", None)
+        self.store = (
+            (lambda k, w, h, raw: _store(k, w, h, raw if self._has_fb else bytes(raw)))
+            if _store is not None
+            else (lambda k, w, h, raw: None)
+        )
+        if _delta is not None:
+            self.delta = _delta
+        else:
+            import wire as _wire
+
+            def _missing_delta(*_args):
+                raise _wire.OutOfStep("frame delta helper unavailable")
+
+            self.delta = _missing_delta
+        self.image = media._RawRGBImage.lazy if self._has_fb else None
         self.tokenizer = engine.renderer.get_tokenizer()
         if previous is None:
             self.model = models.detect(self.tokenizer.get_vocab())
@@ -57,8 +72,14 @@ class Frames:
 
     def template(self, w, h):
         if (w, h) not in self.items:
-            raw = self.buffer(w * h * 3)
-            img = self.image(w, h, raw)
+            if self._has_fb:
+                raw = self.buffer(w * h * 3)
+                img = self.image(w, h, raw)
+            else:
+                import numpy as np
+
+                # Pass contiguous (3, H, W) uint8 ndarray to avoid is_embeddings on torch.Tensor.
+                img = np.zeros((3, h, w), dtype=np.uint8)
             if self.raw:
                 marker = "<|content_image|>" if self.model == "inkling" else "<｜deepseek_image｜>"
                 ids = [self.tokenizer.convert_tokens_to_ids(marker)]
@@ -83,8 +104,11 @@ class Frames:
         return self.template(w, h)[1]
 
     @staticmethod
-    def rgb(item):
-        return item["pixel_values"].data.cpu().numpy().tobytes()
+    def rgb(item, w=None, h=None):
+        px = item["pixel_values"].data
+        if px.ndim == 1 and w is not None and h is not None and px.numel() == w * h * 3:
+            return px.cpu().numpy().reshape(3, h, w).transpose(1, 2, 0).tobytes()
+        return px.cpu().numpy().tobytes()
 
     def item(self, w, h, raw):
         import torch
@@ -96,7 +120,14 @@ class Frames:
             key, pixels = "patches", self.deepseek_patches(raw, w, h, *self.geom[w, h])
         else:
             key = "pixel_values"
-            pixels = torch.frombuffer(raw, dtype=torch.uint8).view(item[key].data.shape)
+            tmpl_pv = item[key].data
+            if tmpl_pv.dtype == torch.uint8 and tmpl_pv.ndim == 1 and tmpl_pv.numel() == w * h * 3:
+                import numpy as np
+
+                hwc = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 3)
+                pixels = torch.from_numpy(np.ascontiguousarray(hwc.transpose(2, 0, 1))).reshape(-1)
+            else:
+                pixels = torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(tmpl_pv.shape)
         return type(item)(
             {k: dataclasses.replace(v, data=pixels) if k == key else v for k, v in item.items()}
         )
@@ -197,7 +228,10 @@ class Session(session.Session):
         self.held = None
         if "image_grid_thw" not in f.item:
             return
-        from vllm import rt_frame_hints as hints
+        try:
+            from vllm import rt_frame_hints as hints
+        except ImportError:
+            return
 
         grid = f.item["image_grid_thw"].data.view(-1).tolist()
         f.v = now()
@@ -218,7 +252,8 @@ class Session(session.Session):
             skip_special_tokens=not keep_special,
         )
         if at:
-            items = [None if f.sent else f.item for _, f in at]
+            keep_mm = not self.frames._has_fb
+            items = [f.item if (keep_mm or not f.sent) else None for _, f in at]
             placeholders = [
                 dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=offset) for offset, f in at
             ]
@@ -233,7 +268,7 @@ class Session(session.Session):
 
             prompt = tokens_input(ids)
         for _, f in at:
-            if f.sent and not keep_pixels and not self.o.get("dump", True):
+            if f.sent and not keep_pixels and not self.o.get("dump", True) and self.frames._has_fb:
                 f.item = None
             f.sent = True
         return deltas(self.engine.generate(prompt, sp, f"{self.name}-{self.nreq}"))

@@ -30,6 +30,8 @@ fn addrs(s: &str) -> Vec<SocketAddr> { s.split_whitespace().skip(1).filter_map(|
 fn join(v: &[SocketAddr]) -> String { v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ") }
 /// Keeps strangers who find the relay's port from taking the session; checked once, when meeting.
 fn key() -> String { std::env::var("LIVE_KEY").unwrap_or_default() }
+fn tcp_mode() -> bool { std::env::var("LIVE_TCP").as_deref() == Ok("1") }
+fn set_keepalive(t: &TcpStream) { let _ = socket2::SockRef::from(t).set_keepalive(true); }
 fn udp() -> Result<UdpSocket, String> { UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string()) }
 
 /// On one machine or one private network the inside address is the one to use. Only the client can tell: the relay reaches the server from a private address too.
@@ -56,14 +58,35 @@ fn meet(relay: &str, what: &str) -> Result<(BufReader<TcpStream>, UdpSocket, Soc
     }
     Err(format!("the direct path did not open (outside ports here and there, per attempt: {seen:?})"))
 }
+fn tcp_handshake(relay: &str, what: &str) -> Result<(TcpStream, u64), String> {
+    let a = relay.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("unknown relay")?;
+    let t = TcpStream::connect_timeout(&a, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    t.set_nodelay(true).ok();
+    set_keepalive(&t);
+    t.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    let mut w = t.try_clone().map_err(|e| e.to_string())?;
+    let mut r = BufReader::new(t.try_clone().map_err(|e| e.to_string())?);
+    let t0 = Instant::now();
+    writeln!(w, "{what}:{}", key()).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    let ans = line(&mut r)?;
+    let rtt_us = (t0.elapsed().as_micros() as u64).max(1);
+    if ans != "ok" { return Err(format!("LIVE_TCP handshake rejected: {ans}")); }
+    t.set_read_timeout(None).ok();
+    Ok((t, rtt_us))
+}
 /// The direct round trip to a server, in microseconds (median of 25).
 pub fn probe(relay: &str) -> Result<u64, String> {
+    if tcp_mode() { let (_t, rtt_us) = tcp_handshake(relay, "probe")?; return Ok(rtt_us); }
     let (_r, u, p) = meet(relay, "probe")?; let mut v = vec![]; let mut b = [0u8; 64]; u.set_read_timeout(Some(Duration::from_millis(300))).ok();
     for i in 0..25u8 { let t = Instant::now(); let _ = u.send_to(&[b'e', i, 0, 0], p); while let Ok((n, _)) = u.recv_from(&mut b) { if n == 4 && b[0] == b'e' && b[1] == i { v.push(t.elapsed().as_micros() as u64); break } } std::thread::sleep(Duration::from_millis(5)); }
     for _ in 0..3 { let _ = u.send_to(b"done", p); }
     v.sort(); if v.is_empty() { Err("no answer on the direct path".into()) } else { Ok(v[v.len() / 2]) }
 }
-pub fn connect(relay: &str, o: Opts) -> Result<Link, String> { let (_r, u, p) = meet(relay, "session")?; std::thread::sleep(Duration::from_millis(150)); Link::open(u, p, false, o) }
+pub fn connect(relay: &str, o: Opts) -> Result<Link, String> {
+    if tcp_mode() { let (t, rtt_us) = tcp_handshake(relay, "session")?; return Link::open_tcp(t, rtt_us); }
+    let (_r, u, p) = meet(relay, "session")?; std::thread::sleep(Duration::from_millis(150)); Link::open(u, p, false, o)
+}
 
 /// Takes sessions and answers probes, every connection on its own thread: one that says nothing holds up nobody else.
 pub struct Listener(std::sync::Mutex<std::sync::mpsc::Receiver<Link>>);
@@ -82,8 +105,14 @@ impl Listener {
     /// The next session, if one comes within `wait`.
     pub fn accept(&self, wait: Duration) -> Option<Link> { self.0.lock().unwrap().recv_timeout(wait).ok() }
     fn serve(t: TcpStream, o: Opts) -> Result<Option<Link>, String> {
-        t.set_nonblocking(false).ok(); t.set_nodelay(true).ok(); t.set_read_timeout(Some(Duration::from_secs(8))).ok(); let mut w = t.try_clone().map_err(|e| e.to_string())?; let mut r = BufReader::new(t);
+        t.set_nonblocking(false).ok(); t.set_nodelay(true).ok(); set_keepalive(&t); t.set_read_timeout(Some(Duration::from_secs(8))).ok(); let mut w = t.try_clone().map_err(|e| e.to_string())?; let mut r = BufReader::new(t.try_clone().map_err(|e| e.to_string())?);
         let what = line(&mut r)?; let (what, near) = match what.strip_suffix(" near") { Some(w) => (w.to_string(), true), None => (what, false) }; let (what, k) = what.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((what, String::new())); if k != key() { return Err("wrong key".into()) } if what != "probe" && what != "session" { return Err("not one of ours".into()) }
+        if tcp_mode() {
+            writeln!(w, "ok").map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+            if what == "session" { return Link::open_tcp(t, 1000).map(Some); }
+            return Ok(None);
+        }
         let mut open = None;
         for _ in 0..WAYS {
             let u = udp()?; let mine = match near_by(&w, &u).filter(|_| near) { Some(a) => vec![a], None => outside(&u) }; writeln!(w, "at {}", join(&mine)).map_err(|e| e.to_string())?; let theirs = addrs(&line(&mut r)?);

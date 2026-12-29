@@ -87,7 +87,7 @@ async def hear(run, s):
 async def main(run, argv, *, backend=None, wait_for_go=True):
     if backend is None:
         backend = backends.load(os.environ.get("LIVE_ENGINE", "vllm"))
-    net = wire.Net(os.environ["LIVENET"])
+    net = wire.Net(os.environ.get("LIVENET", "")) if os.environ.get("LIVE_TCP") == "1" else wire.Net(os.environ["LIVENET"])
     listener = net.listen(int(os.environ.get("LIVE_PORT", "9000")))
     links = queue.Queue()
     serving = False
