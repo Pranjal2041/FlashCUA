@@ -76,8 +76,12 @@ def program(answer, over, one=False):
                 out.append(answer[k:k + 2]); k += 2; continue
             if ch == "«": marks += 1; out.append("\\u00ab"); k += 1; continue               # quotation marks of the text itself, « so » or »so«: passed on in RIL's own way of writing them
             if ch == "»":
-                if not marks and k + 1 == len(answer) and not over: break
-                if marks or answer[k + 1:k + 2] not in ("", ">", "\n", "«", "<"): marks = max(0, marks - 1); out.append("\\u00bb"); k += 1; continue
+                if not marks and not over and (k + 1 == len(answer) or answer[k + 1:] == '"'):
+                    break
+                if not marks and answer[k + 1:k + 2] == '"' and answer[k + 2:k + 3] in ("", ">", "\n", "«", "<"):
+                    out.append('"»'); return "".join(out), True
+                if marks or answer[k + 1:k + 2] not in ("", ">", "\n", "«", "<"):
+                    marks = max(0, marks - 1); out.append("\\u00bb"); k += 1; continue
                 out.append('"»'); return "".join(out), True                               # else the closing quote was forgotten (one typed text in ten, once)
             if ch == ">":                                                               # the same before the next event: type!"text>key!return
                 e = event(answer[k + 1:])
@@ -131,6 +135,14 @@ class Context:
         self.htail = None
         self.style = models.PROFILES.get(format, models.qwen)
         self.style.start(self, system, role)
+        try:
+            self.end_str = (
+                self.tok.decode([self.end], skip_special_tokens=False)
+                if hasattr(self.tok, "decode")
+                else ""
+            )
+        except TypeError:
+            self.end_str = self.tok.decode([self.end])
         self.normalize = getattr(self.style, "action", None)
         self.point = getattr(self.style, "POINT", "{},{}")
 
@@ -152,8 +164,12 @@ class Context:
         ids = self.enc(self.style.words(self, first, picture, say, stamp))
         return ids if picture else self.enc(self.user) + ids
 
+    def _strip_end(self, s):
+        end_str = getattr(self, "end_str", "")
+        return s.replace(end_str, "") if end_str else s
+
     def answer(self, text):
-        return self.lead + text if self.effort == "off" else text.partition(self.mark)[2]
+        return self._strip_end(self.lead + text if self.effort == "off" else text.partition(self.mark)[2])
 
     def action(self, text, finished, one):
         answer = self.answer(text)
@@ -208,7 +224,11 @@ class Session:
             frames.tokens(w, h)
             # A single local client knows its exact system prompt in advance.
             # Leave a matching cache boundary behind for the first real turn.
-            settings = options if match_options else {}
+            settings = (
+                options
+                if match_options
+                else {k: options[k] for k in ("format", "effort", "small", "sampling", "ban") if options and k in options}
+            )
             s = cls(engine, quiet, frames, {**settings, "max_tokens": 24, "sizes": [[w, h]]})
             s._say(0, 0, "Click the middle of the screen, then type a long greeting.")
             r = np.random.default_rng(0)
@@ -235,10 +255,16 @@ class Session:
         # resolution boundary, but recompute prefixes for the new prompt.
         self.next = self.shrunk = self.ahead_done = None
         o = self.o
+        model_len = getattr(getattr(self.engine, "model_config", None), "max_model_len", None)
+        if model_len is None:
+            model_len = getattr(getattr(getattr(self.engine, "vllm_config", None), "model_config", None), "max_model_len", None)
+        max_tok = int(o.get("max_tokens", 1500))
+        raw_full = int(o.get("full", FULL))
+        self.full = min(raw_full, max(4096, int(model_len) - max_tok - 2048)) if isinstance(model_len, int) and model_len > 0 else raw_full
         self.keep = tuple(o.get("keep", KEEP))
-        self.full = int(o.get("full", FULL))
         self.shots = int(o.get("shots", shots))
         self.full_keep = int(o.get("full_keep", 16))
+        self.full_tail = max(0, int(o.get("full_tail", 0)))
         self.one = bool(o.get("one", True))
         self.keep_waits = bool(o.get("keep_waits", True))
         self.small = tuple(o.get("small", models.PROFILES[self.frames.model].SMALL)) or None
@@ -250,6 +276,7 @@ class Session:
         self._history_settings(models.PROFILES[model].SHOTS)
         self.words = bool(o.get("words", False))
         self.settle = float(o.get("settle_ms", 0))
+        self.min_after_ms = float(o.get("min_after_ms", 0))
         self.timing = bool(o.get("timing", True))
         self.sample = {**models.PROFILES[model].SAMPLING, **o.get("sampling", {})}
         t = self.ctx.enc("<tool_call>")
@@ -356,12 +383,21 @@ class Session:
                 del self.done_at[oldest]
         if "options" in m: self.o.update(m["options"]); self._settings()
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
+        if "min_after_ms" in m: self.min_after_ms = float(m["min_after_ms"])
         self.wake.set()
 
     # ---- the loop
     def fresh(self, f):
         """Is there a frame to act on: one not used yet, and taken after the last action was carried out?"""
-        return f is not None and f.n > self.used and (not self.after or f.acted >= self.need or now() - self.need_at > 1500)
+        if f is None or f.n <= self.used:
+            return False
+        if not self.after or now() - self.need_at > 1500:
+            return True
+        if f.acted < self.need:
+            return False
+        if self.min_after_ms > 0 and self.need in self.done_at:
+            return (f.t - self.done_at[self.need]) >= self.min_after_ms
+        return True
 
     def _select_turn(self, f, t, fresh):
         if f is None or (self.resting and not self.said) or (not fresh and not self.said) or (t < self.hold and not self.said):
@@ -440,12 +476,29 @@ class Session:
             elif m[1] == "mouseup": self.pressed = [k for k in self.pressed if k != "the mouse button"]
             else: self.pressed = []
 
+    def _shrink_target(self, upto):
+        """Return turn index up to which screenshots may be shrunk while keeping trailing `full_tail` frames full-res."""
+        if not self.full_tail:
+            return upto
+        c = self.ctx
+        keep = 0
+        idx = upto
+        while idx > c.full_from and keep < self.full_tail:
+            idx -= 1
+            if c.turns[idx].small is not None:
+                keep += 1
+        return idx
+
     def _compact_history(self):
         c = self.ctx
+        prev_full_from = c.full_from
         n_img = c.shown(c.cut); full = sum(c.turns[i].small is not None for i in range(c.full_from, len(c.turns)))
-        if full >= self.full_keep:                                                      # the full screenshots in the history become small, all at once
-            c.full_from = len(c.turns)
+        if full >= self.full_keep:                                                      # the full screenshots in the history become small (keeping a trailing full-res window if full_tail > 0)
+            target = self._shrink_target(len(c.turns))
+            c.full_from = target if target > c.full_from else len(c.turns)
             if n_img >= self.keep[1]: c.cut = self._cut(); self.next = None                  # (prepared in the gaps, so the prefix is already in the cache)
+        if c.length() > self.full and c.full_from < len(c.turns):
+            c.full_from = len(c.turns)
         if c.length() > self.full:                                                           # many small turns: the oldest go, except what the user said
             c.cut = self._cut(); self.next = None
             size = c.length()
@@ -460,6 +513,7 @@ class Session:
                         c.full_from -= k < c.full_from
                         if k == 0: size = c.length()  # The new first turn can have a different prefix.
                 if size <= self.full: break
+        return c.full_from != prev_full_from
 
     async def turn(self, f):
         c = self.ctx; say = " ".join(self.said); heard = list(self.sentences); self.said.clear(); self.sentences.clear(); self.stopped = False
@@ -468,7 +522,7 @@ class Session:
         if f is not None and self.small and f.item is not None:
             # A cached frame can release its item while the thumbnail is being made.
             small = self.loop.run_in_executor(None, self._shrink, f, f.item)
-        self._compact_history()
+        compacted = self._compact_history()
         if self.shots:
             # A text-only follow-up still needs the newest screenshot.
             k, cut = int(f is not None), len(c.turns)
@@ -477,7 +531,7 @@ class Session:
                 k += c.turns[cut].frame is not None
             c.cut = cut
         t_turn = now()
-        if self.o.get("ahead", True) and c.full_from == len(c.turns) and not self.shots: await self.ahead()
+        if self.o.get("ahead", True) and (compacted or c.full_from == len(c.turns)) and not self.shots: await self.ahead()
         await self._generate_turn(f, say, heard, small, t_turn)
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
@@ -500,7 +554,7 @@ class Session:
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
         kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
         if kind == "done" or self.prose == 2: act[3] = act[3].rstrip() + "\n«done!»"; self.prose = 0
-        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
+        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = c._strip_end(text.partition(c.mark)[0]) if c.effort != "off" else ""
         if not toks or toks[-1] != c.end: toks.append(c.end)
         made = len(toks) if out.answer_tokens is None else out.answer_tokens
         thought, toks = c.style.reply(c, act[3], thought, c.answer(text), toks)
@@ -521,10 +575,18 @@ class Session:
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
 
+    def _frame_rgb(self, f, item):
+        if f.raw is not None:
+            return bytes(f.raw)
+        try:
+            return self.frames.rgb(item, f.w, f.h)
+        except TypeError:
+            return self.frames.rgb(item)
+
     def _shrink(self, f, item):
         """The screenshot as it stays in the history: small. (a thread of its own, while the turn runs)"""
         from PIL import Image
-        W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), bytes(f.raw) if f.raw is not None else self.frames.rgb(item)).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
+        W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), self._frame_rgb(f, item)).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
         b = bytearray(im.tobytes()); return dataclasses.replace(f, w=W, h=H, ident=f.ident + "-s", item=self.frames.item(W, H, b), sent=False, raw=b if f.raw is not None else None)
 
     def _dump(self, ids, f):
@@ -534,7 +596,7 @@ class Session:
         import numpy as np
         pad = self.ctx.pad; a = np.asarray(ids); keep = np.ones(len(a), bool); keep[1:] = ~((a[1:] == pad) & (a[:-1] == pad))
         d = dict(asked=DUMP_TOK[id(self.ctx.tok)].decode(a[keep].tolist()))
-        if f is not None: b = io.BytesIO(); px = bytes(f.raw) if f.raw is not None else self.frames.rgb(f.item); Image.frombytes("RGB", (f.w, f.h), px).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
+        if f is not None: b = io.BytesIO(); px = self._frame_rgb(f, f.item); Image.frombytes("RGB", (f.w, f.h), px).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
         return d
 
     # ---- the context after the next collapse, built ahead in the idle part of a tick, one screenshot at a time
@@ -561,13 +623,15 @@ class Session:
         c = self.ctx; n = len(c.turns); full = sum(c.turns[i].small is not None for i in range(c.full_from, n))
         if not self.o.get("shrink_ahead", True) or self.shots or not full or self.said or self.fresh(self.latest): return     # (a frame is waiting: later; shots: the history's screenshots are collapsed anyway)
         if len(self.gaps) < 3 or sorted(self.gaps)[len(self.gaps) // 2] < self.prime_ms: return                 # only where the GPU would sit idle: else the next turn waits for it
+        upto = self._shrink_target(n)
+        if upto <= c.full_from: return
         key = (c.full_from, c.cut)
         if self.shrunk is None or self.shrunk[0] != key: self.shrunk = (key, c.full_from)
-        if n - self.shrunk[1] < 4 and not (full >= self.full_keep and n > self.shrunk[1]): return               # (and what is left, just before they are made small)
-        ids, at, _ = c.prompt(n, c.cut, tail=False, small_all=True); t = now()
+        if upto - self.shrunk[1] < 4 and not (full >= self.full_keep and upto > self.shrunk[1]): return         # (and what is left, just before they are made small)
+        ids, at, _ = c.prompt(upto, c.cut, tail=False, small_all=True); t = now()
         async for _ in self._request(ids, at, 1): pass
-        self.shrunk = (key, n); self.log.append(dict(shrunk=n, at=t, ms=now() - t)); self.prime_ms = .7 * self.prime_ms + .3 * (now() - t)
-        if full >= self.full_keep: self.ahead_done = (n, c.cut)                       # (the next turn makes them small: what ahead() would read is read)
+        self.shrunk = (key, upto); self.log.append(dict(shrunk=upto, at=t, ms=now() - t)); self.prime_ms = .7 * self.prime_ms + .3 * (now() - t)
+        if full >= self.full_keep and upto == n: self.ahead_done = (upto, c.cut)      # (the next turn makes them small: what ahead() would read is read)
 
     async def prepare(self):
         c = self.ctx

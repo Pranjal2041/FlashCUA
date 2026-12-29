@@ -1,6 +1,10 @@
 """What goes over the connection, and the connection itself (net/, through ctypes). Used by the server and the test client."""
+import collections
 import ctypes as C
+import hmac
 import json
+import os
+import socket
 import struct
 import threading
 import time
@@ -10,6 +14,9 @@ import zlib
 FRAME, AUDIO, SAY, CTRL = 1, 130, 131, 132
 # down
 LOG, TOKENS = 133, 193           # TOKENS: the newest message replaces the older ones, so each carries the last actions' whole text
+STATE = 192                      # kinds >= STATE are latest-wins when multiple messages are queued
+MAX_TCP_MSG = 16 << 20           # 16 MiB cap per LIVE_TCP=1 framing contract
+_tcp_hdr = struct.Struct("<BI")  # [kind: u8][len: u32 LE]
 
 _frame = struct.Struct("<IdIHHIHH")   # number, capture time (ms, the Mac's clock), base frame (NONE: a whole one), width, height, last action that was carried out, the pointer in RIL's 0..999 (OFF: not on this screen)
 NONE, OFF = 0xFFFFFFFF, 0xFFFF
@@ -82,6 +89,11 @@ class Info(C.Structure): _fields_ = [("kind", C.c_uint32), ("id", C.c_uint32), (
 
 
 class Net:
+    def __new__(cls, lib=""):
+        if cls is Net and os.environ.get("LIVE_TCP") == "1":
+            return TcpNet()
+        return super().__new__(cls)
+
     def __init__(self, lib):
         l = self.l = C.CDLL(lib)
         for f, res, args in (("ln_connect", C.c_void_p, [C.c_char_p]), ("ln_probe", C.c_int64, [C.c_char_p]), ("ln_listen", C.c_void_p, [C.c_uint16]),
@@ -97,6 +109,223 @@ class Net:
 
     def listen(self, port): return self.l.ln_listen(port)
     def accept(self, listener, ms): p = self.l.ln_accept(listener, ms); return Link(self.l, p) if p else None
+
+
+def _parse_addr(addr):
+    s = addr.strip()
+    if s.startswith("["):
+        host, _, rest = s[1:].partition("]")
+        port = int(rest.lstrip(":"))
+    elif ":" in s:
+        host, port_s = s.rsplit(":", 1)
+        port = int(port_s)
+    else:
+        raise ValueError(f"invalid address: {addr!r}")
+    return host or "127.0.0.1", port
+
+
+def _tune_tcp(sock):
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+
+def _recv_line(sock, limit=4096):
+    buf = bytearray()
+    while len(buf) < limit:
+        ch = sock.recv(1)
+        if not ch:
+            raise ConnectionError("closed")
+        if ch == b"\n":
+            return buf.decode("utf-8", errors="replace").rstrip("\r")
+        buf += ch
+    raise ValueError("handshake line too long")
+
+
+def _recv_exact(sock, n):
+    if n == 0:
+        return b""
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = sock.recv_into(view[got:], n - got)
+        if r <= 0:
+            raise ConnectionError("closed")
+        got += r
+    return bytes(buf)
+
+
+class TcpNet:
+    """Pure-Python stdlib TCP transport enabled only when LIVE_TCP=1."""
+
+    def _handshake_client(self, addr, what):
+        host, port = _parse_addr(addr)
+        key = os.environ.get("LIVE_KEY", "")
+        sock = socket.create_connection((host, port), timeout=10.0)
+        try:
+            _tune_tcp(sock)
+            sock.settimeout(10.0)
+            t0 = time.perf_counter()
+            sock.sendall(f"{what}:{key}\n".encode("utf-8"))
+            ans = _recv_line(sock)
+            rtt_ms = max(0.001, (time.perf_counter() - t0) * 1e3)
+            if ans != "ok":
+                raise ConnectionError(f"LIVE_TCP handshake rejected: {ans!r}")
+            sock.settimeout(None)
+            return sock, rtt_ms
+        except BaseException:
+            sock.close()
+            raise
+
+    def connect(self, addr):
+        sock, rtt_ms = self._handshake_client(addr, "session")
+        return TcpLink(sock, rtt_ms=rtt_ms)
+
+    def probe(self, addr):
+        sock, rtt_ms = self._handshake_client(addr, "probe")
+        sock.close()
+        return rtt_ms
+
+    def listen(self, port):
+        bind_host = os.environ.get("LIVE_BIND", "127.0.0.1")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, int(port)))
+        sock.listen(64)
+        return sock
+
+    def accept(self, listener, ms):
+        deadline = time.monotonic() + max(0.0, ms / 1e3)
+        expected = os.environ.get("LIVE_KEY", "")
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            listener.settimeout(rem)
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                return None
+            try:
+                _tune_tcp(conn)
+                conn.settimeout(5.0)
+                line = _recv_line(conn)
+                if line.endswith(" near"):
+                    line = line[:-5]
+                what, sep, key = line.partition(":")
+                if not sep or what not in ("session", "probe") or not hmac.compare_digest(key, expected):
+                    conn.close()
+                    continue
+                conn.sendall(b"ok\n")
+                if what == "probe":
+                    conn.close()
+                    continue
+                conn.settimeout(None)
+                return TcpLink(conn, rtt_ms=1.0)
+            except (OSError, ConnectionError, ValueError):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+
+class TcpLink:
+    """Framed TCP link matching live/net LIVE_TCP=1: [kind: u8][len: u32 LE][payload]."""
+
+    def __init__(self, sock, rtt_ms=1.0):
+        self._sock = sock
+        self._rtt_ms = float(rtt_ms)
+        self._sending = threading.Lock()
+        self._ids = {}
+        self._cond = threading.Condition()
+        self._inbox = collections.deque()
+        self._queued = 0
+        self._closed = False
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        try:
+            while True:
+                hdr = _recv_exact(self._sock, _tcp_hdr.size)
+                kind, length = _tcp_hdr.unpack(hdr)
+                if length > MAX_TCP_MSG:
+                    raise ValueError(f"TCP message too large ({length} > {MAX_TCP_MSG})")
+                data = _recv_exact(self._sock, length)
+                with self._cond:
+                    if self._closed:
+                        break
+                    if kind >= STATE:
+                        kept = collections.deque()
+                        for k, d in self._inbox:
+                            if k == kind:
+                                self._queued -= len(d)
+                            else:
+                                kept.append((k, d))
+                        self._inbox = kept
+                    self._inbox.append((kind, data))
+                    self._queued += length
+                    self._cond.notify_all()
+        except (OSError, ConnectionError, ValueError):
+            pass
+        finally:
+            with self._cond:
+                self._closed = True
+                self._cond.notify_all()
+
+    def send(self, kind, data):
+        payload = bytes(data)
+        if len(payload) > MAX_TCP_MSG:
+            raise ValueError(f"TCP message too large ({len(payload)} > {MAX_TCP_MSG})")
+        k = int(kind) & 0xFF
+        frame = _tcp_hdr.pack(k, len(payload)) + payload
+        with self._sending:
+            if self._closed:
+                raise ConnectionError("closed")
+            msg_id = self._ids.get(k, 0)
+            self._ids[k] = (msg_id + 1) & 0xFFFFFFFF
+            try:
+                self._sock.sendall(frame)
+            except OSError as e:
+                self.close()
+                raise ConnectionError("closed") from e
+            return msg_id
+
+    def waiting(self):
+        with self._cond:
+            return self._queued
+
+    def rtt(self):
+        return self._rtt_ms
+
+    def recv(self, ms):
+        """(kind, bytes), None if nothing came, ConnectionError once closed."""
+        deadline = time.monotonic() + max(0.0, ms / 1e3)
+        with self._cond:
+            while not self._inbox:
+                if self._closed:
+                    raise ConnectionError("closed")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._cond.wait(timeout=rem)
+            kind, data = self._inbox.popleft()
+            self._queued -= len(data)
+            return kind, data
+
+    def close(self):
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._cond.notify_all()
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
 
 
 class Link:
