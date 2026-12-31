@@ -575,15 +575,34 @@ def cmd_batch(a):
         if WINDOWS: desk.close()
 
 
+def batch_dir(root, tid):
+    # Different IDs can have the same slug, including on a later --only run.
+    name = slug(tid)
+    out = root / name
+    suffix = 2
+    while True:
+        try:
+            out.mkdir()
+            return out
+        except FileExistsError:
+            out = root / f"{name}-{suffix}"
+            suffix += 1
+
+
 def run_batch(a, options, desk, hands):
     relay = endpoint(a); tasks = [json.loads(l) for l in Path(a.file).read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    ids = set()
+    for i, task in enumerate(tasks):
+        tid = str(task.get("id", i))
+        if tid in ids: sys.exit(f"duplicate task id {tid!r} in {a.file}")
+        ids.add(tid)
     root = Path(a.out) if a.out else ROOT / "site/cli" / f"{time.strftime('%Y%m%d-%H%M%S')}-batch-{slug(Path(a.file).stem)}"; root.mkdir(parents=True, exist_ok=True)
     res = [json.loads(l) for l in (root / "results.jsonl").read_text().splitlines() if l.strip()] if (root / "results.jsonl").exists() else []; had = {r["id"] for r in res}
     if had: print(f"{len(had)} tasks already in {root}/results.jsonl: not run again")
     for i, T in enumerate(tasks):
         tid = str(T.get("id", i))
         if (a.only and tid not in a.only.split(",")) or tid in had: continue
-        out = root / slug(tid); out.mkdir(parents=True, exist_ok=True); env = {**os.environ, "DISPLAY": desk.name, "RUN_DIR": str(out), "TASK_ID": tid, "PYTHON": sys.executable}; cwd = Path(a.file).resolve().parent
+        out = batch_dir(root, tid); env = {**os.environ, "DISPLAY": desk.name, "RUN_DIR": str(out), "TASK_ID": tid, "PYTHON": sys.executable}; cwd = Path(a.file).resolve().parent
         print(f"[{i + 1}/{len(tasks)}] {tid}: {T['task'][:100]}")
         if T.get("setup"):
             code, said = shell(T["setup"], env, cwd, a.setup_timeout); (out / "setup.log").write_text(said)
@@ -607,7 +626,7 @@ def run_batch(a, options, desk, hands):
 
 
 def batch_page(root, res):
-    rows = "".join(f"<tr><td><a href='{slug(r['id'])}/index.html'>{html.escape(r['id'])}</a></td><td>{html.escape(r['task'][:140])}</td><td>{r['status']}</td>"
+    rows = "".join(f"<tr><td><a href='{html.escape(Path(r['dir']).name)}/index.html'>{html.escape(r['id'])}</a></td><td>{html.escape(r['task'][:140])}</td><td>{r['status']}</td>"
                    f"<td>{'' if 'pass' not in r else ('PASS' if r['pass'] else 'FAIL')}</td><td>{r['seconds']}</td><td>{html.escape((r.get('text') or '')[:160])}</td></tr>" for r in res)
     (root / "index.html").write_text(f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=15><title>batch</title><style>body{{font:13px system-ui;margin:20px;background:#111;color:#ddd}}
 table{{border-collapse:collapse}} td,th{{border-bottom:1px solid #333;padding:5px 8px;text-align:left}} a{{color:#8bf}}</style><h1>{len(res)} tasks</h1>
