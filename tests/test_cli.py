@@ -16,6 +16,40 @@ import cli
 import wire
 
 
+class BatchTest(unittest.TestCase):
+    def test_colliding_ids_keep_separate_reports_across_resume(self):
+        def run(a, task, out, *args):
+            return dict(task=task, status="done", seconds=1, dir=str(out))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "one", side_effect=run) as one, patch.object(cli.time, "sleep"):
+            root = Path(tmp)
+            tasks = root / "tasks.jsonl"
+            ids = ["cart/1", "cart-1", "cart-1-2", "搜索", "结算"]
+            tasks.write_text("".join(json.dumps(dict(id=i, task=i)) + "\n" for i in ids))
+            a = SimpleNamespace(file=tasks, out=root, relay="test", timeout=1, only=ids[0])
+            desk = SimpleNamespace(name="test")
+            cli.run_batch(a, {}, desk, None)
+            a.only = None
+            cli.run_batch(a, {}, desk, None)
+            self.assertEqual(one.call_count, len(ids))
+            results = list(map(json.loads, (root / "results.jsonl").read_text().splitlines()))
+            self.assertEqual(Path(results[0]["dir"]), root / "cart-1")
+            page = (root / "index.html").read_text(encoding="utf-8")
+            for r in results:
+                out = Path(r["dir"])
+                self.assertEqual(json.loads((out / "run.json").read_text())["id"], r["id"])
+                self.assertIn(f"href='{out.name}/index.html'>{r['id']}</a>", page)
+
+    def test_duplicate_id_is_rejected_before_running(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "one") as one:
+            tasks = Path(tmp) / "tasks.jsonl"
+            tasks.write_text('{"task":"first"}\n{"id":"0","task":"second"}\n')
+            a = SimpleNamespace(file=tasks, out=tmp, relay="test", timeout=1, only=None)
+            with self.assertRaisesRegex(SystemExit, "duplicate task id"):
+                cli.run_batch(a, {}, SimpleNamespace(name="test"), None)
+            one.assert_not_called()
+
+
 class FrameTest(unittest.TestCase):
     def test_unknown_recording_mode_does_not_silently_disable_screenshots(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "recording mode"):
